@@ -1,5 +1,24 @@
 # Changelog
 
+## [0.11.0](https://github.com/HansKristoffer/measurr/compare/v0.10.0...v0.11.0) (2026-11-29)
+
+
+### Features
+
+* export localDate, the local day an instant falls on ([#22](https://github.com/HansKristoffer/measurr/issues/22)) ([8068a8a](https://github.com/HansKristoffer/measurr/commit/8068a8a6260f4ab08d57227656a9ca6d031692e0))
+* **prisma:** prismaSource takes a getter, and a null client fails on the query ([8068a8a](https://github.com/HansKristoffer/measurr/commit/8068a8a6260f4ab08d57227656a9ca6d031692e0))
+
+
+### Bug Fixes
+
+* **prisma:** assertPrismaSchema finds implicit many-to-many tables on Prisma 7's runtime model ([8068a8a](https://github.com/HansKristoffer/measurr/commit/8068a8a6260f4ab08d57227656a9ca6d031692e0))
+* **shapes:** presentTimeseries keys can rename the measure when the series may be undefined ([8068a8a](https://github.com/HansKristoffer/measurr/commit/8068a8a6260f4ab08d57227656a9ca6d031692e0))
+
+
+### Performance Improvements
+
+* **query:** trim the query schema a model reads by about a sixth ([8068a8a](https://github.com/HansKristoffer/measurr/commit/8068a8a6260f4ab08d57227656a9ca6d031692e0))
+
 ## [0.10.0](https://github.com/HansKristoffer/measurr/compare/v0.9.1...v0.10.0) (2026-11-29)
 
 
