@@ -26,6 +26,44 @@ describe('query schema', () => {
 		expect(json).toContain('"enum":["OPEN","PAID","REFUNDED"]')
 	})
 
+	test('stays small: no date repeats a leap-year pattern, compareToPrevious points to compare', () => {
+		const json = JSON.stringify(z.toJSONSchema(schema))
+
+		// Every date in a model's schema once carried z.iso.date()'s 290-character pattern.
+		expect(json).not.toContain('[13579][26]00')
+		expect(json).toContain("Same as compare: 'previousPeriod'.")
+		// 18 890 characters with z.iso.date() and the longer compare text (measurr 0.10.0).
+		expect(json.length).toBeLessThan(16_500)
+	})
+
+	test('dates are still checked against the calendar', () => {
+		const query = (from: string, to: string) => ({
+			dataset: 'orders',
+			measures: ['orders'],
+			period: { from, to }
+		})
+		expect(issuesOf(query('2024-02-29', '2024-03-31'))).toEqual([])
+		expect(issuesOf(query('2000-02-29', '2000-12-31'))).toEqual([])
+		expect(issuesOf(query('2026-02-29', '2026-03-31'))).toEqual([
+			'Not a calendar date'
+		])
+		expect(issuesOf(query('1900-02-29', '1900-03-31'))).toEqual([
+			'Not a calendar date'
+		])
+		expect(issuesOf(query('2026-04-31', '2026-05-01'))).toEqual([
+			'Not a calendar date'
+		])
+		expect(issuesOf(query('2026-13-01', '2026-12-31'))).not.toEqual([])
+		expect(issuesOf(query('2026-1-01', '2026-12-31'))).not.toEqual([])
+		expect(
+			issuesOf({
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'day', op: 'gte', value: '2026-02-30' }]
+			})
+		).toEqual(['Not a calendar date'])
+	})
+
 	test('names each dataset default period', () => {
 		const json = JSON.stringify(z.toJSONSchema(schema))
 
