@@ -161,8 +161,14 @@ type RenamedWireKey<
 				| Exclude<KM[keyof KM & string], undefined>
 		: Raw
 
+/**
+ * The keys a series can have before `keys` renames them: the series dimension's keys, and the
+ * measure, which names the one series drawn without `series`. The measure stays in even when
+ * `S` names a dimension: without `exactOptionalPropertyTypes`, a `series` that may be undefined
+ * infers `S` without `undefined`, so the type cannot tell that the measure may be the key.
+ */
 type SeriesRawKey<R extends AnyResult, M extends string, S> =
-	| (undefined extends S ? M : never)
+	| M
 	| ([NonNullable<S>] extends [never]
 			? never
 			: [NonNullable<S>] extends [DimensionOf<R>]

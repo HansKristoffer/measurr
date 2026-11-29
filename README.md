@@ -323,8 +323,16 @@ presentTimeseries(result, {
 // points are { ts: Date, bucket: '2026-10-01', value }: ts is the bucket's local start date as
 // UTC midnight, so format `bucket`, not `ts` in the viewer's timezone
 
+presentTimeseries(result, {
+	bucket: 'day', measure: 'orders',
+	series: byStatus ? 'status' : undefined, // split only when asked
+	keys: { orders: 'volume' } // without a series, the one line is named after the measure
+})
+
 presentDistribution(result, { by: 'tag', measure: 'orders', chartType: 'donut', order: ['t2'] })
-// total is what the segments add up to, percent is 0-100; keys order omits go last
+// total is what the segments add up to, percent is 0-100; keys order omits go last.
+// `order` takes the wire keys, so `Object.keys(LABELS)` (a string[]) fails typecheck: use a
+// typed key list such as hanzio's `typedKeys(LABELS)`
 
 presentLeaderboard(result, { by: 'region', measure: 'orders', meta: (values) => ({ revenue: values.revenue }) })
 
@@ -734,6 +742,15 @@ try {
 The previous period has the same length and ends the day before. Time buckets use the same
 timezone. `time` picks the time field the period applies to; a time dimension names its own.
 
+`localDate(instant, timezone)` gives the local day an instant falls on, as the `IsoDate` a
+`{ from, to }` period takes, so app code that turns dates into a period counts the same days:
+
+```ts
+import { localDate } from 'measurr'
+
+const period = { from: localDate(from, 'Europe/Copenhagen'), to: localDate(new Date(), 'Europe/Copenhagen') }
+```
+
 `{ all: true }` drops the time filter: every row counts, and time buckets and parts still group
 by the time field. It has no previous period, so `compareToPrevious` with it fails typecheck
 when the query is written in place, and is an `invalid_query` otherwise. The result's `period` is then `{ all: true, timezone }` instead of
@@ -905,6 +922,35 @@ const main: AnalyticsSource = {
 	execute: ({ text, values }) => analyticsDb.$queryRawUnsafe(text, ...values)
 }
 ```
+
+**`measurr/prisma`** `prismaSource(prisma, options?)` is the first of those as one call: a
+read-only transaction with `SET LOCAL statement_timeout` (`statementTimeoutMs`, 5000 by
+default, `null` to skip), `timestamps: 'utc'` for Prisma's `DateTime`, and the query's
+`AbortSignal`. `readOnly: false` is the single round trip for a read-only role.
+
+```ts
+import { prismaSource } from 'measurr/prisma'
+
+const main = prismaSource(prisma)
+// Built at import time, while tests mock `prisma` as null: read the client on each query.
+const lazy = prismaSource(() => prisma)
+```
+
+A client passed directly is checked when the source is built (it needs `$transaction` unless
+`readOnly: false`); a getter's client, and a client that is null, fail on the first query.
+
+`assertPrismaSchema(datasets, metadata, { timestamps? })` checks, without a database, that every
+table, column and implicit many-to-many table (`_<relation>` with `A` and `B`) a dataset reads
+is in the Prisma schema, and throws one error listing every mismatch. `prismaTables<Models>(metadata)`
+builds the tables from the same metadata: `table`, `leftJoin` and `innerJoin` by relation field,
+and `manyToMany` for an implicit join table. `metadata` is the DMMF (`Prisma.dmmf`, or any
+`{ models }` list) or a client (`prisma._runtimeDataModel`).
+
+Prisma 7's runtime data model is slimmer: its fields say only name, kind, type, relation name and
+column. On it, `assertPrismaSchema` matches tables by name in any schema and accepts
+`_<relation>` for every relation (it cannot tell a one-to-many from a many-to-many), and
+`timestamps: 'timestamptz'` and `leftJoin` / `innerJoin` fail, since they need native types
+and foreign keys. Pass the DMMF from a generator for those.
 
 `concurrency` on `createAnalytics` keeps a dashboard from taking every connection of the pool.
 

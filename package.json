@@ -98,7 +98,7 @@
 		"test": "bun test",
 		"lint": "bun run typecheck && biome check",
 		"lint:write": "bun run typecheck && biome check --write",
-		"typecheck": "tsgo --noEmit",
+		"typecheck": "tsgo --noEmit && tsgo --noEmit -p tsconfig.consumer.json",
 		"prepare": "husky",
 		"verify:package": "node scripts/verify-package.mjs"
 	},

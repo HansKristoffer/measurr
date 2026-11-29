@@ -10,6 +10,7 @@ import {
 	startOfLocalDay,
 	startOfLocalHour
 } from './period.js'
+import * as measurr from './index.js'
 
 // A Wednesday, 10:00 UTC.
 const NOW = new Date('2026-10-07T10:00:00Z')
@@ -85,6 +86,13 @@ describe('periods', () => {
 		expect(() =>
 			resolvePeriod({ from: '2026-02-01', to: '2026-01-01' }, 'UTC', NOW)
 		).toThrow(/starts/)
+	})
+
+	test('measurr exports localDate, so app code turns instants into the days a period counts', () => {
+		// 23:30 UTC on 31 October is already 1 November in Copenhagen.
+		const instant = new Date('2026-10-31T23:30:00Z')
+		expect(measurr.localDate(instant, 'Europe/Copenhagen')).toBe('2026-11-01')
+		expect(measurr.localDate(instant, 'UTC')).toBe('2026-10-31')
 	})
 
 	test('localDate and localHour agree with Intl across every DST transition', () => {

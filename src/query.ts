@@ -453,8 +453,23 @@ export type QueryRules<DS, Q> = [RulesOf<DS, Q>] extends [never]
 // ---------------------------------------------------------------------------------------------
 // Runtime schemas
 
-const isoDate = z.iso
-	.date()
+const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
+
+/** A real calendar day; the pattern has checked the shape and that month and day are in range. */
+function isCalendarDate(date: string): boolean {
+	const year = Number(date.slice(0, 4))
+	const month = Number(date.slice(5, 7))
+	const day = Number(date.slice(8, 10))
+	const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
+	return day <= (month === 2 && leap ? 29 : (DAYS_IN_MONTH[month - 1] ?? 0))
+}
+
+// Not `z.iso.date()`: its JSON Schema carries a 290-character leap-year pattern, repeated for
+// every date a model's schema offers. The short pattern plus a refinement accepts the same dates.
+const isoDate = z
+	.string()
+	.regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/)
+	.refine(isCalendarDate, 'Not a calendar date')
 	.describe('A date, YYYY-MM-DD.') as unknown as z.ZodType<IsoDate>
 
 const isoHour = z
@@ -675,14 +690,12 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 				compareToPrevious: z
 					.boolean()
 					.optional()
-					.describe(
-						'Also return the previous period of the same length. Not for all-time periods.'
-					),
+					.describe("Same as compare: 'previousPeriod'."),
 				compare: z
 					.enum(['previousPeriod', 'previousYear'])
 					.optional()
 					.describe(
-						'Also return the previous period of the same length (previousPeriod) or the same dates one year earlier (previousYear). Not for all-time periods.'
+						'Also return the previous period: the same length just before (previousPeriod) or the same dates a year earlier (previousYear). Not for all-time periods.'
 					)
 			}),
 			sort: z

@@ -302,6 +302,36 @@ describe('prismaSource', () => {
 	})
 })
 
+describe('prismaSource with a client that is not there yet', () => {
+	const statement = { text: 'SELECT 1', values: [] }
+
+	test('a client mocked as null builds, and fails only on a query', () => {
+		const source = prismaSource(null as unknown as PrismaClientLike)
+		expect(source.dialect.name).toBe('postgres')
+		expect(() => source.execute(statement)).toThrow(/no Prisma client/)
+	})
+
+	test('a getter reads the client on each query', async () => {
+		let current: PrismaClientLike | null = null
+		const source = prismaSource(() => current as PrismaClientLike, {
+			readOnly: false
+		})
+		expect(() => source.execute(statement)).toThrow(/no Prisma client/)
+
+		current = { $queryRawUnsafe: async () => [{ n: 1 }] as never }
+		expect(await source.execute(statement)).toEqual([{ n: 1 }])
+		current = { $queryRawUnsafe: async () => [{ n: 2 }] as never }
+		expect(await source.execute(statement)).toEqual([{ n: 2 }])
+	})
+
+	test("a getter's client still needs $transaction for readOnly, checked on the query", () => {
+		const source = prismaSource(() => ({
+			$queryRawUnsafe: async () => [] as never
+		}))
+		expect(() => source.execute(statement)).toThrow(/\$transaction/)
+	})
+})
+
 describe('prismaTenantFilter and prismaPeriodFilter', () => {
 	test('converts measurr Tenant and ResolvedPeriod into Prisma where inputs', () => {
 		expect(prismaTenantFilter(allTenants)).toBeUndefined()
@@ -470,6 +500,99 @@ describe('prismaTables and assertPrismaSchema', () => {
 			left: { kind: 'column', column: 'B' }, // Post is second alphabetically -> "B"
 			right: { kind: 'column', column: 'id' }
 		})
+	})
+
+	test("assertPrismaSchema and manyToMany work on Prisma 7's slim runtime data model", () => {
+		// What Prisma 7.8 generates for `prisma._runtimeDataModel`: per field only name, kind, type,
+		// relationName and dbName, per model only fields and dbName (no isList, isId,
+		// relationFromFields, nativeType or schema).
+		const prisma7 = {
+			_runtimeDataModel: {
+				models: Object.fromEntries(
+					PRISMA_DMMF.dmmf.datamodel.models.map((model) => [
+						model.name,
+						{
+							dbName: model.dbName,
+							fields: model.fields.map((field) => ({
+								name: field.name,
+								kind: field.kind,
+								type: field.type,
+								relationName:
+									'relationName' in field ? field.relationName : undefined,
+								dbName: 'dbName' in field ? field.dbName : undefined
+							}))
+						}
+					])
+				)
+			}
+		}
+
+		const db = prismaTables<PrismaModels>(prisma7)
+		const booking = db.table('Booking')
+		const labels = db.manyToMany(booking, 'labels', 'Label')
+		expect(labels.table.ref.name).toBe('_BookingToLabel')
+		expect(() => db.leftJoin(db.table('Venue'), 'bookings', 'Booking')).toThrow(
+			/no relationFromFields .*pass the DMMF/
+		)
+
+		const helperDataset = defineDataset({
+			key: 'helper',
+			label: 'Bookings',
+			description: 'Bookings',
+			from: booking,
+			tenantColumn: null,
+			time: null,
+			measures: { n: measure.count({ label: 'N' }) },
+			dimensions: {
+				label: dimension.manyToMany({
+					label: 'Label',
+					through: labels.through('id', 'name')
+				})
+			}
+		})
+		expect(() => assertPrismaSchema([helperDataset], prisma7)).not.toThrow()
+
+		// gey-mono's shape: the implicit table written by hand, the model tables with a schema
+		// the runtime model does not know.
+		const byHand = (joinTable: string) => {
+			const bookings = table<BookingModel>('bookings', { schema: 'app' })
+			const link = table<{ A: string; B: string }>(joinTable)
+			const label = link.leftJoin(
+				table<LabelModel>('labels', { schema: 'app' }),
+				(l) => eq(l.col('id'), link.col('B'))
+			)
+			return defineDataset({
+				key: 'byHand',
+				label: 'Bookings',
+				description: 'Bookings',
+				from: bookings,
+				tenantColumn: null,
+				time: null,
+				measures: { n: measure.count({ label: 'N' }) },
+				dimensions: {
+					label: dimension.manyToMany({
+						label: 'Label',
+						through: {
+							table: link,
+							on: eq(link.col('A'), bookings.col('id')),
+							key: label.col('id'),
+							name: label.col('name')
+						}
+					})
+				}
+			})
+		}
+		expect(() =>
+			assertPrismaSchema([byHand('_BookingToLabel')], prisma7)
+		).not.toThrow()
+		expect(() =>
+			assertPrismaSchema([byHand('_BookingToLabels')], prisma7)
+		).toThrow(/table "_BookingToLabels" does not exist/)
+		expect(() =>
+			assertPrismaSchema([byHand('_BookingToLabel')], prisma7, {
+				timestamps: 'timestamptz'
+			})
+		).toThrow(/no native types .*pass the DMMF/)
 	})
 
 	test('assertPrismaSchema catches table drift, @map column drift and timestamptz mismatch with actionable hints', () => {
