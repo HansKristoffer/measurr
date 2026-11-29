@@ -931,6 +931,19 @@ const lazy = prismaSource(() => prisma)
 A client passed directly is checked when the source is built (it needs `$transaction` unless
 `readOnly: false`); a getter's client, and a client that is null, fail on the first query.
 
+`assertPrismaSchema(datasets, metadata, { timestamps? })` checks, without a database, that every
+table, column and implicit many-to-many table (`_<relation>` with `A` and `B`) a dataset reads
+is in the Prisma schema, and throws one error listing every mismatch. `prismaTables<Models>(metadata)`
+builds the tables from the same metadata: `table`, `leftJoin` and `innerJoin` by relation field,
+and `manyToMany` for an implicit join table. `metadata` is the DMMF (`Prisma.dmmf`, or any
+`{ models }` list) or a client (`prisma._runtimeDataModel`).
+
+Prisma 7's runtime data model is slimmer: its fields say only name, kind, type, relation name and
+column. On it, `assertPrismaSchema` matches tables by name in any schema and accepts
+`_<relation>` for every relation (it cannot tell a one-to-many from a many-to-many), and
+`timestamps: 'timestamptz'` and `leftJoin` / `innerJoin` fail, since they need native types
+and foreign keys. Pass the DMMF from a generator for those.
+
 `concurrency` on `createAnalytics` keeps a dashboard from taking every connection of the pool.
 
 **`measurr/clickhouse`** `clickhouseDialect()`: typed `{pN:Type}` parameters, backquoted

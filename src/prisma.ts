@@ -288,7 +288,27 @@ type NormalizedPrismaSchema = {
 	readonly modelsByName: ReadonlyMap<string, NormalizedModel>
 	readonly modelsByDbTable: ReadonlyMap<string, NormalizedModel>
 	readonly implicitJoinTables: ReadonlyMap<string, ImplicitJoinTableMeta>
+	/**
+	 * Prisma 7's `prisma._runtimeDataModel`: fields carry only `name`, `kind`, `type`,
+	 * `relationName` and `dbName`, and models no `schema`. Without `isList` or
+	 * `relationFromFields` a one-to-many relation looks like a many-to-many one, so every
+	 * relation counts as a possible implicit join table; tables match by name in any schema.
+	 */
+	readonly slim: boolean
 }
+
+/** Prisma 7 prunes the runtime data model: no field anywhere says whether it is a list. */
+function isSlimDataModel(
+	models: readonly (readonly [string, PrismaModelMeta])[]
+): boolean {
+	return models.every(([, model]) =>
+		model.fields.every((field) => field.isList === undefined)
+	)
+}
+
+/** What to pass instead when the metadata is Prisma 7's slim runtime data model. */
+const SLIM_HINT =
+	"Prisma 7's prisma._runtimeDataModel leaves it out; pass the DMMF (`Prisma.dmmf` before Prisma 7, or a DMMF generator) instead"
 
 function dbTableKey(schema: string | undefined, name: string): string {
 	return `${schema ?? ''}\u0000${name}`
@@ -317,8 +337,10 @@ function extractModels(
 function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 	const modelsByName = new Map<string, NormalizedModel>()
 	const modelsByDbTable = new Map<string, NormalizedModel>()
+	const models = extractModels(input)
+	const slim = isSlimDataModel(models)
 
-	for (const [keyName, rawModel] of extractModels(input)) {
+	for (const [keyName, rawModel] of models) {
 		const name = rawModel.name ?? keyName
 		const dbName = rawModel.dbName ?? name
 		const schema = rawModel.schema ?? undefined
@@ -369,22 +391,15 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 	const implicitJoinTables = new Map<string, ImplicitJoinTableMeta>()
 	for (const model of modelsByName.values()) {
 		for (const field of model.fields.values()) {
-			if (
-				field.kind !== 'object' ||
-				!field.isList ||
-				field.relationFromFields.length > 0
-			) {
-				continue
-			}
+			if (!mayBeImplicitManyToMany(field, slim)) continue
 			const other = modelsByName.get(field.type)
 			if (!other) continue
 			// Confirm the opposite side is also a list relation without relationFromFields.
 			const back = [...other.fields.values()].find(
 				(candidate) =>
-					candidate.kind === 'object' &&
+					candidate !== field &&
 					candidate.type === model.name &&
-					candidate.isList &&
-					candidate.relationFromFields.length === 0 &&
+					mayBeImplicitManyToMany(candidate, slim) &&
 					(field.relationName
 						? candidate.relationName === field.relationName
 						: true)
@@ -406,7 +421,22 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 		}
 	}
 
-	return { modelsByName, modelsByDbTable, implicitJoinTables }
+	return { modelsByName, modelsByDbTable, implicitJoinTables, slim }
+}
+
+/** A list relation without foreign keys; on the slim runtime model, any relation (see `slim`). */
+function mayBeImplicitManyToMany(
+	field: NormalizedField,
+	slim: boolean
+): boolean {
+	if (field.kind !== 'object') return false
+	if (slim) return field.relationName !== undefined
+	return field.isList && field.relationFromFields.length === 0
+}
+
+/** The model a dataset table names; the slim runtime model has no schemas, so any schema matches. */
+function tableKey(schema: NormalizedPrismaSchema, ref: TableRef): string {
+	return dbTableKey(schema.slim ? undefined : ref.schema, ref.name)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -584,9 +614,11 @@ export function prismaTables<Models extends Record<string, object>>(
 			if (!back || backCandidates.length > 1) {
 				throw new Error(
 					`Cannot infer FK columns for ${parentModelName}.${relationField} -> ${targetModelName}: ` +
-						(backCandidates.length > 1
-							? 'multiple relations exist; name the relation with @relation("...")'
-							: 'no owning relation found on target model')
+						(schema.slim
+							? `the metadata has no relationFromFields (${SLIM_HINT})`
+							: backCandidates.length > 1
+								? 'multiple relations exist; name the relation with @relation("...")'
+								: 'no owning relation found on target model')
 				)
 			}
 			for (let i = 0; i < back.relationFromFields.length; i++) {
@@ -652,11 +684,7 @@ export function prismaTables<Models extends Record<string, object>>(
 			const parentModel = getModel(parentModelName)
 			const targetModel = getModel(targetModelName)
 			const field = parentModel.fields.get(relationField)
-			if (
-				field?.kind !== 'object' ||
-				!field.isList ||
-				field.relationFromFields.length > 0
-			) {
+			if (!field || !mayBeImplicitManyToMany(field, schema.slim)) {
 				throw new Error(
 					`${parentModelName}.${relationField} is not an implicit many-to-many relation`
 				)
@@ -839,13 +867,19 @@ export function assertPrismaSchema(
 		reported.add(msg)
 		issues.push(msg)
 	}
+	const checkNativeTypes = options.timestamps === 'timestamptz'
+	if (checkNativeTypes && schema.slim) {
+		addIssue(
+			`timestamps: 'timestamptz' checks each DateTime for @db.Timestamptz, but the metadata has no native types (${SLIM_HINT})`
+		)
+	}
 
 	for (const dataset of datasets) {
 		const { tables, nodes } = collectDatasetNodes(dataset)
 		const missingTables = new Set<TableRef>()
 
 		for (const ref of tables) {
-			const key = dbTableKey(ref.schema, ref.name)
+			const key = tableKey(schema, ref)
 			if (
 				schema.modelsByDbTable.has(key) ||
 				schema.implicitJoinTables.has(key)
@@ -867,7 +901,7 @@ export function assertPrismaSchema(
 			walk(node, (inner) => {
 				if (inner.kind !== 'column') return
 				if (missingTables.has(inner.table)) return
-				const key = dbTableKey(inner.table.schema, inner.table.name)
+				const key = tableKey(schema, inner.table)
 				const implicit = schema.implicitJoinTables.get(key)
 				if (implicit) {
 					if (inner.column !== 'A' && inner.column !== 'B') {
@@ -892,7 +926,8 @@ export function assertPrismaSchema(
 					return
 				}
 				if (
-					options.timestamps === 'timestamptz' &&
+					checkNativeTypes &&
+					!schema.slim &&
 					field.type === 'DateTime' &&
 					field.nativeTypeName !== 'Timestamptz'
 				) {
