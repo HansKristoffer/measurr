@@ -915,6 +915,22 @@ const main: AnalyticsSource = {
 }
 ```
 
+**`measurr/prisma`** `prismaSource(prisma, options?)` is the first of those as one call: a
+read-only transaction with `SET LOCAL statement_timeout` (`statementTimeoutMs`, 5000 by
+default, `null` to skip), `timestamps: 'utc'` for Prisma's `DateTime`, and the query's
+`AbortSignal`. `readOnly: false` is the single round trip for a read-only role.
+
+```ts
+import { prismaSource } from 'measurr/prisma'
+
+const main = prismaSource(prisma)
+// Built at import time, while tests mock `prisma` as null: read the client on each query.
+const lazy = prismaSource(() => prisma)
+```
+
+A client passed directly is checked when the source is built (it needs `$transaction` unless
+`readOnly: false`); a getter's client, and a client that is null, fail on the first query.
+
 `concurrency` on `createAnalytics` keeps a dashboard from taking every connection of the pool.
 
 **`measurr/clickhouse`** `clickhouseDialect()`: typed `{pN:Type}` parameters, backquoted

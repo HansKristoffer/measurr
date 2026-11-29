@@ -99,9 +99,13 @@ function raceWithAbort<T>(
 /**
  * Builds a Postgres `AnalyticsSource` backed by any `PrismaClient` (or `$extends` client).
  * Defaults to `timestamps: 'utc'`, `readOnly: true` and `statementTimeoutMs: 5_000`.
+ *
+ * Pass a getter (`() => prisma`) to read the client on each query instead of when the source is
+ * built, for a module that builds its source at import time while tests mock `prisma` as null or
+ * swap it. A client given directly is checked at once; a getter's on its first query.
  */
 export function prismaSource(
-	prisma: PrismaClientLike,
+	prisma: PrismaClientLike | (() => PrismaClientLike),
 	options: PrismaSourceOptions = {}
 ): AnalyticsSource {
 	const timestamps = options.timestamps ?? 'utc'
@@ -116,21 +120,35 @@ export function prismaSource(
 			`statementTimeoutMs must be a positive integer or null (got ${timeoutMs})`
 		)
 	}
-	if (readOnly && typeof prisma.$transaction !== 'function') {
-		throw new Error(
-			'prismaSource({ readOnly: true }) requires a Prisma client with $transaction; pass readOnly: false for a read-only connection role'
-		)
+
+	const checkClient = (client: PrismaClientLike | null | undefined) => {
+		if (client == null) {
+			throw new Error(
+				'prismaSource has no Prisma client: the client or the getter gave null or undefined'
+			)
+		}
+		if (readOnly && typeof client.$transaction !== 'function') {
+			throw new Error(
+				'prismaSource({ readOnly: true }) requires a Prisma client with $transaction; pass readOnly: false for a read-only connection role'
+			)
+		}
+		return client
 	}
+	// A client mocked as null (a test without a database) fails on its first query, not here.
+	if (typeof prisma !== 'function' && prisma != null) checkClient(prisma)
+	const clientOf = () =>
+		checkClient(typeof prisma === 'function' ? prisma() : prisma)
 
 	return {
 		dialect: postgresDialect({ timestamps }),
 		execute: ({ text, values }, execution) => {
 			const signal = execution?.signal
 			signal?.throwIfAborted()
+			const client = clientOf()
 
 			const run =
-				readOnly && prisma.$transaction
-					? prisma.$transaction<Row[]>(
+				readOnly && client.$transaction
+					? client.$transaction<Row[]>(
 							async (tx: PrismaTx) => {
 								await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
 								if (timeoutMs !== null) {
@@ -147,7 +165,7 @@ export function prismaSource(
 								})
 							}
 						)
-					: prisma.$queryRawUnsafe<Row[]>(text, ...values)
+					: client.$queryRawUnsafe<Row[]>(text, ...values)
 
 			return raceWithAbort(run, signal)
 		}

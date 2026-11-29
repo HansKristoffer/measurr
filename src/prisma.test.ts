@@ -302,6 +302,36 @@ describe('prismaSource', () => {
 	})
 })
 
+describe('prismaSource with a client that is not there yet', () => {
+	const statement = { text: 'SELECT 1', values: [] }
+
+	test('a client mocked as null builds, and fails only on a query', () => {
+		const source = prismaSource(null as unknown as PrismaClientLike)
+		expect(source.dialect.name).toBe('postgres')
+		expect(() => source.execute(statement)).toThrow(/no Prisma client/)
+	})
+
+	test('a getter reads the client on each query', async () => {
+		let current: PrismaClientLike | null = null
+		const source = prismaSource(() => current as PrismaClientLike, {
+			readOnly: false
+		})
+		expect(() => source.execute(statement)).toThrow(/no Prisma client/)
+
+		current = { $queryRawUnsafe: async () => [{ n: 1 }] as never }
+		expect(await source.execute(statement)).toEqual([{ n: 1 }])
+		current = { $queryRawUnsafe: async () => [{ n: 2 }] as never }
+		expect(await source.execute(statement)).toEqual([{ n: 2 }])
+	})
+
+	test("a getter's client still needs $transaction for readOnly, checked on the query", () => {
+		const source = prismaSource(() => ({
+			$queryRawUnsafe: async () => [] as never
+		}))
+		expect(() => source.execute(statement)).toThrow(/\$transaction/)
+	})
+})
+
 describe('prismaTenantFilter and prismaPeriodFilter', () => {
 	test('converts measurr Tenant and ResolvedPeriod into Prisma where inputs', () => {
 		expect(prismaTenantFilter(allTenants)).toBeUndefined()
