@@ -60,8 +60,8 @@ function setup(
 			totals: number | null
 		}
 		forecast?: (input: ResolverInput<typeof visits, 'forecast', Ctx>) => {
-			rows: readonly (number | null)[]
-			totals: number | null
+			rows: readonly number[]
+			totals: number
 		}
 	} = {}
 ) {
@@ -184,6 +184,7 @@ describe('resolved measures', () => {
 
 	test('count results are never null, and a non-finite value is null', async () => {
 		const { analytics } = setup({
+			// @ts-expect-error count resolvers cannot return null; runtime still coerces to 0
 			forecast: () => ({ rows: [null, Number.NaN], totals: null }),
 			perVisit: () => ({ rows: [Number.POSITIVE_INFINITY, 1], totals: 2 })
 		})
@@ -263,6 +264,18 @@ describe('resolved measures', () => {
 describe('resolved measure definitions', () => {
 	test('createAnalytics needs a resolver for every resolved measure', () => {
 		expect(() =>
+			// @ts-expect-error resolvers is required when a dataset has resolved measures
+			createAnalytics({
+				datasets: [visits],
+				sources: {
+					main: { dialect: postgresDialect(), execute: async () => [] }
+				},
+				tenant: () => 't1',
+				authorizeField: () => true
+			})
+		).toThrow('Dataset visits resolves perVisit in the app')
+
+		expect(() =>
 			createAnalytics({
 				datasets: [visits],
 				sources: {
@@ -288,7 +301,7 @@ describe('resolved measure definitions', () => {
 				resolvers: {
 					visits: {
 						perVisit: () => ({ rows: [], totals: null }),
-						forecast: () => ({ rows: [], totals: null }),
+						forecast: () => ({ rows: [], totals: 0 }),
 						// @ts-expect-error visits is a SQL measure
 						visits: () => ({ rows: [], totals: null })
 					}

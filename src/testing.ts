@@ -66,7 +66,11 @@ export async function checkDatasetContract(
 ): Promise<ContractReport> {
 	const { dataset } = options
 	const timezone = options.timezone ?? 'Pacific/Auckland'
-	const period = options.period ?? { last: { days: 365 } }
+	const period =
+		options.period ??
+		(Object.keys(dataset.time).length === 0
+			? ({ all: true } as const)
+			: { last: { days: 365 } })
 	const emptyTenant =
 		options.emptyTenant ??
 		(typeof options.tenant === 'number' ? -1 : '__contract_empty_tenant__')
@@ -315,9 +319,12 @@ export async function assertDatasetContract(
 	return report
 }
 
-export type MetricContractOptions<Ctx> = {
+export type MetricContractOptions<
+	Ctx,
+	M extends readonly AnyMetric[] = readonly AnyMetric[]
+> = {
 	/** Anything with the registry's `metrics`, `keys` and `run`. */
-	registry: Pick<MetricRegistry<readonly AnyMetric[], Ctx>, 'metrics' | 'run'>
+	registry: Pick<MetricRegistry<M, Ctx>, 'metrics' | 'run'>
 	/** A caller `canRun` allows every metric for, with seeded rows in its scope. */
 	ctx: Ctx
 	/** Defaults to the last 30 days. */
@@ -329,14 +336,17 @@ export type MetricContractOptions<Ctx> = {
  * none fails, that each draws its own `kind`, and that a metric over a time range has a
  * previous period while a snapshot has none.
  */
-export async function checkMetricContract<Ctx>(
-	options: MetricContractOptions<Ctx>
-): Promise<ContractReport> {
+export async function checkMetricContract<
+	Ctx,
+	M extends readonly AnyMetric[] = readonly AnyMetric[]
+>(options: MetricContractOptions<Ctx, M>): Promise<ContractReport> {
 	const { registry } = options
 	const chunks = await Array.fromAsync(
 		registry.run(
 			{
-				metrics: registry.metrics.map((metric) => ({ key: metric.key })),
+				metrics: registry.metrics.map((metric) => ({
+					key: metric.key as M[number]['key']
+				})),
 				period: options.period ?? { last: { days: 30 } },
 				compareToPrevious: true
 			},
@@ -364,9 +374,10 @@ export async function checkMetricContract<Ctx>(
 }
 
 /** Runs `checkMetricContract` and throws with every failed check listed. */
-export async function assertMetricContract<Ctx>(
-	options: MetricContractOptions<Ctx>
-): Promise<ContractReport> {
+export async function assertMetricContract<
+	Ctx,
+	M extends readonly AnyMetric[] = readonly AnyMetric[]
+>(options: MetricContractOptions<Ctx, M>): Promise<ContractReport> {
 	const report = await checkMetricContract(options)
 	const failed = report.checks.filter((entry) => !entry.ok)
 	if (failed.length > 0) {

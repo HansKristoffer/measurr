@@ -6,10 +6,18 @@ import {
 	type TableRef,
 	type TimeBucketUnit,
 	type TimePartName,
-	directChildren,
+	caseWhen,
+	forEachChild,
+	not,
 	rootOf
 } from './expr.js'
-import { DEFAULT_PERIOD, type PeriodInput } from './period.js'
+import {
+	DEFAULT_PERIOD,
+	type IsoDate,
+	type IsoHour,
+	type PeriodInput
+} from './period.js'
+import { didYouMeanSuffix } from './suggest.js'
 
 declare const ratioBrand: unique symbol
 
@@ -76,6 +84,91 @@ export type RatioMeasure<
 	readonly denominator: B
 }
 
+/** Post-aggregation arithmetic tree built by `measure.formula`. */
+export type FormulaExpr<Key extends string = string> =
+	| { readonly kind: 'ref'; readonly key: Key }
+	| { readonly kind: 'const'; readonly value: number }
+	| {
+			readonly kind: 'op'
+			readonly op: '+' | '-' | '*' | '/'
+			readonly left: FormulaExpr<Key>
+			readonly right: FormulaExpr<Key>
+	  }
+
+/** Fluent builder value inside `measure.formula((m) => ...)`. */
+export class FormulaTerm<Refs extends string = never> {
+	readonly refs!: Refs
+
+	constructor(
+		readonly expr: FormulaExpr<Refs>,
+		readonly used: readonly Refs[]
+	) {}
+
+	private combine<Other extends string>(
+		op: '+' | '-' | '*' | '/',
+		other: FormulaTerm<Other> | number
+	): FormulaTerm<Refs | Other> {
+		if (typeof other === 'number') {
+			if (!Number.isFinite(other)) {
+				throw new Error(
+					`Formula constant must be a finite number (got ${other})`
+				)
+			}
+			return new FormulaTerm<Refs | Other>(
+				{
+					kind: 'op',
+					op,
+					left: this.expr,
+					right: { kind: 'const', value: other }
+				},
+				this.used
+			)
+		}
+		return new FormulaTerm<Refs | Other>(
+			{ kind: 'op', op, left: this.expr, right: other.expr },
+			[...this.used, ...other.used]
+		)
+	}
+
+	add<Other extends string = never>(
+		other: FormulaTerm<Other> | number
+	): FormulaTerm<Refs | Other> {
+		return this.combine('+', other)
+	}
+
+	sub<Other extends string = never>(
+		other: FormulaTerm<Other> | number
+	): FormulaTerm<Refs | Other> {
+		return this.combine('-', other)
+	}
+
+	mul<Other extends string = never>(
+		other: FormulaTerm<Other> | number
+	): FormulaTerm<Refs | Other> {
+		return this.combine('*', other)
+	}
+
+	div<Other extends string = never>(
+		other: FormulaTerm<Other> | number
+	): FormulaTerm<Refs | Other> {
+		return this.combine('/', other)
+	}
+}
+
+export type FormulaMeasure<
+	R extends 'number' | 'ratio' = 'number' | 'ratio',
+	Refs extends string = string
+> = {
+	readonly kind: 'formula'
+	readonly result: R
+	readonly label: string
+	readonly description: string | undefined
+	/** A formula also needs the access of every measure it references. */
+	readonly access: string | undefined
+	readonly expr: FormulaExpr<Refs>
+	readonly refs: readonly Refs[]
+}
+
 /**
  * A value the app computes after the query runs, from the measures it `uses` in each row and
  * from anything else it can reach (another database, a forecast). The `resolvers` option of
@@ -98,6 +191,7 @@ export type AnyMeasure =
 	| AggregateMeasure
 	| ShareMeasure
 	| RatioMeasure
+	| FormulaMeasure
 	| ResolvedMeasure
 
 /** The TypeScript type of a measure's value in a result row. */
@@ -115,7 +209,8 @@ function aggregate<R extends 'count' | 'number', Access extends string>(
 	result: R,
 	fn: Extract<ExprNode, { kind: 'aggregate' }>['fn'],
 	arg: Expr<SqlType> | null,
-	options: Filtered<Access>
+	options: Filtered<Access>,
+	percentile?: number
 ): AggregateMeasure<R> & Marked<NoInfer<Access>> {
 	return {
 		kind: 'aggregate',
@@ -127,9 +222,27 @@ function aggregate<R extends 'count' | 'number', Access extends string>(
 			kind: 'aggregate',
 			fn,
 			arg: arg?.node ?? null,
-			where: options.where?.node ?? null
+			where: options.where?.node ?? null,
+			...(percentile !== undefined && { percentile })
 		}
 	}
+}
+
+type FormulaRef<Base extends string> = {
+	<const K extends Base>(key: K): FormulaTerm<K>
+	(value: number): FormulaTerm<never>
+}
+
+function formulaRef<const K extends string>(key: K): FormulaTerm<K>
+function formulaRef(value: number): FormulaTerm<never>
+function formulaRef(input: string | number): FormulaTerm<string> {
+	if (typeof input === 'number') {
+		if (!Number.isFinite(input)) {
+			throw new Error(`Formula constant must be a finite number (got ${input})`)
+		}
+		return new FormulaTerm<never>({ kind: 'const', value: input }, [])
+	}
+	return new FormulaTerm({ kind: 'ref', key: input }, [input])
 }
 
 export const measure = {
@@ -156,6 +269,18 @@ export const measure = {
 		return aggregate('count', 'countDistinct', expr, options)
 	},
 
+	/**
+	 * Approximate count of distinct non-null values of `expr`: compiles to `uniq()` / `uniqIf()`
+	 * on ClickHouse (much faster and lighter on memory than `uniqExact`), and falls back to exact
+	 * `count(DISTINCT ...)` on Postgres and `measurr/rows`.
+	 */
+	approxCountDistinct<Access extends string = never>(
+		expr: Expr<SqlType>,
+		options: Filtered<Access>
+	): AggregateMeasure<'count'> & Marked<NoInfer<Access>> {
+		return aggregate('count', 'approxCountDistinct', expr, options)
+	},
+
 	sum<Access extends string = never>(
 		expr: Expr<'number'>,
 		options: Filtered<Access>
@@ -170,11 +295,57 @@ export const measure = {
 		return aggregate('number', 'avg', expr, options)
 	},
 
+	min<Access extends string = never>(
+		expr: Expr<'number'>,
+		options: Filtered<Access>
+	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
+		return aggregate('number', 'min', expr, options)
+	},
+
+	max<Access extends string = never>(
+		expr: Expr<'number'>,
+		options: Filtered<Access>
+	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
+		return aggregate('number', 'max', expr, options)
+	},
+
 	median<Access extends string = never>(
 		expr: Expr<'number'>,
 		options: Filtered<Access>
 	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
 		return aggregate('number', 'median', expr, options)
+	},
+
+	/** Interpolated percentile `p` strictly between 0 and 1 (e.g. `0.95` for p95). */
+	percentile<Access extends string = never>(
+		expr: Expr<'number'>,
+		p: number,
+		options: Filtered<Access>
+	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
+		if (!Number.isFinite(p) || p <= 0 || p >= 1) {
+			throw new Error(
+				`percentile ${options.label}: p must be strictly between 0 and 1 (got ${p})`
+			)
+		}
+		return aggregate('number', 'percentile', expr, options, p)
+	},
+
+	/**
+	 * Approximate percentile `p` strictly between 0 and 1: compiles to `quantileOrNull(p)` /
+	 * `quantileIfOrNull(p)` on ClickHouse, and falls back to `percentile_cont(p)` on Postgres
+	 * and exact linear interpolation on `measurr/rows`.
+	 */
+	approxPercentile<Access extends string = never>(
+		expr: Expr<'number'>,
+		p: number,
+		options: Filtered<Access>
+	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
+		if (!Number.isFinite(p) || p <= 0 || p >= 1) {
+			throw new Error(
+				`approxPercentile ${options.label}: p must be strictly between 0 and 1 (got ${p})`
+			)
+		}
+		return aggregate('number', 'approxPercentile', expr, options, p)
 	},
 
 	/**
@@ -222,7 +393,36 @@ export const measure = {
 		}
 	},
 
+	formula,
 	resolved
+}
+
+/**
+ * Post-aggregation arithmetic over other SQL measures of this dataset (`+`, `-`, `*`, `/`).
+ * `defineDataset` checks that every referenced measure exists without cycles.
+ */
+function formula<Refs extends string, Access extends string = never>(
+	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
+	options: Described<Access> & { result?: 'number' | undefined }
+): FormulaMeasure<'number', Refs> & Marked<NoInfer<Access>>
+function formula<Refs extends string, Access extends string = never>(
+	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
+	options: Described<Access> & { result: 'ratio' }
+): FormulaMeasure<'ratio', Refs> & Marked<NoInfer<Access>>
+function formula(
+	build: (ref: FormulaRef<string>) => FormulaTerm<string>,
+	options: Described & { result?: 'number' | 'ratio' | undefined }
+): FormulaMeasure {
+	const built = build(formulaRef)
+	return {
+		kind: 'formula',
+		result: options.result ?? 'number',
+		label: options.label,
+		description: options.description,
+		access: options.access,
+		expr: built.expr,
+		refs: [...new Set(built.used)]
+	}
 }
 
 /**
@@ -271,16 +471,23 @@ function resolved(
  */
 export type DimensionCategory = 'closed' | 'open' | 'numeric' | 'time'
 
+type RoleOption<G extends boolean, F extends boolean> =
+	| {
+			/** Only offered for grouping. */
+			groupOnly?: G | undefined
+			filterOnly?: false | undefined
+	  }
+	| {
+			groupOnly?: false | undefined
+			/** Only offered for filtering. */
+			filterOnly?: F | undefined
+	  }
+
 type DimensionOptions<
 	G extends boolean = boolean,
 	F extends boolean = boolean,
 	Access extends string = string
-> = Described<Access> & {
-	/** Only offered for grouping. */
-	groupOnly?: G | undefined
-	/** Only offered for filtering. */
-	filterOnly?: F | undefined
-}
+> = Described<Access> & RoleOption<G, F>
 
 /** Time dimensions name themselves after their unit unless given a label. */
 type TimeDimensionOptions<
@@ -288,10 +495,11 @@ type TimeDimensionOptions<
 	F extends boolean,
 	Key,
 	Access extends string
-> = Omit<DimensionOptions<G, F, Access>, 'label'> & {
-	label?: string | undefined
-	labelFor?: ((key: Key) => string) | undefined
-}
+> = Omit<Described<Access>, 'label'> &
+	RoleOption<G, F> & {
+		label?: string | undefined
+		labelFor?: ((key: Key) => string) | undefined
+	}
 
 /**
  * `groupOnly: true` makes `filterable` the literal `false` (and `filterOnly`, `groupable`), so
@@ -343,7 +551,7 @@ export type RelationDimension<K = unknown> = DimensionBase<'open', K> & {
 	readonly lookup: DimensionLookup | undefined
 }
 
-export type ManyToManyDimension = DimensionBase<'open', string> & {
+export type ManyToManyDimension<K = unknown> = DimensionBase<'open', K> & {
 	readonly kind: 'manyToMany'
 	readonly table: TableRef
 	readonly on: ExprNode
@@ -370,14 +578,20 @@ export type TimePartDimension<T extends string = string> = DimensionBase<
 	readonly labelFor: ((key: number) => string) | undefined
 }
 
-export type TimeBucketDimension<T extends string = string> = DimensionBase<
-	'time',
-	string
-> & {
+type BucketKeyOf<U extends TimeBucketUnit> = U extends 'hour'
+	? IsoHour
+	: IsoDate
+
+type BucketLabelFor<K> = { fn(key: K): string }['fn']
+
+export type TimeBucketDimension<
+	T extends string = string,
+	U extends TimeBucketUnit = TimeBucketUnit
+> = DimensionBase<'time', BucketKeyOf<U>> & {
 	readonly kind: 'timeBucket'
 	readonly time: T
-	readonly unit: TimeBucketUnit
-	readonly labelFor: ((key: string) => string) | undefined
+	readonly unit: U
+	readonly labelFor: BucketLabelFor<BucketKeyOf<U>> | undefined
 }
 
 export type AnyDimension =
@@ -424,12 +638,18 @@ type EmptyOption = {
 }
 
 function base(options: DimensionOptions) {
+	const { label, groupOnly, filterOnly } = options
+	if (groupOnly && filterOnly) {
+		throw new Error(
+			`Dimension ${label} cannot be both groupOnly and filterOnly`
+		)
+	}
 	return {
-		label: options.label,
+		label,
 		description: options.description,
 		access: options.access,
-		groupable: options.filterOnly !== true,
-		filterable: options.groupOnly !== true
+		groupable: filterOnly !== true,
+		filterable: groupOnly !== true
 	}
 }
 
@@ -438,20 +658,11 @@ function base(options: DimensionOptions) {
  * say.
  */
 function withAccess<
-	D extends AnyDimension,
 	G extends boolean,
 	F extends boolean,
-	Access extends string
->(
-	_options:
-		| {
-				groupOnly?: G | undefined
-				filterOnly?: F | undefined
-				access?: Access | undefined
-		  }
-		| undefined,
-	dimension: D
-): D & DimensionAccess<G, F, NoInfer<Access>> {
+	Access extends string,
+	D extends AnyDimension
+>(dimension: D): D & DimensionAccess<G, F, NoInfer<Access>> {
 	return dimension as D & DimensionAccess<G, F, Access>
 }
 
@@ -484,29 +695,47 @@ function lookupOf(
 	return { table, tenantColumn }
 }
 
+type EnumLabelsFor<V, K extends string> = [NonNullable<V>] extends [never]
+	? Record<K, string>
+	: string extends NonNullable<V>
+		? Record<K, string>
+		: Record<NonNullable<V> & string, string>
+
+type EnumKeyFor<V, K extends string> = [NonNullable<V>] extends [never]
+	? K
+	: string extends NonNullable<V>
+		? K
+		: NonNullable<V> & string
+
 export const dimension = {
 	/**
-	 * A column holding one value of a closed set, such as a Prisma enum. `labels` names every
-	 * value the column's type can hold, so adding an enum value fails typecheck until it has a
-	 * label. A nullable column gives null keys.
+	 * A column holding one value of a closed set, such as a Prisma enum. `labels` autocompletes
+	 * and requires every value the column's union type can hold, so adding an enum value fails
+	 * typecheck directly on `labels`. A nullable column gives null keys.
 	 */
 	enum<
 		V extends string | null,
-		const K extends string,
+		const K extends string = string,
 		G extends boolean = boolean,
 		F extends boolean = boolean,
 		Access extends string = never
 	>(
-		expr: Expr<'string', V> & CoversValues<V, NoInfer<K>>,
+		expr: Expr<'string', V>,
 		options: DimensionOptions<G, F, Access> &
-			EmptyOption & { labels: Record<K, string> }
-	): EnumDimension<K, EmptyOf<V>> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+			EmptyOption & { labels: EnumLabelsFor<NoInfer<V>, K> }
+	): EnumDimension<EnumKeyFor<V, K>, EmptyOf<V>> &
+		DimensionAccess<G, F, NoInfer<Access>> {
+		return withAccess<
+			G,
+			F,
+			Access,
+			EnumDimension<EnumKeyFor<V, K>, EmptyOf<V>>
+		>({
 			...base(options),
 			category: 'closed',
 			kind: 'enum',
 			expr: expr.node,
-			values: options.labels,
+			values: options.labels as Readonly<Record<EnumKeyFor<V, K>, string>>,
 			empty: options.empty
 		})
 	},
@@ -530,12 +759,51 @@ export const dimension = {
 				values: Record<K, string>
 			}
 	): EnumDimension<K, EmptyOf<V>> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+		return withAccess<G, F, Access, EnumDimension<K, EmptyOf<V>>>({
 			...base(options),
 			category: 'closed',
 			kind: 'computed',
 			expr: options.expr.node,
 			values: options.values,
+			empty: options.empty
+		})
+	},
+
+	/**
+	 * A boolean column or predicate as a closed `'true' | 'false'` dimension. Labels default to
+	 * `'Yes'` and `'No'`; a nullable expression yields null keys.
+	 */
+	boolean<
+		V extends boolean | null,
+		G extends boolean = boolean,
+		F extends boolean = boolean,
+		Access extends string = never
+	>(
+		expr: Expr<'boolean', V>,
+		options: DimensionOptions<G, F, Access> &
+			EmptyOption & {
+				labels?: { true: string; false: string } | undefined
+			}
+	): EnumDimension<'true' | 'false', EmptyOf<V>> &
+		DimensionAccess<G, F, NoInfer<Access>> {
+		const computed = caseWhen([
+			[expr, 'true'],
+			[not(expr), 'false']
+		])
+		return withAccess<
+			G,
+			F,
+			Access,
+			EnumDimension<'true' | 'false', EmptyOf<V>>
+		>({
+			...base(options),
+			category: 'closed',
+			kind: 'computed',
+			expr: computed.node,
+			values: {
+				true: options.labels?.true ?? 'Yes',
+				false: options.labels?.false ?? 'No'
+			},
 			empty: options.empty
 		})
 	},
@@ -558,7 +826,7 @@ export const dimension = {
 			lookup?: LookupOption
 		}
 	): RelationDimension<Key> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+		return withAccess<G, F, Access, RelationDimension<Key>>({
 			...base(options),
 			category: 'open',
 			kind: 'relation',
@@ -578,7 +846,8 @@ export const dimension = {
 	 * and `through.on` links it to the dataset's table.
 	 */
 	manyToMany<
-		Row = unknown,
+		Row,
+		Key extends string | number,
 		G extends boolean = boolean,
 		F extends boolean = boolean,
 		Access extends string = never
@@ -587,7 +856,7 @@ export const dimension = {
 			through: {
 				table: Table<Row>
 				on: Expr<'boolean'>
-				key: Expr<'string' | 'number'>
+				key: Expr<Key extends number ? 'number' : 'string', Key | null>
 				name: Expr<'string'>
 			}
 			/** Explains the overlap to the reader of a grouped result. */
@@ -595,8 +864,8 @@ export const dimension = {
 			empty?: string | undefined
 			lookup?: LookupOption
 		}
-	): ManyToManyDimension & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+	): ManyToManyDimension<Key> & DimensionAccess<G, F, NoInfer<Access>> {
+		return withAccess<G, F, Access, ManyToManyDimension<Key>>({
 			...base(options),
 			category: 'open',
 			kind: 'manyToMany',
@@ -626,7 +895,7 @@ export const dimension = {
 			labelFor?: ((key: number) => string) | undefined
 		}
 	): NumberDimension & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+		return withAccess<G, F, Access, NumberDimension>({
 			...base(options),
 			category: 'numeric',
 			kind: 'number',
@@ -635,18 +904,19 @@ export const dimension = {
 		})
 	},
 
-	/** Day, ISO week (starting Monday) or month of a time field, in the tenant's timezone. */
+	/** Hour, day, ISO week (starting Monday), month, quarter or year of a time field, in the tenant's timezone. */
 	timeBucket<
 		const T extends string,
+		const U extends TimeBucketUnit,
 		G extends boolean = boolean,
 		F extends boolean = boolean,
 		Access extends string = never
 	>(
 		time: T,
-		unit: TimeBucketUnit,
-		options?: TimeDimensionOptions<G, F, string, Access>
-	): TimeBucketDimension<T> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+		unit: U,
+		options?: TimeDimensionOptions<G, F, BucketKeyOf<U>, Access>
+	): TimeBucketDimension<T, U> & DimensionAccess<G, F, NoInfer<Access>> {
+		return withAccess<G, F, Access, TimeBucketDimension<T, U>>({
 			...base({
 				...options,
 				label: options?.label ?? unit[0]?.toUpperCase() + unit.slice(1)
@@ -670,7 +940,7 @@ export const dimension = {
 		part: TimePartName,
 		options?: TimeDimensionOptions<G, F, number, Access>
 	): TimePartDimension<T> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess(options, {
+		return withAccess<G, F, Access, TimePartDimension<T>>({
 			...base({
 				...options,
 				label: options?.label ?? (part === 'isodow' ? 'Weekday' : 'Hour')
@@ -694,26 +964,122 @@ export type Dataset<
 	M extends Record<string, AnyMeasure> = Record<string, AnyMeasure>,
 	Dm extends Record<string, AnyDimension> = Record<string, AnyDimension>,
 	T extends string = string,
-	P extends PeriodInput = PeriodInput
+	P extends PeriodInput = PeriodInput,
+	S extends string | undefined = string | undefined
 > = {
 	readonly key: K
 	readonly label: string
 	readonly description: string
 	readonly from: TableRef
-	readonly source: string | undefined
+	readonly source: S
 	/** Null for a dataset without tenants, which only `allTenants` may query. */
 	readonly tenantColumn: ExprNode | null
 	readonly scope: ExprNode | null
 	readonly time: Readonly<Record<T, TimeField>>
-	readonly defaultTime: T
+	readonly defaultTime: [T] extends [never]
+		? null
+		: string extends T
+			? string | null
+			: T
 	/** Kept as a type, so results know whether a query without a period covers all time. */
 	readonly defaultPeriod: P
 	readonly measures: M
 	readonly dimensions: Dm
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: the widest dataset, used only as a constraint.
-export type AnyDataset = Dataset<string, any, any, string>
+export type AnyDataset = Dataset<
+	string,
+	Readonly<Record<string, AnyMeasure>>,
+	Readonly<Record<string, AnyDimension>>,
+	string
+>
+
+/** Autocomplete-friendly `ratio`, `formula` and `resolved` builders scoped to SQL measure keys `Base`. */
+export type DerivedMeasureHelpers<Base extends string> = {
+	ratio<
+		const A extends Base,
+		const B extends Base,
+		Access extends string = never
+	>(
+		numerator: A,
+		denominator: B,
+		options: Described<Access>
+	): RatioMeasure<A, B> & Marked<NoInfer<Access>>
+	formula: {
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result?: 'number' | undefined }
+		): FormulaMeasure<'number', Refs> & Marked<NoInfer<Access>>
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result: 'ratio' }
+		): FormulaMeasure<'ratio', Refs> & Marked<NoInfer<Access>>
+	}
+	resolved: {
+		<R extends MeasureResult, Access extends string = never>(
+			options: Described<Access> & { result: R; uses?: undefined }
+		): ResolvedMeasure<R, never> & Marked<NoInfer<Access>>
+		<
+			R extends MeasureResult,
+			const U extends Base,
+			Access extends string = never
+		>(
+			options: Described<Access> & { result: R; uses: readonly U[] }
+		): ResolvedMeasure<R, U> & Marked<NoInfer<Access>>
+	}
+}
+
+/** Autocomplete-friendly `dimension` builders with `timeBucket` and `timePart` scoped to `T`. */
+export type DimensionHelpers<T extends string> = Omit<
+	typeof dimension,
+	'timeBucket' | 'timePart'
+> & {
+	timeBucket<
+		const Time extends T,
+		const U extends TimeBucketUnit,
+		G extends boolean = boolean,
+		F extends boolean = boolean,
+		Access extends string = never
+	>(
+		time: Time,
+		unit: U,
+		options?: TimeDimensionOptions<G, F, BucketKeyOf<U>, Access>
+	): TimeBucketDimension<Time, U> & DimensionAccess<G, F, NoInfer<Access>>
+	timePart<
+		const Time extends T,
+		G extends boolean = boolean,
+		F extends boolean = boolean,
+		Access extends string = never
+	>(
+		time: Time,
+		part: TimePartName,
+		options?: TimeDimensionOptions<G, F, number, Access>
+	): TimePartDimension<Time> & DimensionAccess<G, F, NoInfer<Access>>
+}
+
+type MergeMeasures<M, DM> = [keyof DM] extends [never]
+	? M
+	: { [K in keyof (M & DM)]: (M & DM)[K] } & {}
+
+/**
+ * Keys two records share, or never. A record still typed by its constraint (a definition whose
+ * `dimensions` or `derivedMeasures` callback is not inferred yet) shares nothing.
+ */
+type SharedKeys<A, B> = string extends keyof A
+	? never
+	: string extends keyof B
+		? never
+		: keyof A & keyof B & string
+
+/** A derived measure may not reuse a measure's key. */
+type CheckDerivedCollision<M, DM> = [SharedKeys<M, DM>] extends [never]
+	? unknown
+	: { readonly duplicateDerivedMeasure: SharedKeys<M, DM> }
+
+/** A dimension may not reuse a measure's key: result rows hold both by key. */
+type CheckMeasureDimensionCollision<M, Dm> = [SharedKeys<M, Dm>] extends [never]
+	? unknown
+	: { readonly duplicateMeasureAndDimension: SharedKeys<M, Dm> }
 
 /** Measures the database computes: everything but resolved measures. */
 export type SqlMeasureKey<M> = {
@@ -721,8 +1087,8 @@ export type SqlMeasureKey<M> = {
 }[keyof M & string]
 
 /**
- * Ratio measures may only name other SQL measures of the same dataset, and resolved measures
- * may only use SQL measures.
+ * Ratio and formula measures may only name other SQL measures of the same dataset, and
+ * resolved measures may only use SQL measures.
  */
 type CheckMeasures<M> = {
 	[Key in keyof M]: M[Key] extends { kind: 'ratio' }
@@ -730,9 +1096,11 @@ type CheckMeasures<M> = {
 				numerator: Exclude<SqlMeasureKey<M>, Key>
 				denominator: Exclude<SqlMeasureKey<M>, Key>
 			}
-		: M[Key] extends { kind: 'resolved' }
-			? { uses: readonly SqlMeasureKey<M>[] }
-			: unknown
+		: M[Key] extends { kind: 'formula' }
+			? { refs: readonly Exclude<SqlMeasureKey<M>, Key>[] }
+			: M[Key] extends { kind: 'resolved' }
+				? { uses: readonly SqlMeasureKey<M>[] }
+				: unknown
 }
 
 /** Time dimensions may only name declared time fields. */
@@ -742,12 +1110,15 @@ type CheckDimensions<Dm, T extends string> = {
 		: unknown
 }
 
-export type DatasetDefinition<
+type TimelessPeriod = { readonly all: true }
+
+type DatasetDefinitionBase<
 	K extends string,
 	M extends Record<string, AnyMeasure>,
 	Dm extends Record<string, AnyDimension>,
 	T extends string,
-	P extends PeriodInput
+	S extends string | undefined = undefined,
+	DM extends Record<string, AnyMeasure> = Record<never, never>
 > = {
 	key: K
 	label: string
@@ -755,7 +1126,7 @@ export type DatasetDefinition<
 	description: string
 	from: { readonly ref: TableRef }
 	/** Which source (database) the dataset runs on; the default when there is one source. */
-	source?: string | undefined
+	source?: S
 	/**
 	 * The column every query is filtered by; the value comes from `tenant(ctx)`. `null` for a
 	 * dataset whose rows belong to no tenant (staff work, platform-wide records): only a caller
@@ -764,6 +1135,32 @@ export type DatasetDefinition<
 	tenantColumn: Expr<SqlType> | null
 	/** Always applied, for example excluding test rows. */
 	scope?: Expr<'boolean'> | undefined
+	measures: M & CheckMeasures<M>
+	/**
+	 * Optional ratio and resolved measures built with helpers scoped to `measures`' SQL keys,
+	 * giving IDE completion while typing. Merged into `dataset.measures`.
+	 */
+	derivedMeasures?:
+		| ((helpers: DerivedMeasureHelpers<SqlMeasureKey<NoInfer<M>>>) => DM)
+		| undefined
+	dimensions:
+		| (Dm & CheckDimensions<Dm, NoInfer<T>>)
+		| ((helpers: DimensionHelpers<NoInfer<T>>) => Dm)
+} & CheckDerivedCollision<NoInfer<M>, NoInfer<DM>> &
+	CheckMeasureDimensionCollision<
+		MergeMeasures<NoInfer<M>, NoInfer<DM>>,
+		NoInfer<Dm>
+	>
+
+export type DatasetDefinition<
+	K extends string,
+	M extends Record<string, AnyMeasure>,
+	Dm extends Record<string, AnyDimension>,
+	T extends string,
+	P extends PeriodInput,
+	S extends string | undefined = undefined,
+	DM extends Record<string, AnyMeasure> = Record<never, never>
+> = DatasetDefinitionBase<K, M, Dm, T, S, DM> & {
 	time: Record<T, { column: Expr<'timestamp'>; label: string }>
 	/** The time field periods apply to when a query names none; the first one by default. */
 	defaultTime?: NoInfer<T> | undefined
@@ -772,29 +1169,77 @@ export type DatasetDefinition<
 	 * state (units, organizations) sets `{ all: true }`.
 	 */
 	defaultPeriod?: P | undefined
-	measures: M & CheckMeasures<M>
-	dimensions: Dm & CheckDimensions<Dm, NoInfer<T>>
+}
+
+/** Definition for a timeless current-state dataset (`time: null`, always counting all rows). */
+export type TimelessDatasetDefinition<
+	K extends string,
+	M extends Record<string, AnyMeasure>,
+	Dm extends Record<string, AnyDimension>,
+	S extends string | undefined = undefined,
+	DM extends Record<string, AnyMeasure> = Record<never, never>
+> = DatasetDefinitionBase<K, M, Dm, never, S, DM> & {
+	/** `null` for a current-state dataset without a time column (defaults to `{ all: true }`). */
+	time: null
+	defaultTime?: undefined
+	defaultPeriod?: TimelessPeriod | undefined
 }
 
 /**
- * Declares a dataset: one fact table with its tenant column, time fields, measures and
- * dimensions. Keys stay literal types, so queries and result rows are typed from it.
+ * Declares a dataset: one fact table with its tenant column, time fields (or `time: null` for
+ * a current-state dataset), measures and dimensions. Keys stay literal types, so queries and
+ * result rows are typed from it.
  */
 export function defineDataset<
 	const K extends string,
 	const M extends Record<string, AnyMeasure>,
 	const Dm extends Record<string, AnyDimension>,
+	const S extends string | undefined = undefined,
+	const DM extends Record<string, AnyMeasure> = Record<never, never>
+>(
+	definition: TimelessDatasetDefinition<K, M, Dm, S, DM>
+): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, never, TimelessPeriod, S>
+export function defineDataset<
+	const K extends string,
+	const M extends Record<string, AnyMeasure>,
+	const Dm extends Record<string, AnyDimension>,
 	const T extends string,
-	const P extends PeriodInput = typeof DEFAULT_PERIOD
->(definition: DatasetDefinition<K, M, Dm, T, P>): Dataset<K, M, Dm, T, P> {
-	const timeEntries = Object.entries<{
-		column: Expr<'timestamp'>
-		label: string
-	}>(definition.time)
+	const P extends PeriodInput = typeof DEFAULT_PERIOD,
+	const S extends string | undefined = undefined,
+	const DM extends Record<string, AnyMeasure> = Record<never, never>
+>(
+	definition: DatasetDefinition<K, M, Dm, T, P, S, DM>
+): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, T, P, S>
+export function defineDataset(
+	definition:
+		| DatasetDefinition<
+				string,
+				Record<string, AnyMeasure>,
+				Record<string, AnyDimension>,
+				string,
+				PeriodInput,
+				string | undefined,
+				Record<string, AnyMeasure>
+		  >
+		| TimelessDatasetDefinition<
+				string,
+				Record<string, AnyMeasure>,
+				Record<string, AnyDimension>,
+				string | undefined,
+				Record<string, AnyMeasure>
+		  >
+): AnyDataset {
+	const isTimeless = definition.time === null
+	const timeEntries = isTimeless
+		? []
+		: Object.entries<{
+				column: Expr<'timestamp'>
+				label: string
+			}>(definition.time)
 	const firstTime = timeEntries[0]
-	if (!firstTime) {
+	if (!isTimeless && !firstTime) {
 		throw new Error(
-			`Dataset ${definition.key}: declare at least one time field`
+			`Dataset ${definition.key}: declare at least one time field (or pass time: null for a snapshot dataset)`
 		)
 	}
 
@@ -810,9 +1255,49 @@ export function defineDataset<
 			key,
 			{ column: field.column.node, label: field.label }
 		])
-	) as Record<T, TimeField>
+	) as Record<string, TimeField>
 
-	const dataset: Dataset<K, M, Dm, T, P> = {
+	if (
+		definition.defaultTime !== undefined &&
+		!(definition.defaultTime in time)
+	) {
+		throw new Error(
+			`Dataset ${definition.key}: defaultTime names unknown time field ${definition.defaultTime}${didYouMeanSuffix(definition.defaultTime, Object.keys(time))}`
+		)
+	}
+	if (
+		isTimeless &&
+		definition.defaultPeriod &&
+		!('all' in definition.defaultPeriod)
+	) {
+		throw new Error(
+			`Dataset ${definition.key}: a timeless dataset (time: null) can only use defaultPeriod { all: true }`
+		)
+	}
+
+	const derived = definition.derivedMeasures?.({
+		ratio: measure.ratio,
+		formula: measure.formula,
+		resolved: measure.resolved
+	} as DerivedMeasureHelpers<SqlMeasureKey<Record<string, AnyMeasure>>>)
+	if (derived) {
+		for (const key of Object.keys(derived)) {
+			if (Object.hasOwn(definition.measures, key)) {
+				throw new Error(
+					`Dataset ${definition.key}: derived measure ${key} duplicates a measure`
+				)
+			}
+		}
+	}
+	const measures = derived
+		? { ...definition.measures, ...derived }
+		: definition.measures
+	const dimensions =
+		typeof definition.dimensions === 'function'
+			? definition.dimensions(dimension as DimensionHelpers<string>)
+			: definition.dimensions
+
+	const dataset: AnyDataset = {
 		key: definition.key,
 		label: definition.label,
 		description: definition.description,
@@ -821,11 +1306,13 @@ export function defineDataset<
 		tenantColumn: definition.tenantColumn?.node ?? null,
 		scope: definition.scope?.node ?? null,
 		time,
-		defaultTime: definition.defaultTime ?? (firstTime[0] as T),
-		// P is DEFAULT_PERIOD's type when the definition names no period.
-		defaultPeriod: definition.defaultPeriod ?? (DEFAULT_PERIOD as P),
-		measures: definition.measures,
-		dimensions: definition.dimensions
+		defaultTime: isTimeless
+			? null
+			: (definition.defaultTime ?? (firstTime?.[0] as string)),
+		defaultPeriod:
+			definition.defaultPeriod ?? (isTimeless ? { all: true } : DEFAULT_PERIOD),
+		measures,
+		dimensions
 	}
 
 	return validateDataset(dataset)
@@ -864,17 +1351,23 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 	}
 
 	const measures: Record<string, AnyMeasure> = dataset.measures
+	const measureKeys = Object.keys(measures)
+	const timeKeys = Object.keys(dataset.time)
 	for (const [key, entry] of Object.entries(measures)) {
 		if (entry.kind === 'aggregate') check(entry.node, `measure ${key}`)
 		if (entry.kind === 'share') {
 			check(entry.numerator, `measure ${key}`)
 			if (entry.denominator) check(entry.denominator, `measure ${key}`)
 		}
-		if (entry.kind === 'ratio') checkRatio(measures, key, [], fail)
+		if (entry.kind === 'ratio' || entry.kind === 'formula')
+			checkDerivedRefs(measures, key, [], fail)
 		if (entry.kind === 'resolved') {
 			for (const used of entry.uses) {
 				const usedEntry = measures[used]
-				if (!usedEntry) fail(`measure ${key} uses unknown measure ${used}`)
+				if (!usedEntry)
+					fail(
+						`measure ${key} uses unknown measure ${used}${didYouMeanSuffix(used, measureKeys)}`
+					)
 				if (usedEntry?.kind === 'resolved')
 					fail(`measure ${key} uses ${used}, which is resolved too`)
 			}
@@ -883,6 +1376,9 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 
 	const dimensions: Record<string, AnyDimension> = dataset.dimensions
 	for (const [key, entry] of Object.entries(dimensions)) {
+		if (Object.hasOwn(measures, key)) {
+			fail(`"${key}" cannot be both a measure and a dimension`)
+		}
 		const where = `dimension ${key}`
 		switch (entry.kind) {
 			case 'enum':
@@ -916,7 +1412,9 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 			case 'timeBucket':
 			case 'timePart':
 				if (!(entry.time in dataset.time))
-					fail(`${where} names unknown time field ${entry.time}`)
+					fail(
+						`${where} names unknown time field ${entry.time}${didYouMeanSuffix(entry.time, timeKeys)}`
+					)
 				break
 		}
 	}
@@ -924,7 +1422,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 	return dataset
 }
 
-function checkRatio(
+function checkDerivedRefs(
 	measures: Record<string, AnyMeasure>,
 	key: string,
 	path: string[],
@@ -934,13 +1432,43 @@ function checkRatio(
 		fail(`ratio measures form a cycle: ${[...path, key].join(' -> ')}`)
 
 	const entry = measures[key]
-	if (!entry) fail(`ratio measure ${path.at(-1)} names unknown measure ${key}`)
+	const parent = path.at(-1)
+	const parentKind =
+		parent && measures[parent]?.kind === 'formula' ? 'formula' : 'ratio'
+	if (!entry)
+		fail(
+			`${parentKind} measure ${parent} names unknown measure ${key}${didYouMeanSuffix(key, Object.keys(measures))}`
+		)
 	if (entry?.kind === 'resolved')
-		fail(`ratio measure ${path.at(-1)} names ${key}, which is resolved`)
-	if (entry?.kind !== 'ratio') return
+		fail(`${parentKind} measure ${parent} names ${key}, which is resolved`)
+	if (entry?.kind === 'ratio') {
+		checkDerivedRefs(measures, entry.numerator, [...path, key], fail)
+		checkDerivedRefs(measures, entry.denominator, [...path, key], fail)
+		return
+	}
+	if (entry?.kind === 'formula') {
+		for (const ref of entry.refs) {
+			checkDerivedRefs(measures, ref, [...path, key], fail)
+		}
+	}
+}
 
-	checkRatio(measures, entry.numerator, [...path, key], fail)
-	checkRatio(measures, entry.denominator, [...path, key], fail)
+/** Checks that every column in `node` is reachable from `root` (for `rowScope` validation). */
+export function validateExprColumns(
+	node: ExprNode,
+	root: TableRef,
+	where: string
+): void {
+	visitScoped(node, [root], (inner, roots) => {
+		if (inner.kind === 'column') {
+			const columnRoot = rootOf(inner.table)
+			if (!roots.includes(columnRoot)) {
+				throw new Error(
+					`${where} reads ${inner.table.name}.${inner.column}, which is not joined to ${root.name}`
+				)
+			}
+		}
+	})
 }
 
 /**
@@ -967,9 +1495,9 @@ function visitScoped(
 		return
 	}
 
-	for (const child of directChildren(node)) {
+	forEachChild(node, (child) => {
 		visitScoped(child, roots, visit, seenJoins)
-	}
+	})
 }
 
 /** The plain string values a computed expression can produce. */

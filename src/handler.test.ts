@@ -14,12 +14,23 @@ function analyticsWith(slowMs = 0) {
 			main: {
 				dialect: postgresDialect(),
 				execute: async ({ text }) => {
+					if (text.includes('"orders"."amount"') && text.includes('avg'))
+						throw new Error('connection reset')
+					if (text.includes('GROUPING SETS')) {
+						await new Promise((resolve) => setTimeout(resolve, slowMs))
+						return [
+							{ __gid: 1, g_status: null, m_orders: 2 },
+							{ __gid: 0, g_status: 'PAID', m_orders: 2 }
+						]
+					}
+					if (text.includes('"g_region"')) {
+						await new Promise((resolve) => setTimeout(resolve, slowMs))
+						return [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
+					}
 					if (text.includes('"g_status"')) {
 						await new Promise((resolve) => setTimeout(resolve, slowMs))
 						return [{ g_status: 'PAID', m_orders: 2 }]
 					}
-					if (text.includes('"orders"."amount"') && text.includes('avg'))
-						throw new Error('connection reset')
 					return [{ m_orders: 2 }]
 				}
 			}
@@ -42,7 +53,7 @@ describe('queryBatch', () => {
 					groupBy: ['status']
 				},
 				average: { dataset: 'orders', measures: ['averageAmount'] },
-				invalid: { dataset: 'orders', measures: [] }
+				invalid: { dataset: 'orders', measures: [] as unknown as ['orders'] }
 			},
 			ctx
 		)
@@ -65,14 +76,19 @@ describe('streamBatch', () => {
 		for await (const chunk of streamBatch(
 			analyticsWith(20),
 			{
-				slow: { dataset: 'orders', measures: ['orders'], groupBy: ['status'] },
+				slow: {
+					dataset: 'orders',
+					measures: ['orders'],
+					groupBy: ['region'],
+					totals: false
+				},
 				fast: { dataset: 'orders', measures: ['orders'] },
 				average: { dataset: 'orders', measures: ['averageAmount'] }
 			},
 			ctx
 		)) {
 			keys.push(chunk.key)
-			if (chunk.key === 'fast' && 'result' in chunk)
+			if (chunk.key === 'fast' && chunk.result)
 				expect(chunk.result.totals.orders).toBe(2)
 		}
 
@@ -127,11 +143,11 @@ describe('cancelling a batch', () => {
 				main: {
 					dialect: postgresDialect(),
 					execute: async ({ text }, options) => {
-						// Only the grouped statement is still running when the consumer stops.
-						if (!text.includes('"g_status"')) return [{ m_orders: 2 }]
+						// Only the slow grouped statement is still running when the consumer stops.
+						if (!text.includes('"g_region"')) return [{ m_orders: 2 }]
 						if (options?.signal) signals.push(options.signal)
 						await Bun.sleep(20)
-						return [{ m_orders: 2 }]
+						return [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
 					}
 				}
 			},
@@ -141,7 +157,12 @@ describe('cancelling a batch', () => {
 	}
 	const queries = {
 		total: { dataset: 'orders', measures: ['orders'] },
-		byStatus: { dataset: 'orders', measures: ['orders'], groupBy: ['status'] }
+		byRegion: {
+			dataset: 'orders',
+			measures: ['orders'],
+			groupBy: ['region'],
+			totals: false
+		}
 	} as const
 
 	test('a consumer that stops reading aborts what still runs', async () => {

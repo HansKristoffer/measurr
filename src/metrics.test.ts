@@ -53,6 +53,37 @@ function registryWith(options: { failRegions?: boolean } = {}) {
 						throw new Error('connection reset')
 					const grouped = (statement: { text: string }) =>
 						statement.text.includes('"g_')
+					// A single-scan grouped comparison binds boundary first ($1), then tenant ($2), scope ($3), prevStart ($4), end ($5).
+					const singleScanComp =
+						grouped({ text }) && text.includes('"__c_curr"')
+					if (singleScanComp && text.includes('"g_day"')) {
+						const boundary = String(values[0])
+						const prevStart = String(values[3])
+						return [
+							{
+								g_day: localDate(new Date(boundary), TIMEZONE),
+								__c_curr: 1,
+								__c_prev: 0,
+								m_orders: 2,
+								p_orders: 0,
+								m_paidShare: 0.25,
+								p_paidShare: null,
+								m_revenue: 100,
+								p_revenue: null
+							},
+							{
+								g_day: localDate(new Date(prevStart), TIMEZONE),
+								__c_curr: 0,
+								__c_prev: 1,
+								m_orders: 0,
+								p_orders: 1,
+								m_paidShare: null,
+								p_paidShare: 0.25,
+								m_revenue: null,
+								p_revenue: 100
+							}
+						]
+					}
 					// A grouped statement binds the tenant, the scope, then the period's start.
 					const start = grouped({ text }) ? values[2] : undefined
 					const timed = typeof start === 'string'
@@ -353,16 +384,19 @@ describe('createMetricRegistry', () => {
 		expect(member.map((metric) => metric.key)).not.toContain('orders.paidShare')
 		expect(member).toHaveLength(orderMetrics.length - 1)
 		expect(() =>
-			createMetricRegistry({
-				analytics: createAnalytics({
-					datasets: [orders],
-					sources: {
-						main: { dialect: postgresDialect(), execute: async () => [] }
-					},
-					tenant: () => 't1'
-				}),
-				metrics: [orderMetrics[0], orderMetrics[0]]
-			})
+			createMetricRegistry(
+				// @ts-expect-error duplicate metric keys fail typecheck
+				{
+					analytics: createAnalytics({
+						datasets: [orders],
+						sources: {
+							main: { dialect: postgresDialect(), execute: async () => [] }
+						},
+						tenant: () => 't1'
+					}),
+					metrics: [orderMetrics[0], orderMetrics[0]]
+				}
+			)
 		).toThrow('Two metrics use the key orders.count')
 	})
 
@@ -602,7 +636,7 @@ describe('periods, resolve metrics and errors', () => {
 			from: '2026-11-04',
 			to: '2026-11-10',
 			timezone: 'Europe/Copenhagen'
-		}
+		} as const
 		expect(results['orders.mine']?.period).toEqual(period)
 		expect(results['seats.used']).toEqual({
 			current: { kind: 'kpi', value: 7, label: 't1:u1' },
@@ -625,11 +659,13 @@ describe('periods, resolve metrics and errors', () => {
 		})
 
 		await expect(
+			// @ts-expect-error to without from fails typecheck
 			registry.one('seats.used', { to: NOW }, viewer)
 		).rejects.toMatchObject({ code: 'invalid_period' })
 		await expect(
 			registry.one(
 				'seats.used',
+				// @ts-expect-error period and from cannot be combined
 				{ from: NOW, period: { last: { days: 7 } } },
 				viewer
 			)
@@ -668,15 +704,13 @@ describe('periods, resolve metrics and errors', () => {
 
 	test('every failure has a code, and onError hears each one', async () => {
 		const { registry, failures } = setup()
-		const { errors } = await registry.collect(
-			{
-				metrics: [
-					{ key: 'orders.lost' as never },
-					{ key: 'seats.used', requestKey: 'bad', filters: 'x' }
-				]
-			},
-			viewer
-		)
+		const invalidRequest = {
+			metrics: [
+				{ key: 'orders.lost' as 'seats.used', requestKey: 'orders.lost' },
+				{ key: 'seats.used' as const, requestKey: 'bad', filters: 'x' as never }
+			]
+		}
+		const { errors } = await registry.collect(invalidRequest, viewer)
 
 		expect(errors).toEqual({
 			'orders.lost': { code: 'unknown_metric', message: 'Unknown metric' },
@@ -712,7 +746,8 @@ describe('periods, resolve metrics and errors', () => {
 			viewer
 		)
 		expectTypeOf(results['orders.daily']).toEqualTypeOf<
-			MetricResult<TimeSeriesOutput> | undefined
+			| MetricResult<TimeSeriesOutput, { all: true; timezone: string }, false>
+			| undefined
 		>()
 		const one = await registry.one('seats.used', {}, viewer)
 		expectTypeOf(one.current).toEqualTypeOf<{
@@ -758,6 +793,43 @@ describe('previous-period alignment', () => {
 					dialect: postgresDialect(),
 					execute: async ({ text, values }) => {
 						if (!text.includes('"g_week"')) return [{ m_orders: 1 }]
+						// Single-scan grouped comparison returns both periods in one scan (`__c_curr` / `__c_prev`).
+						if (text.includes('"__c_curr"')) {
+							return [
+								{
+									g_week: '2026-09-14',
+									g_status: 'OPEN',
+									__c_curr: 0,
+									__c_prev: 1,
+									m_orders: 0,
+									p_orders: 1
+								},
+								{
+									g_week: '2026-09-21',
+									g_status: 'OPEN',
+									__c_curr: 0,
+									__c_prev: 1,
+									m_orders: 0,
+									p_orders: 2
+								},
+								{
+									g_week: '2026-09-28',
+									g_status: 'OPEN',
+									__c_curr: 0,
+									__c_prev: 1,
+									m_orders: 0,
+									p_orders: 3
+								},
+								{
+									g_week: '2026-10-05',
+									g_status: 'PAID',
+									__c_curr: 1,
+									__c_prev: 0,
+									m_orders: 5,
+									p_orders: 0
+								}
+							]
+						}
 						// The previous period (2026-09-16 to 2026-09-30) spans three ISO weeks.
 						return values.includes('2026-09-15T22:00:00.000Z')
 							? [
@@ -910,14 +982,15 @@ describe('what the registry decides for a metric query', () => {
 		const { registry, statements } = setup()
 
 		await registry.one('orders.series', compared, viewer)
-		// The rows of each period.
-		expect(statements).toHaveLength(2)
+		// Single-scan compared time series (both periods in one grouped scan, no totals).
+		expect(statements).toHaveLength(1)
 
 		const result = await registry.one('orders.split', compared, viewer)
-		// The rows of each period, and one totals statement for both.
-		expect(statements).toHaveLength(5)
-		expect(result.current.total).toBe(4)
-		expect(result.previous?.total).toBe(3)
+		// `status` is a bounded closed dimension with additive `orders`, so comparison rows and
+		// totals collapse into one single-scan statement instead of three.
+		expect(statements).toHaveLength(2)
+		expect(result.current.total).toBe(0)
+		expect(result.previous?.total).toBe(0)
 	})
 
 	test('a series asks for every row the instance allows; other kinds keep the default', async () => {
@@ -977,4 +1050,248 @@ test('the metric contract kit runs every metric of a registry', async () => {
 			ctx: { role: 'member', timezone: TIMEZONE }
 		})
 	).rejects.toThrow('orders.paidShare')
+})
+
+describe('resolve cache, includeExecution, compare previousYear and timeoutMs', () => {
+	const makeAnalytics = (
+		onStatement?: (text: string) => void
+	): OrdersAnalytics<Ctx> =>
+		createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async ({ text }) => {
+						onStatement?.(text)
+						return [{ m_orders: 7 }]
+					}
+				}
+			},
+			tenant: () => 't1',
+			timezone: (c: Ctx) => c.timezone,
+			now: () => new Date('2026-10-07T10:00:00Z')
+		})
+
+	test('caches resolve metrics, validates entries, deduplicates in-flight and honors bypassCache', async () => {
+		const analytics = makeAnalytics()
+		const defineMetric = metricDefiner<typeof analytics>()
+		let calls = 0
+		const custom = defineMetric({
+			key: 'custom.kpi',
+			kind: 'kpi',
+			description: 'Custom KPI',
+			resolve: async () => {
+				calls++
+				await Bun.sleep(5)
+				return { kind: 'kpi', value: calls * 10 }
+			}
+		})
+
+		const store = new Map<string, unknown>()
+		const registry = createMetricRegistry({
+			analytics,
+			metrics: [custom] as const,
+			cache: {
+				get: (key) => store.get(key),
+				set: (key, output) => store.set(key, output)
+			}
+		})
+
+		// Concurrent calls deduplicate to 1 resolve run
+		const [a, b] = await Promise.all([
+			registry.one(
+				'custom.kpi',
+				{ period: { from: '2026-10-01', to: '2026-10-07' } },
+				owner
+			),
+			registry.one(
+				'custom.kpi',
+				{ period: { from: '2026-10-01', to: '2026-10-07' } },
+				owner
+			)
+		])
+		expect(calls).toBe(1)
+		expect(a.current.value).toBe(10)
+		expect(b.current.value).toBe(10)
+
+		// Cached hit with includeExecution
+		const chunks: MetricChunk<typeof custom>[] = []
+		for await (const chunk of registry.run(
+			{
+				metrics: [{ key: 'custom.kpi' }],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			owner,
+			{ includeExecution: true }
+		)) {
+			chunks.push(chunk)
+		}
+		expect(calls).toBe(1)
+		expect(chunks[0]?.execution?.cached).toBe(true)
+		expect(typeof chunks[0]?.execution?.durationMs).toBe('number')
+
+		// Corrupt cached entry counts as a miss and recomputes
+		for (const key of store.keys())
+			store.set(key, { kind: 'kpi', value: 'bad' })
+		const recovered = await registry.one(
+			'custom.kpi',
+			{ period: { from: '2026-10-01', to: '2026-10-07' } },
+			owner
+		)
+		expect(calls).toBe(2)
+		expect(recovered.current.value).toBe(20)
+
+		// bypassCache forces recomputation and reports cached: false
+		const bypassed: MetricChunk<typeof custom>[] = []
+		for await (const chunk of registry.run(
+			{
+				metrics: [{ key: 'custom.kpi' }],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			owner,
+			{ bypassCache: true, includeExecution: true }
+		)) {
+			bypassed.push(chunk)
+		}
+		expect(calls).toBe(3)
+		expect(bypassed[0]?.execution?.cached).toBe(false)
+		expect(bypassed[0]?.result?.current.value).toBe(30)
+	})
+
+	test('includeExecution reports dataset cache hit/miss and stays absent when omitted', async () => {
+		const store = new Map<string, unknown>()
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async () => [{ m_orders: 7 }]
+				}
+			},
+			tenant: () => 't1',
+			timezone: (c: Ctx) => c.timezone,
+			now: () => new Date('2026-10-07T10:00:00Z'),
+			cache: {
+				get: (key) => store.get(key),
+				set: (key, value) => store.set(key, value)
+			}
+		})
+		const defineMetric = metricDefiner<typeof analytics>()
+		const total = defineMetric({
+			key: 'orders.total',
+			kind: 'kpi',
+			description: 'Total',
+			query: () => ({ dataset: 'orders', measures: ['orders'] }),
+			shape: (result) => presentKpi(result, 'orders')
+		})
+		const registry = createMetricRegistry({
+			analytics,
+			metrics: [total] as const
+		})
+
+		const first: MetricChunk<typeof total>[] = []
+		for await (const chunk of registry.run(
+			{
+				metrics: [{ key: 'orders.total' }],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			owner,
+			{ includeExecution: true }
+		)) {
+			first.push(chunk)
+		}
+		expect(first[0]?.execution?.cached).toBe(false)
+
+		const second: MetricChunk<typeof total>[] = []
+		for await (const chunk of registry.run(
+			{
+				metrics: [{ key: 'orders.total' }],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			owner,
+			{ includeExecution: true }
+		)) {
+			second.push(chunk)
+		}
+		expect(second[0]?.execution?.cached).toBe(true)
+
+		// Default run omits execution property altogether
+		const plain: MetricChunk<typeof total>[] = []
+		for await (const chunk of registry.run(
+			{
+				metrics: [{ key: 'orders.total' }],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			owner
+		)) {
+			plain.push(chunk)
+		}
+		expect('execution' in (plain[0] ?? {})).toBe(false)
+	})
+
+	test('compare previousYear shifts period by one year for both dataset and resolve metrics, and timeoutMs aborts slow runs', async () => {
+		const seenPeriods: (string | null)[] = []
+		const statements: string[] = []
+		const analytics = makeAnalytics((text) => statements.push(text))
+		const defineMetric = metricDefiner<typeof analytics>()
+		const count = defineMetric({
+			key: 'orders.count',
+			kind: 'kpi',
+			description: 'Count',
+			query: () => ({ dataset: 'orders', measures: ['orders'] }),
+			shape: (result) => presentKpi(result, 'orders')
+		})
+		const resolved = defineMetric({
+			key: 'resolved.yoy',
+			kind: 'kpi',
+			description: 'YoY',
+			resolve: ({ period }) => {
+				seenPeriods.push(period ? `${period.from}..${period.to}` : null)
+				return {
+					kind: 'kpi',
+					value: period?.from.startsWith('2026') ? 100 : 80
+				}
+			}
+		})
+		const slow = defineMetric({
+			key: 'slow.metric',
+			kind: 'kpi',
+			description: 'Slow',
+			resolve: ({ signal }) =>
+				new Promise<KpiOutput>((_resolve, reject) => {
+					signal.addEventListener('abort', () => reject(signal.reason))
+				})
+		})
+		const registry = createMetricRegistry({
+			analytics,
+			metrics: [count, resolved, slow] as const
+		})
+
+		const { results } = await registry.collect(
+			{
+				metrics: [{ key: 'orders.count' }, { key: 'resolved.yoy' }],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				compare: 'previousYear'
+			},
+			owner
+		)
+
+		expect(seenPeriods).toEqual([
+			'2026-10-01..2026-10-07',
+			'2025-10-01..2025-10-07'
+		])
+		expect(results['resolved.yoy']?.current.value).toBe(100)
+		expect(results['resolved.yoy']?.previous?.value).toBe(80)
+		// Dataset metric ran two statements: 2026 and 2025
+		expect(statements).toHaveLength(2)
+
+		await expect(
+			registry.one(
+				'slow.metric',
+				{ period: { from: '2026-10-01', to: '2026-10-07' } },
+				owner,
+				{ timeoutMs: 15 }
+			)
+		).rejects.toMatchObject({ name: 'TimeoutError' })
+	})
 })

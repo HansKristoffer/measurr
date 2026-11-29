@@ -11,9 +11,12 @@ import type {
 } from './dataset.js'
 import type { TimeBucketUnit } from './expr.js'
 import {
+	type IsoDate,
+	type IsoHour,
 	MAX_PERIOD_DAYS,
 	type PeriodInput,
-	type PeriodPreset
+	type PeriodPreset,
+	type TimeBucketKey
 } from './period.js'
 
 export const MAX_MEASURES = 4
@@ -28,32 +31,59 @@ const PERIOD_PRESETS = [
 	'lastWeek',
 	'thisMonth',
 	'lastMonth',
-	'thisYear'
+	'thisQuarter',
+	'lastQuarter',
+	'thisYear',
+	'lastYear'
 ] as const satisfies readonly PeriodPreset[]
+
+/** How a query compares against an earlier period: adjacent same-length window or year-over-year. */
+export type ComparisonMode = 'previousPeriod' | 'previousYear'
 
 // ---------------------------------------------------------------------------------------------
 // Static types
 
 type EmptinessFilter<Name> = { dimension: Name; op: 'isEmpty' | 'isNotEmpty' }
 
+type RangeFilter<Name extends string, T> =
+	| { dimension: Name; op: 'between'; from: T; to?: T | undefined }
+	| { dimension: Name; op: 'between'; from?: T | undefined; to: T }
+	| { dimension: Name; op: 'gt' | 'gte' | 'lt' | 'lte'; value: T }
+
+type TimeFilterValue<Dim> = Dim extends { keyType?: infer K }
+	? NonNullable<K> extends TimeBucketKey
+		? NonNullable<K>
+		: IsoDate
+	: IsoDate
+
+type OpenFilterValue<K> = [unknown] extends [K]
+	? string | number
+	: NonNullable<K> extends number
+		? string | number
+		: string
+
 type FilterFor<Name extends string, Dim> = Dim extends {
 	category: 'closed'
 	keyType?: infer K
 }
 	?
-			| { dimension: Name; op: 'in' | 'notIn'; values: readonly K[] }
+			| {
+					dimension: Name
+					op: 'in' | 'notIn'
+					values: readonly NonNullable<K>[]
+			  }
 			| EmptinessFilter<Name>
-	: Dim extends { category: 'open' }
-		? // Open sets take keys or labels; labels are resolved at query time.
-				| { dimension: Name; op: 'in' | 'notIn'; values: readonly string[] }
+	: Dim extends { category: 'open'; keyType?: infer K }
+		? // Open sets take keys (string or number for numeric key columns) or labels; labels resolve at query time.
+				| {
+						dimension: Name
+						op: 'in' | 'notIn'
+						values: readonly OpenFilterValue<K>[]
+				  }
 				| EmptinessFilter<Name>
 		: Dim extends { category: 'numeric' }
-			?
-					| { dimension: Name; op: 'between'; from: number; to: number }
-					| EmptinessFilter<Name>
-			:
-					| { dimension: Name; op: 'between'; from: string; to: string }
-					| EmptinessFilter<Name>
+			? RangeFilter<Name, number> | EmptinessFilter<Name>
+			: RangeFilter<Name, TimeFilterValue<Dim>> | EmptinessFilter<Name>
 
 /** Dimensions a query may group by: all but `filterOnly` ones. */
 export type GroupableKey<Dm> = {
@@ -69,8 +99,10 @@ export type FilterableKey<Dm> = {
 type Skipped = false | null | undefined | 0 | ''
 
 export type DatasetFilter<Dm> = {
-	[Name in FilterableKey<Dm>]: FilterFor<Name, Dm[Name]>
-}[FilterableKey<Dm>]
+	[Name in keyof Dm & string]: Dm[Name] extends { filterable: false }
+		? never
+		: FilterFor<Name, Dm[Name]>
+}[keyof Dm & string]
 
 /** The query one dataset accepts. Distributes over a union of datasets. */
 export type DatasetQuery<DS> =
@@ -82,9 +114,17 @@ export type DatasetQuery<DS> =
 				/** Every filter must match. Falsy entries are skipped, for `condition && { ... }`. */
 				filters?: readonly (DatasetFilter<Dm> | Skipped)[] | undefined
 				/** Null or omitted: the default period. */
-				period?: PeriodInput | null | undefined
-				time?: T | undefined
-				compareToPrevious?: boolean | undefined
+				period?:
+					| ([T] extends [never] ? { readonly all: true } : PeriodInput)
+					| null
+					| undefined
+				time?: ([T] extends [never] ? never : T) | undefined
+				compareToPrevious?: ([T] extends [never] ? false : boolean) | undefined
+				/**
+				 * Compare with `'previousPeriod'` (same length immediately before) or `'previousYear'`
+				 * (same local dates one year earlier). Takes precedence over `compareToPrevious`.
+				 */
+				compare?: ([T] extends [never] ? never : ComparisonMode) | undefined
 				sort?:
 					| {
 							by: SqlMeasureKey<M> | GroupableKey<Dm>
@@ -98,6 +138,32 @@ export type DatasetQuery<DS> =
 				 */
 				totals?: boolean | undefined
 			}
+		: never
+
+/** Extract the key, measure, dimension or time keys directly from a `Dataset` type. */
+export type DatasetKey<D> = D extends Dataset<infer K> ? K : never
+export type DatasetMeasureKey<D> =
+	D extends Dataset<string, infer M> ? keyof M & string : never
+export type DatasetDimensionKey<D> =
+	D extends Dataset<string, Record<string, AnyMeasure>, infer Dm>
+		? keyof Dm & string
+		: never
+export type DatasetGroupableKey<D> =
+	D extends Dataset<string, Record<string, AnyMeasure>, infer Dm>
+		? GroupableKey<Dm>
+		: never
+export type DatasetFilterableKey<D> =
+	D extends Dataset<string, Record<string, AnyMeasure>, infer Dm>
+		? FilterableKey<Dm>
+		: never
+export type DatasetTimeKey<D> =
+	D extends Dataset<
+		string,
+		Record<string, AnyMeasure>,
+		Record<string, AnyDimension>,
+		infer T
+	>
+		? T
 		: never
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {}
@@ -123,13 +189,13 @@ type SureOf<L> = L extends readonly unknown[]
  * ones of `staff ? ['orders', 'margin'] : ['orders']`, and none of a `string[]` or of a list
  * that may be left out, since nothing says which keys those hold.
  */
-type AlwaysListed<L, K = Listed<L>> = K extends unknown
-	? [L extends unknown ? (K extends SureOf<L> ? never : true) : never] extends [
-			never
-		]
-		? K
+type AlwaysListed<L> = [L] extends [never]
+	? never
+	: (L extends unknown ? (k: SureOf<L>) => void : never) extends (
+				k: infer I
+			) => void
+		? I
 		: never
-	: never
 
 /** `Q`'s list under `Name`, or undefined when the query has none. */
 type ListOf<Q, Name extends 'measures' | 'groupBy'> = Name extends keyof Q
@@ -140,27 +206,44 @@ type ListOf<Q, Name extends 'measures' | 'groupBy'> = Name extends keyof Q
  * A result row for the lists `Measures` and `Groups` of a query: a key the query surely asks
  * for is there, and a key it may ask for is optional.
  */
-export type ResultRow<M, Dm, Measures, Groups> = Simplify<
+export type ResultRow<
+	M,
+	Dm,
+	Measures,
+	Groups,
+	SureG = AlwaysListed<Groups>
+> = Simplify<
 	{
-		[G in AlwaysListed<Groups> & keyof Dm]: DimensionValue<Dm[G]>
+		[G in SureG & keyof Dm]: DimensionValue<Dm[G]>
 	} & {
-		[G in Exclude<Listed<Groups>, AlwaysListed<Groups>> &
-			keyof Dm]?: DimensionValue<Dm[G]>
+		[G in Exclude<Listed<Groups>, SureG> & keyof Dm]?: DimensionValue<Dm[G]>
 	} & ResultTotals<M, Measures>
 >
 
-export type ResultTotals<M, Measures> = Simplify<
+type ResultRowWithTotals<
+	Dm,
+	Totals,
+	Groups,
+	SureG = AlwaysListed<Groups>
+> = Simplify<
 	{
-		[Key in AlwaysListed<Measures> & keyof M]: MeasureValue<M[Key]>
+		[G in SureG & keyof Dm]: DimensionValue<Dm[G]>
 	} & {
-		[Key in Exclude<Listed<Measures>, AlwaysListed<Measures>> &
-			keyof M]?: MeasureValue<M[Key]>
+		[G in Exclude<Listed<Groups>, SureG> & keyof Dm]?: DimensionValue<Dm[G]>
+	} & Totals
+>
+
+export type ResultTotals<M, Measures, Sure = AlwaysListed<Measures>> = Simplify<
+	{
+		[Key in Sure & keyof M]: MeasureValue<M[Key]>
+	} & {
+		[Key in Exclude<Listed<Measures>, Sure> & keyof M]?: MeasureValue<M[Key]>
 	}
 >
 
 /** The days a result covers: local days `from` to `to` (inclusive), or all time. */
 export type ResultPeriod =
-	| { from: string; to: string; timezone: string }
+	| { from: IsoDate; to: IsoDate; timezone: string }
 	| { all: true; timezone: string }
 
 /** The period query `Q` names; null or none means the dataset's `Default`. */
@@ -209,7 +292,7 @@ export type QueryResult<
 	totals: Totals
 	/** Only for a range: an all-time period has no previous period. */
 	previous?: {
-		period: { from: string; to: string; timezone: string }
+		period: { from: IsoDate; to: IsoDate; timezone: string }
 		rows: Row[]
 		totals: Totals
 	}
@@ -223,12 +306,40 @@ export type QueryResult<
 export type ResultWithoutTotals<
 	Row,
 	Period extends ResultPeriod = ResultPeriod
-> = Omit<QueryResult<Row, never, Period>, 'totals' | 'previous'> & {
-	previous?: {
-		period: { from: string; to: string; timezone: string }
-		rows: Row[]
+> = Simplify<
+	Omit<QueryResult<Row, never, Period>, 'totals' | 'previous'> & {
+		previous?: {
+			period: { from: IsoDate; to: IsoDate; timezone: string }
+			rows: Row[]
+		}
 	}
-}
+>
+
+type LooseRow<M, Dm> = Simplify<
+	{ [G in keyof Dm & string]?: DimensionValue<Dm[G]> } & {
+		[K in keyof M & string]?: MeasureValue<M[K]>
+	}
+>
+
+type LooseTotals<M> = Simplify<{ [K in keyof M & string]?: MeasureValue<M[K]> }>
+
+/** What `analytics.resultSchema(key)` parses: any query result of dataset `D`. */
+export type DatasetResult<D> =
+	D extends Dataset<string, infer M, infer Dm>
+		? {
+				period: ResultPeriod
+				rows: LooseRow<M, Dm>[]
+				totals?: LooseTotals<M>
+				previous?: {
+					period: { from: IsoDate; to: IsoDate; timezone: string }
+					rows: LooseRow<M, Dm>[]
+					totals?: LooseTotals<M>
+				}
+				notes: string[]
+				truncated: boolean
+				fields?: ResultFields
+			}
+		: never
 
 type WithTotals<Q, Row, Totals, Period extends ResultPeriod> = Q extends {
 	totals: false
@@ -237,67 +348,121 @@ type WithTotals<Q, Row, Totals, Period extends ResultPeriod> = Q extends {
 	: QueryResult<Row, Totals, Period>
 
 /** `previous` is there whenever the query literally asks for it. */
-type WithPrevious<Q, R extends { previous?: unknown }> = Q extends {
-	compareToPrevious: true
-}
-	? R & { previous: NonNullable<R['previous']> }
+type WithPrevious<Q, R extends { previous?: unknown }> = Q extends
+	| { compareToPrevious: true }
+	| { compare: ComparisonMode }
+	? Simplify<Omit<R, 'previous'> & { previous: NonNullable<R['previous']> }>
 	: R
+
+type ResultForDataset<
+	D,
+	Q,
+	Totals = D extends Dataset<string, infer M>
+		? ResultTotals<M, ListOf<Q, 'measures'>>
+		: never
+> =
+	D extends Dataset<string, infer _M, infer Dm, string, infer P>
+		? WithPrevious<
+				Q,
+				WithTotals<
+					Q,
+					ResultRowWithTotals<Dm, Totals, ListOf<Q, 'groupBy'>>,
+					Totals,
+					PeriodShape<QueryPeriod<Q, P>>
+				>
+			>
+		: never
 
 /**
  * The typed result of query `Q` against the datasets `DS`. A query written out in place gives
  * rows with exactly its measures and groupings; one built at runtime (a parsed request, a
  * `string[]` of measures) gives rows whose keys are optional.
  */
-export type ResultOf<DS, Q> =
-	DS extends Dataset<infer K, infer M, infer Dm, string, infer P>
-		? Q extends { dataset: K }
-			? WithPrevious<
-					Q,
-					WithTotals<
-						Q,
-						ResultRow<M, Dm, ListOf<Q, 'measures'>, ListOf<Q, 'groupBy'>>,
-						ResultTotals<M, ListOf<Q, 'measures'>>,
-						PeriodShape<QueryPeriod<Q, P>>
-					>
-				>
-			: never
-		: never
+export type ResultOf<DS, Q> = Q extends { dataset: infer K extends string }
+	? ResultForDataset<Extract<DS, { readonly key: K }>, Q>
+	: never
 
-/**
- * What a query written out in place is held to, besides `DatasetQuery`:
- * - it is checked against the dataset it names, so a mistake is reported on the property
- *   that has it, not against every dataset at once;
- * - `sort.by` must be one of its measures or grouped dimensions;
- * - `compareToPrevious` is not for an all-time period, which has no previous one.
- *
- * `query` refuses the last two when it runs, which is where a query built at runtime is
- * checked. A function that passes its own generic query on to `query` declares it the same
- * way: `<const Q extends QueryRules<DS, Q> & DatasetQuery<DS>>`.
- */
-export type QueryRules<DS, Q> = [RulesOf<DS, Q>] extends [never]
-	? unknown
-	: RulesOf<DS, Q>
+/** Enforces 1..4 measures on literal tuples while leaving runtime arrays to runtime validation. */
+type CheckMeasuresTuple<L> = L extends readonly unknown[]
+	? number extends L['length']
+		? unknown
+		: L['length'] extends 0
+			? { measures: readonly [atLeastOneMeasure: unknown, ...unknown[]] }
+			: L['length'] extends 1 | 2 | 3 | 4
+				? unknown
+				: {
+						measures: readonly [
+							measure1: unknown,
+							measure2?: unknown,
+							measure3?: unknown,
+							measure4?: unknown
+						]
+					}
+	: unknown
+
+/** Enforces at most 2 grouped dimensions on literal tuples. */
+type CheckGroupByTuple<L> = L extends readonly unknown[]
+	? number extends L['length']
+		? unknown
+		: L['length'] extends 0 | 1 | 2
+			? unknown
+			: {
+					groupBy?: readonly [first?: unknown, second?: unknown] | undefined
+				}
+	: unknown
 
 type RulesOf<DS, Q> = DS extends {
 	readonly key: infer K
 	readonly defaultPeriod: infer P
 }
 	? Q extends { dataset: K }
-		? DatasetQuery<DS> & {
-				sort?:
-					| { by: Listed<ListOf<Q, 'measures'>> | Listed<ListOf<Q, 'groupBy'>> }
-					| undefined
-				compareToPrevious?: [QueryPeriod<Q, P>] extends [{ all: true }]
-					? false | undefined
-					: boolean | undefined
-			}
+		? DatasetQuery<DS> &
+				CheckMeasuresTuple<ListOf<Q, 'measures'>> &
+				CheckGroupByTuple<ListOf<Q, 'groupBy'>> & {
+					sort?:
+						| {
+								by: Listed<ListOf<Q, 'measures'>> | Listed<ListOf<Q, 'groupBy'>>
+						  }
+						| undefined
+					compareToPrevious?: [QueryPeriod<Q, P>] extends [{ all: true }]
+						? false | undefined
+						: boolean | undefined
+					compare?: [QueryPeriod<Q, P>] extends [{ all: true }]
+						? undefined
+						: ComparisonMode | undefined
+				}
 		: never
 	: never
+
+/**
+ * What a query written out in place is held to:
+ * - checked against only the dataset it names (avoiding expanding every dataset's filter union),
+ *   so a mistake is reported on the property that has it and typechecking stays fast;
+ * - enforces 1..4 measures and at most 2 grouped dimensions on literal tuples;
+ * - `sort.by` must be one of its measures or grouped dimensions;
+ * - `compareToPrevious` / `compare` are disallowed for an all-time or timeless period.
+ *
+ * Nothing is required while `Q` names no dataset yet. A function that passes its own generic
+ * query on to `query` declares it the same way: `<const Q extends QueryRules<DS, Q> &
+ * DatasetQuery<DS>>`; the `DatasetQuery` half gives the literal lists their contextual type.
+ */
+export type QueryRules<DS, Q> = [RulesOf<DS, Q>] extends [never]
+	? unknown
+	: RulesOf<DS, Q>
 
 // ---------------------------------------------------------------------------------------------
 // Runtime schemas
 
-const isoDate = z.iso.date().describe('A date, YYYY-MM-DD.')
+const isoDate = z.iso
+	.date()
+	.describe('A date, YYYY-MM-DD.') as unknown as z.ZodType<IsoDate>
+
+const isoHour = z
+	.string()
+	.regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):00$/)
+	.describe(
+		'An hour bucket, YYYY-MM-DDTHH:00.'
+	) as unknown as z.ZodType<IsoHour>
 
 export const periodSchema = z.union([
 	z.object({
@@ -370,7 +535,7 @@ function filterSchema(key: string, dim: AnyDimension) {
 						dimension,
 						op: z.enum(['in', 'notIn']),
 						values: z
-							.array(z.string())
+							.array(z.union([z.string(), z.number()]))
 							.min(1)
 							.describe('Keys or names; names match case-insensitively.')
 					}),
@@ -383,24 +548,39 @@ function filterSchema(key: string, dim: AnyDimension) {
 					z.object({
 						dimension,
 						op: z.literal('between'),
-						from: z.number(),
-						to: z.number()
+						from: z.number().optional(),
+						to: z.number().optional()
+					}),
+					z.object({
+						dimension,
+						op: z.enum(['gt', 'gte', 'lt', 'lte']),
+						value: z.number()
 					}),
 					emptiness
 				])
-				.describe(`${description} (inclusive range)`)
-		case 'time':
+				.describe(`${description} (inclusive range or gt/gte/lt/lte)`)
+		case 'time': {
+			const hourly = dim.kind === 'timeBucket' && dim.unit === 'hour'
+			const bound = hourly ? isoHour : isoDate
 			return z
 				.discriminatedUnion('op', [
 					z.object({
 						dimension,
 						op: z.literal('between'),
-						from: isoDate,
-						to: isoDate
+						from: bound.optional(),
+						to: bound.optional()
+					}),
+					z.object({
+						dimension,
+						op: z.enum(['gt', 'gte', 'lt', 'lte']),
+						value: bound
 					}),
 					emptiness
 				])
-				.describe(`${description} (bucket start dates, inclusive)`)
+				.describe(
+					`${description} (${hourly ? 'bucket start hours' : 'bucket start dates'}, inclusive between or gt/gte/lt/lte)`
+				)
+		}
 	}
 }
 
@@ -412,11 +592,7 @@ export type QuerySchemaOptions = {
 	parse?: boolean | undefined
 }
 
-/** The input schema branch for one dataset. */
-export function datasetQuerySchema(
-	dataset: AnyDataset,
-	options: QuerySchemaOptions = {}
-) {
+function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 	const maxLimit = options.maxLimit ?? MAX_LIMIT
 	const measures: [string, AnyMeasure][] = Object.entries(dataset.measures)
 	const dimensions: [string, AnyDimension][] = Object.entries(
@@ -477,11 +653,16 @@ export function datasetQuerySchema(
 					: filters
 			}),
 			// Nullable as well: LLM tool callers send null for a field they leave out.
-			period: periodSchema
-				.describe(
-					`Which days to count, in the organization timezone. Defaults to ${describePeriod(dataset.defaultPeriod)}. A range covers at most two years.`
-				)
-				.nullish(),
+			period: (timeKeys
+				? periodSchema.describe(
+						`Which days to count, in the organization timezone. Defaults to ${describePeriod(dataset.defaultPeriod)}. A range covers at most two years.`
+					)
+				: z
+						.object({ all: z.literal(true) })
+						.describe(
+							'This dataset has no time fields and always counts all rows.'
+						)
+			).nullish(),
 			...(timeKeys && {
 				time: z
 					.enum(timeKeys)
@@ -490,12 +671,20 @@ export function datasetQuerySchema(
 						`Which time field the period applies to; time dimensions name their own. Defaults to ${dataset.defaultTime}. ${describeList(Object.entries(dataset.time))}`
 					)
 			}),
-			compareToPrevious: z
-				.boolean()
-				.optional()
-				.describe(
-					'Also return the previous period of the same length. Not for all-time periods.'
-				),
+			...((timeKeys || options.parse) && {
+				compareToPrevious: z
+					.boolean()
+					.optional()
+					.describe(
+						'Also return the previous period of the same length. Not for all-time periods.'
+					),
+				compare: z
+					.enum(['previousPeriod', 'previousYear'])
+					.optional()
+					.describe(
+						'Also return the previous period of the same length (previousPeriod) or the same dates one year earlier (previousYear). Not for all-time periods.'
+					)
+			}),
 			sort: z
 				.object({
 					by: z.enum(sortKeys),
@@ -516,28 +705,36 @@ export function datasetQuerySchema(
 		})
 		.superRefine((query, context) => {
 			// Sorting by something the query does not return would be silently ignored.
-			// groupBy is spread in conditionally above, which hides its type here.
-			const { groupBy } = query as { groupBy?: string[] | undefined }
 			const by = query.sort?.by
-			const returned: string[] = [...query.measures, ...(groupBy ?? [])]
-			if (by !== undefined && !returned.includes(by)) {
-				context.addIssue({
-					code: 'custom',
-					path: ['sort', 'by'],
-					message: `Sort by one of the asked measures or grouped dimensions: ${returned.join(', ')}`
-				})
-			}
-			const sortMeasure: AnyMeasure | undefined =
-				by === undefined ? undefined : dataset.measures[by]
-			if (sortMeasure?.kind === 'resolved') {
-				context.addIssue({
-					code: 'custom',
-					path: ['sort', 'by'],
-					message: `${by} is computed after the query runs and cannot be sorted by`
-				})
+			if (by !== undefined) {
+				// groupBy is spread in conditionally above, which hides its type here.
+				const { groupBy } = query as { groupBy?: string[] | undefined }
+				const returned: string[] = [...query.measures, ...(groupBy ?? [])]
+				if (!returned.includes(by)) {
+					context.addIssue({
+						code: 'custom',
+						path: ['sort', 'by'],
+						message: `Sort by one of the asked measures or grouped dimensions: ${returned.join(', ')}`
+					})
+				}
+				const sortMeasure = dataset.measures[by]
+				if (sortMeasure?.kind === 'resolved') {
+					context.addIssue({
+						code: 'custom',
+						path: ['sort', 'by'],
+						message: `${by} is computed after the query runs and cannot be sorted by`
+					})
+				}
 			}
 
 			const period = query.period ?? dataset.defaultPeriod
+			if (query.compare && 'all' in period) {
+				context.addIssue({
+					code: 'custom',
+					path: ['compare'],
+					message: 'An all-time period has no previous period to compare with'
+				})
+			}
 			if (query.compareToPrevious && 'all' in period) {
 				context.addIssue({
 					code: 'custom',
@@ -545,16 +742,52 @@ export function datasetQuerySchema(
 					message: 'An all-time period has no previous period to compare with'
 				})
 			}
+
+			const queryFilters = (
+				query as {
+					filters?:
+						| {
+								op: string
+								from?: unknown
+								to?: unknown
+						  }[]
+						| undefined
+				}
+			).filters
+			if (queryFilters) {
+				for (let index = 0; index < queryFilters.length; index++) {
+					const filter = queryFilters[index]
+					if (
+						filter?.op === 'between' &&
+						filter.from === undefined &&
+						filter.to === undefined
+					) {
+						context.addIssue({
+							code: 'custom',
+							path: ['filters', index],
+							message: 'between filter requires at least one of from or to'
+						})
+					}
+				}
+			}
 		})
+}
+
+/** The input schema branch for one dataset. */
+export function datasetQuerySchema(
+	dataset: AnyDataset,
+	options: QuerySchemaOptions = {}
+): z.ZodType {
+	return datasetQueryBranch(dataset, options)
 }
 
 /** A discriminated union on `dataset`, one branch per dataset. */
 export function buildQuerySchema(
 	datasets: readonly AnyDataset[],
 	options: QuerySchemaOptions = {}
-) {
+): z.ZodType {
 	const [first, ...rest] = datasets.map((dataset) =>
-		datasetQuerySchema(dataset, options)
+		datasetQueryBranch(dataset, options)
 	)
 	if (!first) throw new Error('querySchema needs at least one dataset')
 
@@ -590,7 +823,9 @@ const fieldsOutput = z.object({
 				'timePart',
 				'timeBucket'
 			]),
-			unit: z.enum(['day', 'week', 'month']).optional(),
+			unit: z
+				.enum(['hour', 'day', 'week', 'month', 'quarter', 'year'])
+				.optional(),
 			values: z
 				.array(z.object({ key: z.string(), label: z.string() }))
 				.optional()
@@ -632,7 +867,7 @@ function resultSchemaOf<Row extends z.ZodType, Totals extends z.ZodType>(
 }
 
 /** The result schema for one dataset. Row fields exist only for grouped dimensions. */
-export function datasetResultSchema(dataset: AnyDataset) {
+export function datasetResultSchema(dataset: AnyDataset): z.ZodType {
 	const measures = Object.fromEntries(
 		Object.entries(dataset.measures).map(([key, entry]) => [
 			key,

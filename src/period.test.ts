@@ -1,5 +1,15 @@
 import { describe, expect, test } from 'bun:test'
-import { previousPeriod, resolvePeriod, startOfLocalDay } from './period.js'
+import {
+	bucketFilterBound,
+	bucketStarts,
+	localDate,
+	localHour,
+	previousPeriod,
+	previousYearPeriod,
+	resolvePeriod,
+	startOfLocalDay,
+	startOfLocalHour
+} from './period.js'
 
 // A Wednesday, 10:00 UTC.
 const NOW = new Date('2026-10-07T10:00:00Z')
@@ -75,5 +85,198 @@ describe('periods', () => {
 		expect(() =>
 			resolvePeriod({ from: '2026-02-01', to: '2026-01-01' }, 'UTC', NOW)
 		).toThrow(/starts/)
+	})
+
+	test('localDate and localHour agree with Intl across every DST transition', () => {
+		const zones = [
+			'UTC',
+			'Europe/Copenhagen',
+			'Pacific/Auckland',
+			'America/New_York',
+			'Australia/Lord_Howe'
+		]
+		// Sample every 30 minutes around spring-forward, fall-back, and year boundaries.
+		const windows = [
+			Date.UTC(2026, 2, 28, 20), // Europe spring forward (Mar 29)
+			Date.UTC(2026, 3, 4, 10), // Auckland / Lord Howe fall back (Apr 5)
+			Date.UTC(2026, 8, 26, 10), // Auckland spring forward (Sep 27)
+			Date.UTC(2026, 9, 24, 20), // Europe fall back (Oct 25)
+			Date.UTC(2026, 10, 1, 2), // New York fall back (Nov 1)
+			Date.UTC(2026, 11, 31, 10) // Year boundary
+		]
+		for (const tz of zones) {
+			const fmt = new Intl.DateTimeFormat('en-US', {
+				timeZone: tz,
+				hourCycle: 'h23',
+				year: 'numeric',
+				month: '2-digit',
+				day: '2-digit',
+				hour: '2-digit'
+			})
+			for (const base of windows) {
+				for (let step = 0; step < 36; step++) {
+					const instant = new Date(base + step * 1_800_000)
+					const map: Record<string, string> = {}
+					for (const p of fmt.formatToParts(instant)) {
+						if (p.type !== 'literal') map[p.type] = p.value
+					}
+					const expectedDate = `${map.year}-${map.month}-${map.day}`
+					const expectedHour = Number(map.hour)
+					expect<string>(localDate(instant, tz)).toBe(expectedDate)
+					expect(localHour(instant, tz)).toBe(expectedHour)
+				}
+			}
+		}
+	})
+
+	test('bucketStarts handles leap years, year boundaries and reversed ranges', () => {
+		expect(bucketStarts('2024-02-28', '2024-03-02', 'day')).toEqual([
+			'2024-02-28',
+			'2024-02-29',
+			'2024-03-01',
+			'2024-03-02'
+		])
+		expect(bucketStarts('2025-11-15', '2026-02-10', 'month')).toEqual([
+			'2025-11-01',
+			'2025-12-01',
+			'2026-01-01',
+			'2026-02-01'
+		])
+		expect(bucketStarts('2026-05-10', '2026-05-01', 'day')).toEqual([])
+	})
+
+	test('quarter and year presets', () => {
+		const days = (preset: Parameters<typeof resolvePeriod>[0], at = NOW) => {
+			const period = resolvePeriod(preset, 'UTC', at)
+			return [period.from, period.to]
+		}
+		// NOW is 2026-10-07 (Q4)
+		expect(days({ preset: 'thisQuarter' })).toEqual([
+			'2026-10-01',
+			'2026-10-07'
+		])
+		expect(days({ preset: 'lastQuarter' })).toEqual([
+			'2026-07-01',
+			'2026-09-30'
+		])
+		expect(days({ preset: 'lastYear' })).toEqual(['2025-01-01', '2025-12-31'])
+
+		// Q1 rolls lastQuarter back to Q4 of the previous year.
+		const jan = new Date('2026-02-10T10:00:00Z')
+		expect(days({ preset: 'thisQuarter' }, jan)).toEqual([
+			'2026-01-01',
+			'2026-02-10'
+		])
+		expect(days({ preset: 'lastQuarter' }, jan)).toEqual([
+			'2025-10-01',
+			'2025-12-31'
+		])
+	})
+
+	test('previousYearPeriod shifts local dates back one year, clamping leap day', () => {
+		const oct = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-10-07' },
+			'Europe/Copenhagen',
+			NOW
+		)
+		const prevYear = previousYearPeriod(oct)
+		expect([prevYear.from, prevYear.to, prevYear.days]).toEqual([
+			'2025-10-01',
+			'2025-10-07',
+			7
+		])
+
+		const leap = resolvePeriod(
+			{ from: '2024-02-28', to: '2024-02-29' },
+			'UTC',
+			new Date('2024-03-01T00:00:00Z')
+		)
+		const prevLeap = previousYearPeriod(leap)
+		expect([prevLeap.from, prevLeap.to]).toEqual(['2023-02-28', '2023-02-28'])
+	})
+
+	test('bucketStarts covers hour, quarter and year buckets', () => {
+		const hours = bucketStarts('2026-10-07', '2026-10-07', 'hour')
+		expect(hours).toHaveLength(24)
+		expect(hours[0]).toBe('2026-10-07T00:00')
+		expect(hours[23]).toBe('2026-10-07T23:00')
+
+		expect(bucketStarts('2025-11-15', '2026-05-02', 'quarter')).toEqual([
+			'2025-10-01',
+			'2026-01-01',
+			'2026-04-01'
+		])
+		expect(bucketStarts('2024-06-01', '2026-02-01', 'year')).toEqual([
+			'2024-01-01',
+			'2025-01-01',
+			'2026-01-01'
+		])
+	})
+
+	test('startOfLocalHour handles normal days, DST spring-forward and DST fall-back exactly', () => {
+		const tz = 'Europe/Copenhagen'
+
+		// Normal CEST day (UTC+2)
+		expect(startOfLocalHour('2026-10-07T14:00', tz).toISOString()).toBe(
+			'2026-10-07T12:00:00.000Z'
+		)
+
+		// Spring-forward: 2026-03-29 jumps 01:59:59 CET (00:59:59Z) -> 03:00:00 CEST (01:00:00Z)
+		expect(startOfLocalHour('2026-03-29T01:00', tz).toISOString()).toBe(
+			'2026-03-29T00:00:00.000Z'
+		)
+		// Skipped 02:00 resolves to the first valid instant after it (03:00 CEST = 01:00Z)
+		expect(startOfLocalHour('2026-03-29T02:00', tz).toISOString()).toBe(
+			'2026-03-29T01:00:00.000Z'
+		)
+		expect(startOfLocalHour('2026-03-29T03:00', tz).toISOString()).toBe(
+			'2026-03-29T01:00:00.000Z'
+		)
+
+		// Fall-back: 2026-10-25 repeats 02:00 (00:00Z CEST and 01:00Z CET); 03:00 starts at 02:00Z
+		expect(startOfLocalHour('2026-10-25T02:00', tz).toISOString()).toBe(
+			'2026-10-25T00:00:00.000Z'
+		)
+		expect(startOfLocalHour('2026-10-25T03:00', tz).toISOString()).toBe(
+			'2026-10-25T02:00:00.000Z'
+		)
+	})
+
+	test('bucketFilterBound rewrites aligned and unaligned bucket bounds into half-open instants', () => {
+		// Unaligned Wednesday 2026-10-07 falls inside week starting Monday 2026-10-05
+		expect(
+			bucketFilterBound('2026-10-07', 'week', '>=', 'UTC').at.toISOString()
+		).toBe('2026-10-12T00:00:00.000Z')
+		expect(
+			bucketFilterBound('2026-10-07', 'week', '<', 'UTC').at.toISOString()
+		).toBe('2026-10-12T00:00:00.000Z')
+		// Aligned Monday 2026-10-05 includes its own week on >= and excludes it on <
+		expect(
+			bucketFilterBound('2026-10-05', 'week', '>=', 'UTC').at.toISOString()
+		).toBe('2026-10-05T00:00:00.000Z')
+		expect(
+			bucketFilterBound('2026-10-05', 'week', '<', 'UTC').at.toISOString()
+		).toBe('2026-10-05T00:00:00.000Z')
+		expect(
+			bucketFilterBound('2026-10-05', 'week', '<=', 'UTC').at.toISOString()
+		).toBe('2026-10-12T00:00:00.000Z')
+
+		// Quarter & year bounds
+		expect(
+			bucketFilterBound('2026-10-01', 'quarter', '<=', 'UTC').at.toISOString()
+		).toBe('2027-01-01T00:00:00.000Z')
+		expect(
+			bucketFilterBound('2026-01-01', 'year', '>', 'UTC').at.toISOString()
+		).toBe('2027-01-01T00:00:00.000Z')
+
+		// Hourly fall-back bucket <= 02:00 covers both CEST and CET 02:00 hours (< 02:00Z)
+		const fallBackEnd = bucketFilterBound(
+			'2026-10-25T02:00',
+			'hour',
+			'<=',
+			'Europe/Copenhagen'
+		)
+		expect(fallBackEnd.op).toBe('<')
+		expect(fallBackEnd.at.toISOString()).toBe('2026-10-25T02:00:00.000Z')
 	})
 })

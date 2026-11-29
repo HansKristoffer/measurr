@@ -12,9 +12,26 @@ export type ParamValue = string | number | boolean | Date | null
 
 export type CompareOp = '=' | '<>' | '>' | '>=' | '<' | '<='
 
-export type TimeBucketUnit = 'day' | 'week' | 'month'
+export type TimeBucketUnit =
+	| 'hour'
+	| 'day'
+	| 'week'
+	| 'month'
+	| 'quarter'
+	| 'year'
 export type TimePartName = 'isodow' | 'hour'
-export type AggregateFn = 'count' | 'countDistinct' | 'sum' | 'avg' | 'median'
+export type DurationUnit = 'seconds' | 'minutes' | 'hours' | 'days'
+export type AggregateFn =
+	| 'count'
+	| 'countDistinct'
+	| 'approxCountDistinct'
+	| 'sum'
+	| 'avg'
+	| 'min'
+	| 'max'
+	| 'median'
+	| 'percentile'
+	| 'approxPercentile'
 
 /**
  * A table occurrence. A joined table points at the table it hangs off and carries its own
@@ -22,7 +39,10 @@ export type AggregateFn = 'count' | 'countDistinct' | 'sum' | 'avg' | 'median'
  */
 export type TableRef = {
 	readonly name: string
+	readonly schema?: string | undefined
 	readonly alias: string | undefined
+	/** ClickHouse `FINAL` table modifier (e.g. for `ReplacingMergeTree`). Ignored on Postgres. */
+	readonly final?: boolean | undefined
 	readonly join: TableJoin | undefined
 }
 
@@ -93,6 +113,32 @@ export type ExprNode =
 			readonly fn: AggregateFn
 			readonly arg: ExprNode | null
 			readonly where: ExprNode | null
+			/** For `percentile`: fraction strictly between 0 and 1 (e.g. `0.95` for p95). */
+			readonly percentile?: number | undefined
+	  }
+	| {
+			readonly kind: 'duration'
+			readonly end: ExprNode
+			readonly start: ExprNode
+			readonly unit: DurationUnit
+	  }
+	| {
+			readonly kind: 'like'
+			readonly item: ExprNode
+			readonly pattern: string
+			readonly caseInsensitive: boolean
+	  }
+	| {
+			readonly kind: 'jsonField'
+			readonly item: ExprNode
+			readonly path: readonly string[]
+			readonly type: 'string' | 'number' | 'boolean'
+	  }
+	| {
+			readonly kind: 'arrayOp'
+			readonly op: 'contains' | 'overlaps'
+			readonly item: ExprNode
+			readonly values: readonly ExprNode[]
 	  }
 	| {
 			readonly kind: 'timeBucket'
@@ -119,17 +165,21 @@ export type ValueOf<T extends SqlType> = T extends 'number'
 			: Date
 
 /**
- * An expression of SQL type `T`, or a plain value of `V` that becomes a parameter. `V` narrows
- * plain values, so `eq(order.col('status'), 'PAD')` fails when `status` is an enum. Plain
- * values are never null: compare with `isNull` instead.
+ * An expression of SQL type `T` whose values fit `V | null`, or a plain value of `V` that
+ * becomes a parameter. `V` narrows both expressions and plain values, so comparing a branded
+ * `OrderId` to a `RegionId` or `eq(order.col('status'), 'PAD')` fails typecheck. Plain values
+ * are never null: compare with `isNull` instead.
  */
-export type Operand<T extends SqlType, V = ValueOf<T>> = Expr<T> | V
+export type Operand<T extends SqlType, V = ValueOf<T>> = Expr<T, V | null> | V
 
 /** The values an operand or a `caseWhen` branch can produce. */
 type ValuesOf<O> = O extends Expr<SqlType, infer V> ? V : O
 
 /** `null` when `V` can be null or undefined (an optional field), otherwise `never`. */
 type NullOf<V> = null extends V ? null : undefined extends V ? null : never
+
+/** Every column of a left-joined table can be null when no related row matches. */
+type NullableRow<Row> = { [K in keyof Row]: Row[K] | null }
 
 /**
  * `T` is the SQL type; `V` is the TypeScript type of its values, including `null` when the
@@ -152,16 +202,153 @@ export class Expr<T extends SqlType, V = ValueOf<T> | null> {
 		return new Expr({ kind: 'isNull', item: this.node, negated: true })
 	}
 
-	add(this: Expr<'number'>, other: Operand<'number'>): Expr<'number'> {
-		return arithmetic('+', this, other)
+	eq<U extends ParamValue>(
+		this: Expr<T, U>,
+		other: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return compare('=', this, other)
 	}
 
-	sub(this: Expr<'number'>, other: Operand<'number'>): Expr<'number'> {
-		return arithmetic('-', this, other)
+	ne<U extends ParamValue>(
+		this: Expr<T, U>,
+		other: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return compare('<>', this, other)
 	}
 
-	mul(this: Expr<'number'>, other: Operand<'number'>): Expr<'number'> {
-		return arithmetic('*', this, other)
+	gt<U extends ParamValue>(
+		this: Expr<T, U>,
+		other: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return compare('>', this, other)
+	}
+
+	gte<U extends ParamValue>(
+		this: Expr<T, U>,
+		other: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return compare('>=', this, other)
+	}
+
+	lt<U extends ParamValue>(
+		this: Expr<T, U>,
+		other: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return compare('<', this, other)
+	}
+
+	lte<U extends ParamValue>(
+		this: Expr<T, U>,
+		other: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return compare('<=', this, other)
+	}
+
+	/** Inclusive range check: `this >= min AND this <= max`. */
+	between<U extends ParamValue>(
+		this: Expr<T, U>,
+		min: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>,
+		max: Operand<NoInfer<T>, NonNullable<NoInfer<U>>>
+	): Expr<'boolean'> {
+		return between(this, min, max)
+	}
+
+	in<U extends ParamValue>(
+		this: Expr<T, U>,
+		values: readonly NonNullable<NoInfer<U>>[]
+	): Expr<'boolean'> {
+		return inList(this, values)
+	}
+
+	notIn<U extends ParamValue>(
+		this: Expr<T, U>,
+		values: readonly NonNullable<NoInfer<U>>[]
+	): Expr<'boolean'> {
+		return notInList(this, values)
+	}
+
+	coalesce<
+		U extends ParamValue,
+		const R extends readonly Operand<NoInfer<T>>[]
+	>(this: Expr<T, U>, ...fallbacks: R): Expr<T, CoalescedTuple<U, R>> {
+		return new Expr({
+			kind: 'coalesce',
+			items: [this.node, ...fallbacks.map((item) => toNode(item))]
+		})
+	}
+
+	and(
+		this: Expr<'boolean', unknown>,
+		...others: Expr<'boolean', unknown>[]
+	): Expr<'boolean'> {
+		return and(this, ...others)
+	}
+
+	or(
+		this: Expr<'boolean', unknown>,
+		...others: Expr<'boolean', unknown>[]
+	): Expr<'boolean'> {
+		return or(this, ...others)
+	}
+
+	not(this: Expr<'boolean', unknown>): Expr<'boolean'> {
+		return not(this)
+	}
+
+	lower<U extends string | null>(
+		this: Expr<'string', U>
+	): Expr<'string', string | NullOf<U>> {
+		return lower(this)
+	}
+
+	toText<U>(this: Expr<SqlType, U>): Expr<'string', string | NullOf<U>> {
+		return toText(this)
+	}
+
+	ilike(this: Expr<'string', unknown>, pattern: string): Expr<'boolean'> {
+		return ilike(this, pattern)
+	}
+
+	contains(this: Expr<'string', unknown>, text: string): Expr<'boolean'> {
+		return contains(this, text)
+	}
+
+	startsWith(this: Expr<'string', unknown>, prefix: string): Expr<'boolean'> {
+		return startsWith(this, prefix)
+	}
+
+	endsWith(this: Expr<'string', unknown>, suffix: string): Expr<'boolean'> {
+		return endsWith(this, suffix)
+	}
+
+	add<L extends number | null, R extends Operand<'number'>>(
+		this: Expr<'number', L>,
+		other: R
+	): Expr<'number', number | NullOf<L> | NullOf<ValuesOf<R>>> {
+		return arithmetic('+', this, other) as Expr<
+			'number',
+			number | NullOf<L> | NullOf<ValuesOf<R>>
+		>
+	}
+
+	sub<L extends number | null, R extends Operand<'number'>>(
+		this: Expr<'number', L>,
+		other: R
+	): Expr<'number', number | NullOf<L> | NullOf<ValuesOf<R>>> {
+		return arithmetic('-', this, other) as Expr<
+			'number',
+			number | NullOf<L> | NullOf<ValuesOf<R>>
+		>
+	}
+
+	mul<L extends number | null, R extends Operand<'number'>>(
+		this: Expr<'number', L>,
+		other: R
+	): Expr<'number', number | NullOf<L> | NullOf<ValuesOf<R>>> {
+		return arithmetic('*', this, other) as Expr<
+			'number',
+			number | NullOf<L> | NullOf<ValuesOf<R>>
+		>
 	}
 
 	/** Always a floating-point division, and `null` when dividing by zero. */
@@ -214,6 +401,150 @@ export type ColumnKey<Row> = {
 }[keyof Row] &
 	string
 
+/** Object members of a JSON column type (distributes over discriminated unions). */
+type JsonObjectOf<V> = Extract<NonNullable<V>, Record<string, unknown>>
+
+/** Keys of `Row` holding a JSON/object column (excludes scalars, Dates, Decimals and arrays). */
+export type JsonColumnKey<Row> = {
+	[K in keyof Row]-?: [SqlTypeOf<Row[K]>] extends [never]
+		? [NonNullable<Row[K]>] extends [readonly unknown[]]
+			? never
+			: [JsonObjectOf<Row[K]>] extends [never]
+				? never
+				: K
+		: never
+}[keyof Row] &
+	string
+
+type AllJsonKeys<O> =
+	O extends Record<string, unknown> ? keyof O & string : never
+
+type JsonPropAt<O, P extends string> =
+	O extends Record<string, unknown> ? (P extends keyof O ? O[P] : never) : never
+
+type IsOpenJson<O> = string extends AllJsonKeys<O> ? true : false
+
+type JsonKeyFor<O, Target> =
+	IsOpenJson<O> extends true
+		? string
+		: {
+				[P in AllJsonKeys<O>]: [
+					Extract<NonNullable<JsonPropAt<O, P>>, Target>
+				] extends [never]
+					? never
+					: P
+			}[AllJsonKeys<O>]
+
+type JsonScalarResult<O, P extends string, Target> =
+	IsOpenJson<O> extends true
+		? Target | null
+		: Extract<NonNullable<JsonPropAt<O, P>>, Target> | null
+
+type JsonNestedObject<O, P extends string> =
+	IsOpenJson<O> extends true
+		? Record<string, unknown>
+		: JsonObjectOf<JsonPropAt<O, P>>
+
+type ArrayElementOf<V> =
+	NonNullable<V> extends readonly (infer E)[]
+		? [SqlTypeOf<E>] extends ['string' | 'number']
+			? E
+			: never
+		: never
+
+/** Keys of `Row` holding a Postgres/ClickHouse scalar array column (e.g. Prisma `String[]`). */
+export type ArrayColumnKey<Row> = {
+	[K in keyof Row]-?: [ArrayElementOf<Row[K]>] extends [never] ? never : K
+}[keyof Row] &
+	string
+
+/** Typed handle on a JSON/JSONB column (works with `prisma-typed` Zod unions and Prisma `JsonValue`). */
+export class JsonColumn<O extends Record<string, unknown>> {
+	constructor(
+		private readonly column: ExprNode,
+		private readonly segments: readonly string[] = []
+	) {}
+
+	/** Extracts a string field (`col->>'key'` on Postgres, `JSONExtract(..., 'Nullable(String)')` on ClickHouse). */
+	string<const P extends JsonKeyFor<O, string>>(
+		key: P
+	): Expr<'string', JsonScalarResult<O, P, string>> {
+		return new Expr({
+			kind: 'jsonField',
+			item: this.column,
+			path: [...this.segments, key],
+			type: 'string'
+		})
+	}
+
+	/** Extracts a numeric field (`(col->>'key')::double precision` on Postgres, `JSONExtract(..., 'Nullable(Float64)')` on ClickHouse). */
+	number<const P extends JsonKeyFor<O, number>>(
+		key: P
+	): Expr<'number', JsonScalarResult<O, P, number>> {
+		return new Expr({
+			kind: 'jsonField',
+			item: this.column,
+			path: [...this.segments, key],
+			type: 'number'
+		})
+	}
+
+	/** Extracts a boolean field (`(col->>'key')::boolean` on Postgres, `JSONExtract(..., 'Nullable(Bool)')` on ClickHouse). */
+	boolean<const P extends JsonKeyFor<O, boolean>>(
+		key: P
+	): Expr<'boolean', JsonScalarResult<O, P, boolean>> {
+		return new Expr({
+			kind: 'jsonField',
+			item: this.column,
+			path: [...this.segments, key],
+			type: 'boolean'
+		})
+	}
+
+	/** Descends into a nested JSON object (`col->'a'->'b'->>'c'`). */
+	path<const P extends JsonKeyFor<O, Record<string, unknown>>>(
+		key: P
+	): JsonColumn<JsonNestedObject<O, P>> {
+		return new JsonColumn(this.column, [...this.segments, key])
+	}
+}
+
+/** Typed handle on a scalar array column (`table.array('tags')`), used with `arrayContains` / `arrayOverlaps`. */
+export class ArrayExpr<T extends 'string' | 'number', V = ValueOf<T>> {
+	/** Phantom: the SQL type of array elements. */
+	readonly elementSqlType!: T
+	/** Phantom: the narrowed TypeScript element type (including Prisma enums / branded ids). */
+	readonly elementType!: V
+
+	constructor(readonly node: ExprNode) {}
+}
+
+/** Options for naming, schema-qualifying and column-mapping a table. */
+export type TableOptions<Row> = {
+	alias?: string | undefined
+	/** Optional database schema / ClickHouse database prefix (e.g. `'analytics'`). */
+	schema?: string | undefined
+	/**
+	 * Explicit TypeScript-property-to-SQL-column overrides (e.g. Prisma `@map` columns).
+	 * Takes precedence over `naming`.
+	 */
+	columns?: Partial<Record<ColumnKey<Row>, string>> | undefined
+	/** Automatic column naming convention: `'snake_case'` converts `createdAt` to `created_at`. */
+	naming?: 'snake_case' | undefined
+	/**
+	 * Emit ClickHouse `FINAL` after the table alias (for `ReplacingMergeTree` / `CollapsingMergeTree`
+	 * deduplication). Ignored on Postgres and `measurr/rows`.
+	 */
+	final?: boolean | undefined
+}
+
+function toSnakeCase(name: string): string {
+	return name
+		.replace(/([a-z0-9])([A-Z])/g, '$1_$2')
+		.replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
+		.toLowerCase()
+}
+
 /**
  * A typed handle on a table. `Row` is any object type (a Prisma model, a hand-written type);
  * `col` only accepts its keys and returns an expression of the matching SQL type.
@@ -221,24 +552,53 @@ export type ColumnKey<Row> = {
 export class Table<Row> {
 	readonly row!: Row
 
-	constructor(readonly ref: TableRef) {}
+	constructor(
+		readonly ref: TableRef,
+		private readonly columnMap?: Readonly<Record<string, string | undefined>>,
+		private readonly naming?: 'snake_case'
+	) {}
 
 	col<K extends ColumnKey<Row>>(
 		key: K
 	): Expr<SqlTypeOf<Row[K]>, ColumnValueOf<Row[K]>> {
-		return new Expr({
-			kind: 'column',
-			table: this.ref,
-			column: key
-		})
+		return new Expr(this.columnNode(key))
 	}
 
-	/** Joins `other` to this table. Columns of the returned handle bring the join with them. */
+	/** Typed accessor for a JSON/JSONB column (`order.json('data').string('kind')`). */
+	json<K extends JsonColumnKey<Row>>(key: K): JsonColumn<JsonObjectOf<Row[K]>> {
+		return new JsonColumn(this.columnNode(key))
+	}
+
+	/** Typed accessor for a scalar array column (`order.array('tags')`), e.g. Prisma `String[]`. */
+	array<K extends ArrayColumnKey<Row>>(
+		key: K
+	): ArrayExpr<
+		SqlTypeOf<ArrayElementOf<Row[K]>> & ('string' | 'number'),
+		ArrayElementOf<Row[K]>
+	> {
+		return new ArrayExpr(this.columnNode(key))
+	}
+
+	private columnNode(key: string): ExprNode {
+		const mapped =
+			this.columnMap?.[key] ??
+			(this.naming === 'snake_case' ? toSnakeCase(key) : key)
+		return {
+			kind: 'column',
+			table: this.ref,
+			column: mapped
+		}
+	}
+
+	/**
+	 * Left-joins `other` to this table. Columns read from the returned handle bring the join with
+	 * them and are nullable, since a row with no match yields null.
+	 */
 	leftJoin<Other>(
 		other: Table<Other>,
 		on: (joined: Table<Other>) => Expr<'boolean'>
-	): Table<Other> {
-		return this.join('left', other, on)
+	): Table<NullableRow<Other>> {
+		return this.join('left', other, on) as Table<NullableRow<Other>>
 	}
 
 	innerJoin<Other>(
@@ -255,19 +615,40 @@ export class Table<Row> {
 	): Table<Other> {
 		const ref: { -readonly [K in keyof TableRef]: TableRef[K] } = {
 			name: other.ref.name,
+			...(other.ref.schema !== undefined && { schema: other.ref.schema }),
+			...(other.ref.final && { final: true }),
 			alias: other.ref.alias,
 			join: undefined
 		}
-		const joined = new Table<Other>(ref)
+		const joined = new Table<Other>(ref, other.columnMap, other.naming)
 		ref.join = { type, parent: this.ref, on: on(joined).node }
 
 		return joined
 	}
 }
 
-/** A table handle. The alias is optional; the compiler makes aliases unique per statement. */
-export function table<Row>(name: string, alias?: string): Table<Row> {
-	return new Table<Row>({ name, alias, join: undefined })
+/**
+ * A table handle. Pass an alias string or `{ alias, schema, columns, naming }`; the compiler
+ * makes aliases unique per statement.
+ */
+export function table<Row>(
+	name: string,
+	options?: string | TableOptions<Row>
+): Table<Row> {
+	if (typeof options === 'string' || options === undefined) {
+		return new Table<Row>({ name, alias: options, join: undefined })
+	}
+	return new Table<Row>(
+		{
+			name,
+			...(options.schema !== undefined && { schema: options.schema }),
+			...(options.final && { final: true }),
+			alias: options.alias,
+			join: undefined
+		},
+		options.columns as Readonly<Record<string, string | undefined>> | undefined,
+		options.naming
+	)
 }
 
 function toNode(value: Expr<SqlType, unknown> | ParamValue): ExprNode {
@@ -347,7 +728,16 @@ export function lte<T extends SqlType, V extends ParamValue>(
 	return compare('<=', left, right)
 }
 
-export function and(...items: Expr<'boolean'>[]): Expr<'boolean'> {
+/** Inclusive range check: `item >= min AND item <= max`. */
+export function between<T extends SqlType, V extends ParamValue>(
+	item: Expr<T, V>,
+	min: Operand<NoInfer<T>, NonNullable<NoInfer<V>>>,
+	max: Operand<NoInfer<T>, NonNullable<NoInfer<V>>>
+): Expr<'boolean'> {
+	return and(compare('>=', item, min), compare('<=', item, max))
+}
+
+export function and(...items: Expr<'boolean', unknown>[]): Expr<'boolean'> {
 	return new Expr({
 		kind: 'logical',
 		op: 'and',
@@ -355,7 +745,7 @@ export function and(...items: Expr<'boolean'>[]): Expr<'boolean'> {
 	})
 }
 
-export function or(...items: Expr<'boolean'>[]): Expr<'boolean'> {
+export function or(...items: Expr<'boolean', unknown>[]): Expr<'boolean'> {
 	return new Expr({
 		kind: 'logical',
 		op: 'or',
@@ -363,7 +753,7 @@ export function or(...items: Expr<'boolean'>[]): Expr<'boolean'> {
 	})
 }
 
-export function not(item: Expr<'boolean'>): Expr<'boolean'> {
+export function not(item: Expr<'boolean', unknown>): Expr<'boolean'> {
 	if (item.node.kind === 'exists') {
 		return new Expr({ ...item.node, negated: !item.node.negated })
 	}
@@ -381,7 +771,7 @@ export function isNotNull(
 	return item.isNotNull()
 }
 
-type CaseValue = string | number | boolean | Expr<SqlType, unknown>
+type CaseValue = string | number | boolean | Date | Expr<SqlType, unknown>
 
 type CaseType<V> =
 	V extends Expr<infer T, unknown>
@@ -392,20 +782,44 @@ type CaseType<V> =
 				? 'number'
 				: V extends boolean
 					? 'boolean'
-					: never
+					: V extends Date
+						? 'timestamp'
+						: never
+
+/** Rejects mixed SQL types across branches (e.g. `'string' | 'number'` collapses to `never`). */
+type SingleSqlType<T extends SqlType> = [T] extends [never]
+	? never
+	: (T extends unknown ? (k: T) => void : never) extends (k: infer I) => void
+		? [I] extends [never]
+			? never
+			: T
+		: never
+
+type CaseValueOf<T extends SqlType> = [T] extends [never]
+	? never
+	: Expr<T, unknown> | ValueOf<T>
+
+type SameSqlType<V> = [SingleSqlType<CaseType<V>>] extends [never]
+	? { readonly mixedBranchTypes: CaseType<V> }
+	: unknown
 
 /**
- * `CASE WHEN ... THEN ... ELSE ... END`. Branches are checked in order. Plain values become
- * parameters; a computed dimension's `values` must list every plain value used here. Without
- * `otherwise`, rows matching no branch are null, and the type says so.
+ * `CASE WHEN ... THEN ... ELSE ... END`. Branches are checked in order, and every result
+ * (including `otherwise`) must share one SQL type. Plain values become parameters; a computed
+ * dimension's `values` must list every plain value used here. Without `otherwise`, rows
+ * matching no branch are null, and the type says so.
  */
 export function caseWhen<const V extends CaseValue>(
-	branches: readonly (readonly [Expr<'boolean', unknown>, V])[]
+	branches: readonly (readonly [Expr<'boolean', unknown>, V])[] & SameSqlType<V>
 ): Expr<CaseType<V>, ValuesOf<V> | null>
-export function caseWhen<const V extends CaseValue, const O extends CaseValue>(
-	branches: readonly (readonly [Expr<'boolean', unknown>, V])[],
+export function caseWhen<
+	const V extends CaseValue,
+	const O extends CaseValueOf<SingleSqlType<NoInfer<CaseType<V>>>>
+>(
+	branches: readonly (readonly [Expr<'boolean', unknown>, V])[] &
+		SameSqlType<V>,
 	otherwise: O
-): Expr<CaseType<V | O>, ValuesOf<V | O>>
+): Expr<CaseType<V>, ValuesOf<V | O>>
 export function caseWhen(
 	branches: readonly (readonly [Expr<'boolean', unknown>, CaseValue])[],
 	otherwise?: CaseValue
@@ -425,19 +839,42 @@ export function caseWhen(
 }
 
 /**
- * A correlated `EXISTS`: true when `from` has a row matching `where`. `where` usually links
- * the subquery table to the outer table, for example
- * `exists(message, eq(message.col('sessionId'), session.col('id')))`.
+ * A correlated `EXISTS`: true when `from` has a row matching `where`. Accepts either a
+ * predicate expression or a callback receiving `from` so inline `table<T>('...')` handles
+ * need no extra variable:
+ *
+ * ```ts
+ * exists(table<Refund>('refunds'), (r) => r.col('orderId').eq(order.col('id')))
+ * ```
  */
 export function exists<Row>(
 	from: Table<Row>,
-	where: Expr<'boolean'>
+	where:
+		| Expr<'boolean', unknown>
+		| ((sub: Table<Row>) => Expr<'boolean', unknown>)
 ): Expr<'boolean', boolean> {
+	const resolved = typeof where === 'function' ? where(from) : where
 	return new Expr({
 		kind: 'exists',
 		table: from.ref,
-		where: where.node,
+		where: resolved.node,
 		negated: false
+	})
+}
+
+/** A correlated `NOT EXISTS`: true when `from` has no row matching `where`. */
+export function notExists<Row>(
+	from: Table<Row>,
+	where:
+		| Expr<'boolean', unknown>
+		| ((sub: Table<Row>) => Expr<'boolean', unknown>)
+): Expr<'boolean', boolean> {
+	const resolved = typeof where === 'function' ? where(from) : where
+	return new Expr({
+		kind: 'exists',
+		table: from.ref,
+		where: resolved.node,
+		negated: true
 	})
 }
 
@@ -448,11 +885,23 @@ type Coalesced<V, Rest> = [Rest] extends [never]
 		? V | Rest
 		: NonNullable<V> | Rest
 
+/** Folds nullability left-to-right across a tuple so a later non-null fallback strips `null`. */
+type CoalescedTuple<
+	V,
+	R extends readonly unknown[]
+> = number extends R['length']
+	? Coalesced<V, ValuesOf<R[number]>>
+	: R extends readonly [infer Head, ...infer Tail]
+		? null extends V
+			? CoalescedTuple<NonNullable<V> | ValuesOf<Head>, Tail>
+			: V
+		: V
+
 export function coalesce<
 	T extends SqlType,
 	V extends ParamValue,
 	const R extends readonly Operand<NoInfer<T>>[]
->(first: Expr<T, V>, ...rest: R): Expr<T, Coalesced<V, ValuesOf<R[number]>>> {
+>(first: Expr<T, V>, ...rest: R): Expr<T, CoalescedTuple<V, R>> {
 	return new Expr({
 		kind: 'coalesce',
 		items: [first.node, ...rest.map((item) => toNode(item))]
@@ -472,11 +921,89 @@ export function inList<T extends SqlType, V extends ParamValue>(
 	})
 }
 
+/** Matches when `item` is not in a fixed list of values (`NOT IN`). */
+export function notInList<T extends SqlType, V extends ParamValue>(
+	item: Expr<T, V>,
+	values: readonly NonNullable<NoInfer<V>>[]
+): Expr<'boolean'> {
+	return new Expr({
+		kind: 'in',
+		item: item.node,
+		values: values.map((value) => toNode(value)),
+		negated: true
+	})
+}
+
 /** `item` as text, for example to compare an enum column with a value outside the enum. */
 export function toText<V>(
 	item: Expr<SqlType, V>
 ): Expr<'string', string | NullOf<V>> {
 	return new Expr({ kind: 'toText', item: item.node })
+}
+
+/** Lowercases a string expression, preserving nullability. */
+export function lower<V extends string | null>(
+	item: Expr<'string', V>
+): Expr<'string', string | NullOf<V>> {
+	return new Expr({ kind: 'lower', item: item.node })
+}
+
+function escapeLike(text: string): string {
+	return text.replace(/[\\%_]/g, '\\$&')
+}
+
+/** Case-insensitive SQL `LIKE` pattern match (`%` matches any sequence, `_` any single char, `\` escapes). */
+export function ilike(
+	item: Expr<'string', unknown>,
+	pattern: string
+): Expr<'boolean'> {
+	return new Expr({
+		kind: 'like',
+		item: item.node,
+		pattern,
+		caseInsensitive: true
+	})
+}
+
+/** Case-insensitive substring match; special LIKE characters are escaped automatically. */
+export function contains(
+	item: Expr<'string', unknown>,
+	text: string
+): Expr<'boolean'> {
+	return ilike(item, `%${escapeLike(text)}%`)
+}
+
+/** Case-insensitive prefix match; special LIKE characters are escaped automatically. */
+export function startsWith(
+	item: Expr<'string', unknown>,
+	prefix: string
+): Expr<'boolean'> {
+	return ilike(item, `${escapeLike(prefix)}%`)
+}
+
+/** Case-insensitive suffix match; special LIKE characters are escaped automatically. */
+export function endsWith(
+	item: Expr<'string', unknown>,
+	suffix: string
+): Expr<'boolean'> {
+	return ilike(item, `%${escapeLike(suffix)}`)
+}
+
+/**
+ * Floating-point elapsed time `end - start` in `unit` (`'seconds'`, `'minutes'`, `'hours'`,
+ * `'days'`). Null when either timestamp is null.
+ */
+export function duration<E extends Date | null, S extends Date | null>(
+	end: Expr<'timestamp', E>,
+	start: Expr<'timestamp', S>,
+	unit: DurationUnit = 'seconds'
+): Expr<'number', number | NullOf<E> | NullOf<S>> {
+	return new Expr({
+		kind: 'duration',
+		end: end.node,
+		start: start.node,
+		unit
+	})
 }
 
 /**
@@ -495,45 +1022,244 @@ export function rootOf(ref: TableRef): TableRef {
 	return current
 }
 
-/** The nodes directly below `node`, including an `exists` subquery's condition. */
-export function directChildren(node: ExprNode): readonly ExprNode[] {
+/** True when array column `column` contains `value` (`$1 = ANY(col)` on Postgres, `has(col, v)` on ClickHouse). */
+export function arrayContains<
+	T extends 'string' | 'number',
+	V extends ParamValue
+>(column: ArrayExpr<T, V>, value: NoInfer<V>): Expr<'boolean'> {
+	return new Expr({
+		kind: 'arrayOp',
+		op: 'contains',
+		item: column.node,
+		values: [{ kind: 'param', value }]
+	})
+}
+
+/** True when array column `column` contains at least one element from `values`. */
+export function arrayOverlaps<
+	T extends 'string' | 'number',
+	V extends ParamValue
+>(column: ArrayExpr<T, V>, values: readonly NoInfer<V>[]): Expr<'boolean'> {
+	return new Expr({
+		kind: 'arrayOp',
+		op: 'overlaps',
+		item: column.node,
+		values: values.map((value) => ({ kind: 'param', value }))
+	})
+}
+
+/** True when array column `column` contains every element in `values`. */
+export function arrayContainsAll<
+	T extends 'string' | 'number',
+	V extends ParamValue
+>(column: ArrayExpr<T, V>, values: readonly NoInfer<V>[]): Expr<'boolean'> {
+	if (values.length === 0) {
+		return new Expr({
+			kind: 'compare',
+			op: '=',
+			left: { kind: 'param', value: 1 },
+			right: { kind: 'param', value: 1 }
+		})
+	}
+	const items = values.map((v) => arrayContains(column, v).node)
+	return new Expr(
+		items.length === 1 && items[0]
+			? items[0]
+			: { kind: 'logical', op: 'and', items }
+	)
+}
+
+/** Invokes `visit` on each direct child of `node` without allocating intermediate arrays. */
+export function forEachChild(
+	node: ExprNode,
+	visit: (child: ExprNode) => void
+): void {
 	switch (node.kind) {
 		case 'compare':
 		case 'arithmetic':
-			return [node.left, node.right]
+			visit(node.left)
+			visit(node.right)
+			return
+		case 'duration':
+			visit(node.end)
+			visit(node.start)
+			return
 		case 'logical':
 		case 'coalesce':
-			return node.items
+			for (let i = 0; i < node.items.length; i++) {
+				const item = node.items[i]
+				if (item) visit(item)
+			}
+			return
 		case 'not':
 		case 'isNull':
 		case 'lower':
 		case 'toText':
+		case 'like':
+		case 'jsonField':
 		case 'timeBucket':
 		case 'timePart':
-			return [node.item]
+			visit(node.item)
+			return
 		case 'in':
-			return [node.item, ...node.values]
+		case 'arrayOp':
+			visit(node.item)
+			for (let i = 0; i < node.values.length; i++) {
+				const value = node.values[i]
+				if (value) visit(value)
+			}
+			return
 		case 'case':
-			return [
-				...node.branches.flatMap((branch) => [branch.when, branch.result]),
-				...(node.otherwise ? [node.otherwise] : [])
-			]
+			for (let i = 0; i < node.branches.length; i++) {
+				const branch = node.branches[i]
+				if (branch) {
+					visit(branch.when)
+					visit(branch.result)
+				}
+			}
+			if (node.otherwise) visit(node.otherwise)
+			return
 		case 'aggregate':
-			return [
-				...(node.arg ? [node.arg] : []),
-				...(node.where ? [node.where] : [])
-			]
+			if (node.arg) visit(node.arg)
+			if (node.where) visit(node.where)
+			return
 		case 'exists':
-			return [node.where]
+			visit(node.where)
+			return
 		case 'column':
 		case 'param':
 		case 'minutesAgo':
-			return []
+			return
 	}
 }
 
-/** Visits every node in a tree, depth first. */
+/** The nodes directly below `node`, including an `exists` subquery's condition. */
+export function directChildren(node: ExprNode): readonly ExprNode[] {
+	const children: ExprNode[] = []
+	forEachChild(node, (child) => children.push(child))
+	return children
+}
+
+/** Visits every node in a tree, depth first, with zero intermediate allocations. */
 export function walk(node: ExprNode, visit: (node: ExprNode) => void): void {
 	visit(node)
-	for (const child of directChildren(node)) walk(child, visit)
+	switch (node.kind) {
+		case 'compare':
+		case 'arithmetic':
+			walk(node.left, visit)
+			walk(node.right, visit)
+			return
+		case 'duration':
+			walk(node.end, visit)
+			walk(node.start, visit)
+			return
+		case 'logical':
+		case 'coalesce':
+			for (let i = 0; i < node.items.length; i++) {
+				const item = node.items[i]
+				if (item) walk(item, visit)
+			}
+			return
+		case 'not':
+		case 'isNull':
+		case 'lower':
+		case 'toText':
+		case 'like':
+		case 'jsonField':
+		case 'timeBucket':
+		case 'timePart':
+			walk(node.item, visit)
+			return
+		case 'in':
+		case 'arrayOp':
+			walk(node.item, visit)
+			for (let i = 0; i < node.values.length; i++) {
+				const value = node.values[i]
+				if (value) walk(value, visit)
+			}
+			return
+		case 'case':
+			for (let i = 0; i < node.branches.length; i++) {
+				const branch = node.branches[i]
+				if (branch) {
+					walk(branch.when, visit)
+					walk(branch.result, visit)
+				}
+			}
+			if (node.otherwise) walk(node.otherwise, visit)
+			return
+		case 'aggregate':
+			if (node.arg) walk(node.arg, visit)
+			if (node.where) walk(node.where, visit)
+			return
+		case 'exists':
+			walk(node.where, visit)
+			return
+		case 'column':
+		case 'param':
+		case 'minutesAgo':
+			return
+	}
+}
+
+/** True when any node in the tree matches `predicate`, stopping at the first match. */
+export function someNode(
+	node: ExprNode,
+	predicate: (node: ExprNode) => boolean
+): boolean {
+	if (predicate(node)) return true
+	switch (node.kind) {
+		case 'compare':
+		case 'arithmetic':
+			return someNode(node.left, predicate) || someNode(node.right, predicate)
+		case 'duration':
+			return someNode(node.end, predicate) || someNode(node.start, predicate)
+		case 'logical':
+		case 'coalesce':
+			for (let i = 0; i < node.items.length; i++) {
+				const item = node.items[i]
+				if (item && someNode(item, predicate)) return true
+			}
+			return false
+		case 'not':
+		case 'isNull':
+		case 'lower':
+		case 'toText':
+		case 'like':
+		case 'jsonField':
+		case 'timeBucket':
+		case 'timePart':
+			return someNode(node.item, predicate)
+		case 'in':
+		case 'arrayOp':
+			if (someNode(node.item, predicate)) return true
+			for (let i = 0; i < node.values.length; i++) {
+				const value = node.values[i]
+				if (value && someNode(value, predicate)) return true
+			}
+			return false
+		case 'case':
+			for (let i = 0; i < node.branches.length; i++) {
+				const branch = node.branches[i]
+				if (
+					branch &&
+					(someNode(branch.when, predicate) ||
+						someNode(branch.result, predicate))
+				) {
+					return true
+				}
+			}
+			return node.otherwise ? someNode(node.otherwise, predicate) : false
+		case 'aggregate':
+			return (
+				(node.arg !== null && someNode(node.arg, predicate)) ||
+				(node.where !== null && someNode(node.where, predicate))
+			)
+		case 'exists':
+			return someNode(node.where, predicate)
+		case 'column':
+		case 'param':
+		case 'minutesAgo':
+			return false
+	}
 }

@@ -9,12 +9,19 @@ import {
 	type AnalyticsSource,
 	type CompiledStatement,
 	createAnalytics,
-	type ResultPeriod
+	defineDataset,
+	dimension,
+	eq,
+	measure,
+	type ResultPeriod,
+	table
 } from './index.js'
 import { clickhouseDialect, toQueryParams } from './dialects/clickhouse.js'
+import { postgresDialect } from './dialects/postgres.js'
 import { orders } from './fixtures/orders.js'
 import { sprays } from './fixtures/sprays.js'
 import { queryBatch } from './handler.js'
+import { memorySource } from './rows.js'
 import { assertDatasetContract } from './testing.js'
 
 const NOW = new Date('2026-10-07T10:00:00Z')
@@ -145,6 +152,168 @@ describe('clickhouse compiler', () => {
 			})
 		).toThrow('ClickHouse cannot run the correlated EXISTS')
 	})
+
+	test('supports FINAL tables, custom SETTINGS, approx measures and GROUP BY GROUPING SETS', async () => {
+		type RawEvent = {
+			unitId: string
+			createdAt: Date
+			latencyMs: number
+		}
+		type RawUnit = {
+			unitId: string
+			orgId: string
+			zone: 'NORTH' | 'SOUTH'
+		}
+		const eventTable = table<RawEvent>('events', { final: true })
+		const unitTable = eventTable.leftJoin(
+			table<RawUnit>('units', { final: true }),
+			(u) => eq(u.col('unitId'), eventTable.col('unitId'))
+		)
+		const telemetry = defineDataset({
+			key: 'telemetry',
+			label: 'Telemetry',
+			description: 'Telemetry events',
+			from: eventTable,
+			tenantColumn: unitTable.col('orgId'),
+			time: {
+				created: { column: eventTable.col('createdAt'), label: 'Created' }
+			},
+			measures: {
+				events: measure.count({ label: 'Events' }),
+				approxUnits: measure.approxCountDistinct(eventTable.col('unitId'), {
+					label: 'Approx Units'
+				}),
+				p95Approx: measure.approxPercentile(eventTable.col('latencyMs'), 0.95, {
+					label: 'Approx P95'
+				})
+			},
+			dimensions: {
+				zone: dimension.enum(unitTable.col('zone'), {
+					label: 'Zone',
+					labels: { NORTH: 'North', SOUTH: 'South' }
+				})
+			}
+		})
+
+		const chAnalytics = createAnalytics({
+			datasets: [telemetry],
+			sources: {
+				main: {
+					dialect: clickhouseDialect({
+						settings: { max_execution_time: 10, use_query_cache: true }
+					}),
+					execute: async () => []
+				}
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			now: () => NOW
+		})
+
+		// Multi-widget ClickHouse dashboard (KPIs + approx distinct/percentile + grouped chart)
+		// collapses into ONE ClickHouse GROUP BY GROUPING SETS scan with FINAL and custom SETTINGS!
+		const planned = await chAnalytics.explainBatch(
+			[
+				{
+					dataset: 'telemetry',
+					measures: ['events', 'approxUnits', 'p95Approx']
+				},
+				{
+					dataset: 'telemetry',
+					measures: ['events', 'approxUnits'],
+					groupBy: ['zone']
+				}
+			],
+			ctx
+		)
+
+		expect(planned).toHaveLength(1)
+		const sql = planned[0]?.text ?? ''
+		expect(sql).toContain('FROM `events` AS `events` FINAL')
+		expect(sql).toContain('INNER JOIN `units` AS `units` FINAL ON')
+		expect(sql).toContain('uniq(`events`.`unitId`)')
+		expect(sql).toContain('quantileOrNull(0.95)(`events`.`latencyMs`)')
+		expect(sql).toContain('GROUP BY GROUPING SETS')
+		expect(sql).toContain('force_grouping_standard_compatibility = 1')
+		expect(sql).toContain('max_execution_time = 10')
+		expect(sql).toContain('use_query_cache = 1')
+
+		// Opting out of ClickHouse GROUPING SETS keeps grouped & ungrouped separate
+		const optOut = createAnalytics({
+			datasets: [telemetry],
+			sources: {
+				main: {
+					dialect: clickhouseDialect({ groupingSets: false }),
+					execute: async () => []
+				}
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			now: () => NOW
+		})
+		const optOutPlan = await optOut.explainBatch(
+			[
+				{ dataset: 'telemetry', measures: ['events'] },
+				{ dataset: 'telemetry', measures: ['events'], groupBy: ['zone'] }
+			],
+			ctx
+		)
+		expect(optOutPlan).toHaveLength(2)
+		expect(optOutPlan[0]?.text).not.toContain('GROUPING SETS')
+
+		// Postgres falls back cleanly to exact count(DISTINCT ...) / percentile_cont and ignores FINAL
+		const pgAnalytics = createAnalytics({
+			datasets: [telemetry],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			now: () => NOW
+		})
+		const [pgStmt] = await pgAnalytics.explain(
+			{ dataset: 'telemetry', measures: ['approxUnits', 'p95Approx'] },
+			ctx
+		)
+		expect(pgStmt?.text).toContain('count(DISTINCT "events"."unitId")')
+		expect(pgStmt?.text).toContain('percentile_cont(0.95)')
+		expect(pgStmt?.text).not.toContain('FINAL')
+
+		// `memorySource` evaluates approxCountDistinct and approxPercentile accurately
+		const mem = createAnalytics({
+			datasets: [telemetry],
+			sources: {
+				main: memorySource({
+					events: [
+						{
+							unitId: 'u1',
+							createdAt: new Date('2026-10-05T10:00:00Z'),
+							latencyMs: 10
+						},
+						{
+							unitId: 'u1',
+							createdAt: new Date('2026-10-05T11:00:00Z'),
+							latencyMs: 20
+						},
+						{
+							unitId: 'u2',
+							createdAt: new Date('2026-10-05T12:00:00Z'),
+							latencyMs: 100
+						}
+					],
+					units: [
+						{ unitId: 'u1', orgId: 'A', zone: 'NORTH' },
+						{ unitId: 'u2', orgId: 'A', zone: 'SOUTH' }
+					]
+				})
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			now: () => NOW
+		})
+		const memResult = await mem.query(
+			{ dataset: 'telemetry', measures: ['approxUnits', 'p95Approx'] },
+			ctx
+		)
+		expect(memResult.totals.approxUnits).toBe(2)
+		expect(memResult.totals.p95Approx).toBeCloseTo(92, 5)
+	})
 })
 
 const url = process.env.ANALYTICS_TEST_CLICKHOUSE_URL
@@ -273,8 +442,8 @@ describe.skipIf(!url)('clickhouse integration', () => {
 	})
 
 	test('a comparison counts what each period counts on its own', async () => {
-		const period = { from: '2026-09-25', to: '2026-10-07' }
-		const before = { from: '2026-09-12', to: '2026-09-24' }
+		const period = { from: '2026-09-25', to: '2026-10-07' } as const
+		const before = { from: '2026-09-12', to: '2026-09-24' } as const
 
 		for (const measures of [
 			['sprays', 'reports', 'units', 'averageBattery'],
@@ -331,8 +500,9 @@ describe.skipIf(!url)('clickhouse integration', () => {
 		const { results, errors } = await queryBatch(counting, queries, tenantA)
 
 		expect(errors).toEqual({})
-		// The grouped rows of each period, the two costly queries, and one for the rest.
-		expect(texts).toHaveLength(5)
+		// On ClickHouse, compared GROUPING SETS combines all ungrouped measures (including
+		// distinct/median) AND bounded `byPlacement` into ONE single scan with JS totals rollup!
+		expect(texts).toHaveLength(1)
 		expect(results.volume).toEqual(
 			await analytics.query(queries.volume, tenantA)
 		)
