@@ -179,8 +179,9 @@ ${analyticsToolGuidance}`
 ```
 
 `onQuery(event, ctx)` hears every `query` once it succeeds or fails:
-`{ dataset, metric?, durationMs, rows, outcome: 'success' | 'error', cache?, error? }`. `dataset`
-is null when the input named no known dataset, so free text from a model never becomes a metric
+`{ dataset, metric?, durationMs, rows, outcome: 'success' | 'error', cache?, error? }`, a union on
+`outcome`: `error` is there only when it is `'error'`. `dataset` is one of the instance's dataset
+keys, or null when the input named no known dataset, so free text from a model never becomes a metric
 label. `metric` is the metric the registry ran the query for.
 `cache` is `'hit'` or `'miss'` when a cache is configured. What the hook throws or rejects with is
 swallowed; it cannot fail a query.
@@ -307,6 +308,10 @@ output whose query was cut at its `limit` has `truncated: true`:
 ```ts
 presentKpi(result, 'paidShare', { label: 'Paid', percent: true })
 // { kind: 'kpi', value: 25, unit: 'PERCENTAGE', label: 'Paid' }
+
+presentKpi(result, { label: 'Orders' })
+// a result with one measure needs no `measure`; `presentLeaderboard` and
+// `presentDistribution` also leave out `by` when the result groups by one dimension
 
 presentTimeseries(result, {
 	bucket: 'day', measure: 'orders', series: 'status',
@@ -462,6 +467,10 @@ const paid = await metrics.one('orders.trend', { filters: { status: 'PAID' } }, 
   `MetricFiltersOf` (what `filterSchema` parses to), `MetricFiltersInputOf` (what a request
   may send), `MetricKeysOfKind` and `registry.get(key)` are typed per metric.
   `registry.available(ctx)` lists what `canRun` allows, for a catalog.
+- At an API boundary, where the request is not a literal, `MetricRequestOf<typeof metrics>`
+  types it (each entry's `filters` for its metric) and `MetricResultOf<typeof metrics, K>` is
+  what `one(K, ...)` gives. `registry.defineRequest({ ... })` keeps a request literal and
+  checked, for one kept in a variable.
 - A consumer that stops reading `run` (a closed stream) aborts the statements still running;
   `signal` does the same from outside.
 - `metricOutputSchemas` (one per kind), `MetricOutputSchema` and `MetricResultSchema` are Zod
@@ -678,7 +687,7 @@ before any statement runs; a narrower scope is never ignored. `listDatasets(ctx)
 
 | Concept | What it is |
 | --- | --- |
-| Dataset | One fact table: tenant column (or `null`), optional scope, time fields, default period, measures, dimensions, source. |
+| Dataset | One fact table: tenant column (or `null`), optional scope, time fields (or `null`), default period, measures, dimensions, source. |
 | Measure | `count`, `countWhere`, `countDistinct`, `sum`, `avg`, `median`, `share` (one condition over another), `ratio` (one measure over another, after aggregation) or `resolved` (computed by the app after the query runs). Optionally restricted with `access`. |
 | Dimension | `enum`, `computed` (closed value sets), `relation` (to-one), `manyToMany`, `number`, `timeBucket` (day, ISO week, month), `timePart` (ISO weekday, hour). Optionally restricted with `access`. |
 | Query | `dataset`, 1-4 `measures`, 0-2 `groupBy`, `filters`, `period`, `time`, `compareToPrevious`, `sort` (by an asked measure or grouped dimension), `limit` (1-100 or `maxLimit`, default 20), and for app code `totals`. |
@@ -740,6 +749,10 @@ organizations) sets `defaultPeriod: { all: true }`, so "how many units per statu
 every unit. The generated schema states each dataset's default, so a model knows what leaving
 `period` out means.
 
+A dataset over a table with no time column at all (regions, plans) sets `time: null`. It always
+counts every row: its default period is `{ all: true }`, its schema takes no other period and no
+`time`, and a period range or `compareToPrevious` fails typecheck.
+
 **Totals are a separate, ungrouped statement**, so a many-to-many grouping (an order with
 two tags appears in two rows) never inflates them. Filters on many-to-many dimensions compile
 to `EXISTS`, so they never multiply rows either.
@@ -776,6 +789,13 @@ can be: a nullable enum column, or a `caseWhen` without `otherwise`. Name that g
 - `table<Row>(name).col(key)` only accepts keys of `Row` whose type maps to SQL
   (`number`/`bigint`/Decimal → number, `string` → string, `boolean`, `Date` → timestamp). JSON
   and relation fields are excluded.
+- Every comparison also exists as a method, with the same checks:
+  `order.col('status').eq('PAID')`, `.ne`, `.gt`, `.gte`, `.lt`, `.lte`, `.between(min, max)`,
+  `.in([...])`, `.notIn([...])`, `.coalesce(...)`, `.lower()`, `.toText()`, `.ilike`,
+  `.contains`, `.startsWith`, `.endsWith`, and `.and`, `.or`, `.not` on boolean expressions.
+  `between`, `notInList` and `notExists` are the standalone forms, and `exists` and `notExists`
+  take a callback, so a subquery table needs no variable:
+  `exists(table<Refund>('refunds'), (r) => r.col('orderId').eq(order.col('id')))`.
 - Operands must match: `eq(numberColumn, 'x')` fails. A column keeps its value type, so
   `eq(order.col('status'), 'PAD')` and `inList(order.col('status'), ['CLOSED'])` fail on an
   enum column (`toText` compares with anything). `.add/.sub/.mul/.div` exist only on number
@@ -786,8 +806,10 @@ can be: a nullable enum column, or a `caseWhen` without `otherwise`. Name that g
   column; `caseWhen` without `otherwise` is nullable; `coalesce` with a plain fallback is not.
   Plain operands are never null, so `eq(column, null)` fails: use `isNull`.
 - `dimension.enum` needs a label for every value the column's type can hold, so a new enum
-  value fails typecheck until it has one. A column typed only as `string` takes its values
-  from `labels`.
+  value fails typecheck until it has one. The error is on `labels`, which autocompletes the
+  values and refuses one the column cannot hold. A column typed only as `string` takes its
+  values from `labels`.
+- A measure and a dimension, or a measure and a derived measure, cannot share a key.
 - `dimension.computed` fails when `values` misses a value its `caseWhen` can produce.
 - `dimension.relation` takes its key type from the key column, so a branded id column types
   the key in filters and rows; `relation<number>` over a string column fails.
@@ -812,6 +834,22 @@ can be: a nullable enum column, or a `caseWhen` without `otherwise`. Name that g
   const run = <const Q extends AnalyticsQuery<typeof analytics, Q>>(input: Q, ctx: Ctx) =>
   	analytics.query(input, ctx)
   ```
+- A query kept in a variable or shared between files keeps its literal lists and its checks
+  with `analytics.defineQuery({ ... })`, no `as const` needed. Where the instance cannot be
+  imported, `queryDefiner<typeof analytics>()` makes the same function. `explainBatch` holds
+  each of its queries to the same rules as `query`.
+- A literal query asks for 1-4 measures and groups by at most two dimensions; more fails
+  typecheck on the list.
+- For props and pickers, `DatasetMeasureKey`, `DatasetDimensionKey`, `DatasetGroupableKey`,
+  `DatasetFilterableKey` and `DatasetTimeKey` take a dataset, and `AnalyticsQueryFor`,
+  `AnalyticsFilterFor` and `AnalyticsResultFor` take an instance and one dataset key.
+- Every optional field of the public options and outputs also takes `undefined`, so they work
+  under `exactOptionalPropertyTypes`.
+
+A configuration mistake names the closest key: an unknown dataset, time field, measure,
+source, row source table or resource, or metric ends with `Did you mean "orders"?`. With
+`authorize` set, an unknown dataset gets no hint, since the closest one may be hidden from the
+caller.
 
 What the types cannot see, `defineDataset` checks when the module loads: every column is
 reachable from the dataset's table (joins, `exists` subqueries, the many-to-many link), ratio
@@ -978,6 +1016,108 @@ createAnalytics({ datasets: [orders, deals], sources: { main, crm }, /* ... */ }
   join condition is not supported (`createAnalytics` throws at startup). `analytics.explain`
   shows each statement as the Postgres SQL it is equal to.
 
+### Combining multiple endpoints and `hanzio/api-wrapper`
+
+When several datasets or metrics combine the same endpoints (for example, every widget needs
+`/users` or `/plans`), declare them under `resources`. Each resource is deduplicated in-flight,
+cached across the entire dashboard batch (`queryBatch` or `createMetricRegistry`), and
+optionally cached across requests via `ttlMs` or `cache` (such as `hanzio/api-wrapper`'s
+`api.cache`).
+
+```ts
+import { paginate } from 'hanzio/api-wrapper'
+import { collectPages, rowSource, unwrap } from 'measurr/rows'
+
+const crm = rowSource({
+	schema: { deals: dealTable, tickets: ticketTable, users: userTable },
+	// Static client or per-tenant factory (memoized per batch and tenant).
+	client: ({ tenant }) => getCrmApi(tenant),
+	// Reuse `api.cache` directly (or `({ client }) => client.cache`), or set `ttlMs`.
+	cache: ({ client }) => client.cache,
+	resources: {
+		// Auto-unwraps `ApiWrapperResponse<T>` and `api.safe.*` `Result`s.
+		users: ({ client, signal }) => client.listUsers({ signal }),
+		plans: {
+			scope: 'global',
+			ttlMs: 5 * 60_000,
+			load: ({ client, signal }) => client.listPlans({ signal })
+		}
+	},
+	tables: {
+		users: { key: 'all', load: ({ resource }) => resource('users') },
+		deals: {
+			// Coalesces overlapping/adjacent periods in a batch (e.g. 7d + 60d compare -> 1 call)
+			// and reuses cached wider ranges for narrower queries.
+			rangeColumn: 'createdAt',
+			load: async ({ client, filter, resource, signal }) => {
+				const range = filter.range('createdAt')
+				const [deals, users, plans] = await Promise.all([
+					collectPages(
+						paginate(
+							(cursor) =>
+								client.listDeals({
+									reqQuery: {
+										cursor,
+										from: range?.from?.toISOString(),
+										to: range?.to?.toISOString()
+									},
+									signal
+								}),
+							(res) => res.data.nextCursor,
+							{ signal }
+						),
+						(res) => res.data.items,
+						{ signal }
+					),
+					resource('users'),
+					resource('plans')
+				])
+				const userById = new Map(users.map((u) => [u.id, u]))
+				const planById = new Map(plans.map((p) => [p.id, p]))
+				return deals.map((d) => ({
+					...d,
+					ownerTeam: userById.get(d.ownerId)?.team ?? null,
+					planTier: planById.get(userById.get(d.ownerId)?.planId ?? '')?.tier ?? null
+				}))
+			}
+		},
+		tickets: {
+			key: 'all',
+			load: async ({ client, resource, signal }) => {
+				const [tickets, users] = await Promise.all([
+					unwrap(client.safe.listTickets({ signal })),
+					resource('users')
+				])
+				const userById = new Map(users.map((u) => [u.id, u]))
+				return tickets.map((t) => ({
+					...t,
+					assigneeTeam: userById.get(t.assigneeId)?.team ?? null
+				}))
+			}
+		}
+	}
+})
+
+// Bust cached resources and any tables/resources that depended on them (e.g. on a webhook).
+crm.invalidate({ resource: 'users', tenant: orgId })
+```
+
+- **`tenant` on every load:** root tables, joined tables, `exists` subqueries and resources all
+  receive `tenant` and the resolved `client`, and cache keys are partitioned by tenant unless
+  `scope: 'global'` is set.
+- **Typed resource params:** a resource's loader takes `(ctx, params)`, and
+  `resource(name, params)` takes what the loader declares: with
+  `dealsByStage: (ctx, stage: 'won' | 'open') => ...`, `resource('dealsByStage', 'won')` is
+  checked and `resource('dealsByStage')` fails typecheck.
+- **Typed `filter` helper:** read `filter.eq('status')`, `filter.in('id')`,
+  `filter.range('createdAt')` or `filter.all('createdAt')` instead of scanning `filters`.
+- **Caching keys:** set `key: 'all'` when a table endpoint returns all rows for the tenant (so
+  joins with different `id in [...]` never re-fetch), `key: ({ filter }) => ...` to cache only
+  on the filters your API uses, or `rangeColumn: 'createdAt'` for superset date-range reuse and
+  same-batch interval coalescing.
+- **Parallel joins:** independent sibling `LEFT JOIN` tables load concurrently in dependency
+  waves.
+
 `memorySource({ orders: [...], regions: [...] })` is the same source over arrays by table
 name, for tests and small reference data. With it the contract kit runs without a database:
 
@@ -1063,7 +1203,8 @@ the query options (`totals`, `signal`) and the `maxLimit` and `concurrency` opti
 presenters and wire outputs in `measurr/shapes`, `measurr/metrics` (with `resolve` metrics and
 the output schemas), `checkMetricContract` / `assertMetricContract` and `analytics.timezone`
 are new and may still change before they join this list, and so are `analytics.batch()`,
-the `batch` query option and `measurr/rows` (`rowSource`, `memorySource`).
+the `batch` query option, `measurr/rows` (`rowSource`, `memorySource`), `defineQuery` /
+`queryDefiner`, timeless datasets (`time: null`) and the expression methods.
 
 ## Install
 

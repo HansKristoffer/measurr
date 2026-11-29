@@ -15,6 +15,7 @@ import {
 	presentKpi,
 	presentLeaderboard,
 	presentTimeseries,
+	renderOutput,
 	toDistribution,
 	toKpi,
 	toLeaderboard,
@@ -47,6 +48,21 @@ function analyticsAnswering(answer: Answer) {
 							g_day: bucketStarts('2026-10-01', '2026-12-31', 'day')[day],
 							m_orders: 1
 						}))
+					if (grouped && text.includes('"__c_curr"')) {
+						const curr = (answer.rows ?? []).map((row) => ({
+							...row,
+							__c_curr: 1,
+							__c_prev: 0
+						}))
+						const prev = (answer.previousRows ?? []).map((row) => {
+							const mapped: Row = { __c_curr: 0, __c_prev: 1 }
+							for (const [k, v] of Object.entries(row)) {
+								mapped[k.startsWith('m_') ? `p_${k.slice(2)}` : k] = v
+							}
+							return mapped
+						})
+						return [...curr, ...prev]
+					}
 					if (grouped)
 						return (previous ? answer.previousRows : answer.rows) ?? []
 					// A statement that does not group counts both periods: `p_` for the previous.
@@ -64,7 +80,7 @@ function analyticsAnswering(answer: Answer) {
 	})
 }
 
-const week = { from: '2026-10-01', to: '2026-10-07' }
+const week = { from: '2026-10-01', to: '2026-10-07' } as const
 
 describe('toKpi', () => {
 	test('the total, with the change against the previous period', async () => {
@@ -680,6 +696,7 @@ describe('zero-filled and truncated outputs', () => {
 			presentDistribution(result, {
 				by: 'region',
 				measure: 'orders',
+				// @ts-expect-error 'all' is only valid for closed dimensions
 				segmentKeys: 'all'
 			})
 		).toThrow('closed values of region')
@@ -819,4 +836,205 @@ test('pickRenderer covers every kind and falls back for an unknown one', () => {
 	expect(pickRenderer(map, { kind: 'pivot' }, 'none')).toBe('pivot')
 	expect(pickRenderer(map, { kind: 'gauge' }, 'none')).toBe('none')
 	expect(pickRenderer(map, { kind: 'toString' }, 'none')).toBe('none')
+})
+
+test('renderOutput dispatches narrowed outputs and falls back safely', () => {
+	const handlers = {
+		kpi: (output: { value: number }) => `kpi:${output.value}`,
+		timeseries: (output: { granularity: string }) => `ts:${output.granularity}`,
+		distribution: (output: { total: number }) => `dist:${output.total}`,
+		table: (output: { columns: unknown[] }) => `table:${output.columns.length}`,
+		leaderboard: (output: { items: unknown[] }) => `lb:${output.items.length}`,
+		pivot: (output: { rows: string[] }) => `pivot:${output.rows.length}`
+	}
+
+	expect(
+		renderOutput(
+			{ kind: 'kpi', value: 42 },
+			handlers,
+			(o) => `fallback:${o.kind}`
+		)
+	).toBe('kpi:42')
+	expect(
+		renderOutput({ kind: 'gauge' }, handlers, (o) => `fallback:${o.kind}`)
+	).toBe('fallback:gauge')
+	expect(
+		renderOutput({ kind: 'toString' }, handlers, (o) => `fallback:${o.kind}`)
+	).toBe('fallback:toString')
+})
+
+describe('Top-N + Other rollup and extended time buckets', () => {
+	test('presentDistribution folds tail segments into Other when exceeding maxSegments', async () => {
+		const result = await analyticsAnswering({
+			rows: [
+				{ g_region: 'r1', g_region__label: 'North', m_orders: 50 },
+				{ g_region: 'r2', g_region__label: 'South', m_orders: 30 },
+				{ g_region: 'r3', g_region__label: 'East', m_orders: 15 },
+				{ g_region: 'r4', g_region__label: 'West', m_orders: 5 }
+			],
+			totals: { m_orders: 100 }
+		}).query(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['region'],
+				period: week
+			},
+			{}
+		)
+
+		const dist = presentDistribution(result, {
+			by: 'region',
+			measure: 'orders',
+			maxSegments: 2,
+			otherLabel: 'Rest of world',
+			otherKey: 'rest'
+		})
+		expect(dist).toEqual({
+			kind: 'distribution',
+			total: 100,
+			segments: [
+				{ key: 'r1', label: 'North', value: 50, percent: 50 },
+				{ key: 'r2', label: 'South', value: 30, percent: 30 },
+				{ key: 'rest', label: 'Rest of world', value: 20, percent: 20 }
+			]
+		})
+	})
+
+	test('presentTimeseries folds tail series bucket-by-bucket into Other while keeping pinned seriesKeys', async () => {
+		const result = await analyticsAnswering({
+			rows: [
+				{
+					g_day: '2026-10-05',
+					g_region: 'r1',
+					g_region__label: 'North',
+					m_orders: 10
+				},
+				{
+					g_day: '2026-10-06',
+					g_region: 'r1',
+					g_region__label: 'North',
+					m_orders: 10
+				},
+				{
+					g_day: '2026-10-05',
+					g_region: 'r2',
+					g_region__label: 'South',
+					m_orders: 5
+				},
+				{
+					g_day: '2026-10-06',
+					g_region: 'r2',
+					g_region__label: 'South',
+					m_orders: 4
+				},
+				{
+					g_day: '2026-10-05',
+					g_region: 'r3',
+					g_region__label: 'East',
+					m_orders: 2
+				},
+				{
+					g_day: '2026-10-06',
+					g_region: 'r3',
+					g_region__label: 'East',
+					m_orders: 1
+				},
+				{
+					g_day: '2026-10-05',
+					g_region: 'r4',
+					g_region__label: 'West',
+					m_orders: 1
+				},
+				{
+					g_day: '2026-10-06',
+					g_region: 'r4',
+					g_region__label: 'West',
+					m_orders: 1
+				}
+			],
+			totals: { m_orders: 34 }
+		}).query(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['day', 'region'],
+				period: { from: '2026-10-05', to: '2026-10-06' }
+			},
+			{}
+		)
+
+		// Pin 'r4' (lowest total) + keep top 1 remaining ('r1'), folding r2 + r3 into 'other'.
+		const ts = presentTimeseries(result, {
+			bucket: 'day',
+			measure: 'orders',
+			series: 'region',
+			seriesKeys: ['r4' as never],
+			maxSeries: 2
+		})
+		expect(ts.series.map((s) => s.key)).toEqual(['r4', 'r1', 'other'])
+		expect(ts.series[2]?.label).toBe('Other')
+		expect(ts.series[2]?.points.map((p) => p.value)).toEqual([7, 5])
+	})
+
+	test('presentTimeseries parses hour, quarter and year buckets cleanly', () => {
+		const hourly = presentTimeseries(
+			{
+				period: { from: '2026-10-07', to: '2026-10-07', timezone: 'UTC' },
+				rows: [
+					{
+						hour: { key: '2026-10-07T09:00', label: '2026-10-07T09:00' },
+						orders: 7
+					}
+				],
+				truncated: false,
+				fields: {
+					groupBy: [
+						{ key: 'hour', label: 'Hour', kind: 'timeBucket', unit: 'hour' }
+					],
+					measures: [{ key: 'orders', label: 'Orders', valueType: 'count' }]
+				}
+			},
+			{ bucket: 'hour', measure: 'orders' }
+		)
+		expect(hourly.granularity).toBe('hour')
+		expect(hourly.series[0]?.points).toHaveLength(24)
+		expect(hourly.series[0]?.points[9]).toEqual({
+			ts: new Date('2026-10-07T09:00:00.000Z'),
+			bucket: '2026-10-07T09:00',
+			value: 7
+		})
+
+		const quarterly = presentTimeseries(
+			{
+				period: { from: '2026-01-01', to: '2026-06-30', timezone: 'UTC' },
+				rows: [
+					{
+						quarter: { key: '2026-04-01', label: '2026-04-01' },
+						orders: 12
+					}
+				],
+				truncated: false,
+				fields: {
+					groupBy: [
+						{
+							key: 'quarter',
+							label: 'Quarter',
+							kind: 'timeBucket',
+							unit: 'quarter'
+						}
+					],
+					measures: [{ key: 'orders', label: 'Orders', valueType: 'count' }]
+				}
+			},
+			{ bucket: 'quarter', measure: 'orders' }
+		)
+		expect(quarterly.granularity).toBe('quarter')
+		expect(quarterly.series[0]?.points.map((p) => [p.bucket, p.value])).toEqual(
+			[
+				['2026-01-01', 0],
+				['2026-04-01', 12]
+			]
+		)
+	})
 })

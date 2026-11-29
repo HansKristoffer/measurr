@@ -7,6 +7,7 @@ import {
 	allTenants,
 	createAnalytics,
 	defineDataset,
+	dimension,
 	eq,
 	measure,
 	type Tenant,
@@ -187,6 +188,7 @@ describe('field access', () => {
 	})
 
 	test('marking a field needs authorizeField', () => {
+		// @ts-expect-error sales marks fields with access, so authorizeField is required
 		expect(() => createAnalytics(options)).toThrow(/no authorizeField/)
 	})
 
@@ -641,14 +643,19 @@ describe('query options', () => {
 		measures: ['orders'],
 		groupBy: ['status']
 	} as const
+	const byRegion = {
+		dataset: 'orders',
+		measures: ['orders'],
+		groupBy: ['region']
+	} as const
 
 	test('totals: false skips the totals statement and leaves totals out', async () => {
 		const { analytics, statements } = recording({
-			rows: [{ g_status: 'PAID', m_orders: 2 }]
+			rows: [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
 		})
 
 		const result = await analytics.query(
-			{ ...byStatus, totals: false, compareToPrevious: true },
+			{ ...byRegion, totals: false, compareToPrevious: true },
 			ctx
 		)
 
@@ -676,7 +683,37 @@ describe('query options', () => {
 
 	test('a grouped comparison reads the totals of both periods in one statement', async () => {
 		const { analytics, statements } = recording({
-			rows: [{ g_status: 'PAID', m_orders: 2 }]
+			rows: [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
+		})
+
+		const result = await analytics.query(
+			{ ...byRegion, compareToPrevious: true },
+			ctx
+		)
+
+		expect(statements).toHaveLength(3)
+		expect(result.totals).toEqual({ orders: 3 })
+		expect(result.previous.totals).toEqual({ orders: 1 })
+	})
+
+	test('bounded additive grouped comparison collapses rows and totals into one single scan', async () => {
+		const { analytics, statements } = recording({
+			rows: [
+				{
+					g_status: 'PAID',
+					__c_curr: 2,
+					__c_prev: 1,
+					m_orders: 2,
+					p_orders: 1
+				},
+				{
+					g_status: 'OPEN',
+					__c_curr: 1,
+					__c_prev: 0,
+					m_orders: 1,
+					p_orders: 0
+				}
+			]
 		})
 
 		const result = await analytics.query(
@@ -684,9 +721,18 @@ describe('query options', () => {
 			ctx
 		)
 
-		expect(statements).toHaveLength(3)
+		// One single scan: both periods' rows AND JS-rolled-up totals.
+		expect(statements).toHaveLength(1)
 		expect(result.totals).toEqual({ orders: 3 })
 		expect(result.previous.totals).toEqual({ orders: 1 })
+		expect(result.rows.map((r) => [r.status.key, r.orders])).toEqual([
+			['PAID', 2],
+			['OPEN', 1]
+		])
+		// OPEN had 0 rows in previous period, so it is omitted from previous.rows.
+		expect(result.previous.rows.map((r) => [r.status.key, r.orders])).toEqual([
+			['PAID', 1]
+		])
 	})
 
 	test('falsy filters are skipped, so a filter can be conditional', async () => {
@@ -760,7 +806,7 @@ describe('query options', () => {
 	test('totals stay the default, and models are not offered the option', async () => {
 		const { analytics, statements } = recording()
 
-		const result = await analytics.query(byStatus, ctx)
+		const result = await analytics.query(byRegion, ctx)
 
 		expect(statements).toHaveLength(2)
 		expect(result.totals.orders).toBe(3)
@@ -832,7 +878,7 @@ describe('query options', () => {
 		await Promise.all(
 			[1, 2, 3].map((days) =>
 				analytics.query(
-					{ ...byStatus, period: { last: { days } }, compareToPrevious: true },
+					{ ...byRegion, period: { last: { days } }, compareToPrevious: true },
 					ctx
 				)
 			)
@@ -855,7 +901,8 @@ describe('query options', () => {
 		await expect(
 			analytics.query(byStatus, ctx, { signal: controller.signal })
 		).rejects.toThrow('gone')
-		expect(signals[0]).toBe(controller.signal)
+		expect(signals[0]?.aborted).toBe(true)
+		expect(signals[0]?.reason).toBe(controller.signal.reason)
 		await expect(
 			analytics.query(byStatus, ctx, { signal: controller.signal })
 		).rejects.toThrow('gone')
@@ -898,8 +945,8 @@ describe('query options', () => {
 		})
 
 		const [a, b] = await Promise.all([
-			analytics.query(byStatus, ctx),
-			analytics.query(byStatus, ctx)
+			analytics.query(byRegion, ctx),
+			analytics.query(byRegion, ctx)
 		])
 
 		expect(a).toEqual(b)
@@ -913,8 +960,8 @@ describe('query options', () => {
 		})
 		const controller = new AbortController()
 
-		const gone = analytics.query(byStatus, ctx, { signal: controller.signal })
-		const kept = analytics.query(byStatus, ctx)
+		const gone = analytics.query(byRegion, ctx, { signal: controller.signal })
+		const kept = analytics.query(byRegion, ctx)
 		await Bun.sleep(1)
 		controller.abort(new Error('gone'))
 
@@ -967,9 +1014,15 @@ describe('query options', () => {
 		})
 
 		expect(events[0]?.metric).toBe('orders.count')
-		expect(entries).toEqual([
-			{ dataset: 'orders', ctx, metric: 'orders.count' }
+		expect(entries).toMatchObject([
+			{
+				dataset: 'orders',
+				ctx,
+				metric: 'orders.count',
+				historical: false
+			}
 		])
+		expect((entries[0] as { period?: unknown }).period).toBeDefined()
 	})
 })
 
@@ -1031,7 +1084,7 @@ test('listDatasets gives a resolved measure its own value type', async () => {
 		tenant: () => 't1',
 		resolvers: {
 			resolvedOrders: {
-				forecast: () => ({ rows: [], totals: null }),
+				forecast: () => ({ rows: [], totals: 0 }),
 				perDay: () => ({ rows: [], totals: null })
 			}
 		}
@@ -1042,4 +1095,288 @@ test('listDatasets gives a resolved measure its own value type', async () => {
 		'count',
 		'number'
 	])
+})
+
+test('defineDataset merges derivedMeasures and callback dimensions and refuses duplicates', () => {
+	const order = table<Order>('orders')
+	const dataset = defineDataset({
+		key: 'builderOrders',
+		label: 'Orders',
+		description: 'Built with callback helpers.',
+		from: order,
+		tenantColumn: order.col('tenantId'),
+		time: { created: { column: order.col('createdAt'), label: 'Created' } },
+		measures: {
+			orders: measure.count({ label: 'Orders' }),
+			revenue: measure.sum(order.col('amount'), { label: 'Revenue' })
+		},
+		derivedMeasures: ({ ratio }) => ({
+			avgOrder: ratio('revenue', 'orders', { label: 'Avg order' })
+		}),
+		dimensions: (dim) => ({
+			day: dim.timeBucket('created', 'day')
+		})
+	})
+
+	expect(Object.keys(dataset.measures)).toEqual([
+		'orders',
+		'revenue',
+		'avgOrder'
+	])
+	expect(Object.keys(dataset.dimensions)).toEqual(['day'])
+
+	expect(() =>
+		// @ts-expect-error typecheck catches the duplicate; the runtime check covers untyped definitions
+		defineDataset({
+			key: 'dupOrders',
+			label: 'Orders',
+			description: 'Duplicate derived measure.',
+			from: order,
+			tenantColumn: order.col('tenantId'),
+			time: { created: { column: order.col('createdAt'), label: 'Created' } },
+			measures: { orders: measure.count({ label: 'Orders' }) },
+			derivedMeasures: ({ resolved }) => ({
+				orders: resolved({ label: 'Duplicate', result: 'count' })
+			}),
+			dimensions: {}
+		})
+	).toThrow('derived measure orders duplicates a measure')
+
+	expect(() =>
+		dimension.number(
+			order.col('amount'),
+			// @ts-expect-error cannot be both groupOnly and filterOnly
+			{
+				label: 'Amount',
+				groupOnly: true,
+				filterOnly: true
+			}
+		)
+	).toThrow('cannot be both groupOnly and filterOnly')
+})
+
+describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () => {
+	test('bypassCache skips cache reads, skips in-flight dedupe, and writes fresh value back', async () => {
+		const store = new Map<string, unknown>()
+		let runs = 0
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async () => [{ m_orders: ++runs }]
+				}
+			},
+			tenant: () => 't1',
+			cache: {
+				get: (key) => store.get(key),
+				set: (key, value) => store.set(key, value)
+			}
+		})
+
+		const first = await analytics.query(
+			{ dataset: 'orders', measures: ['orders'] },
+			{}
+		)
+		expect(first.totals.orders).toBe(1)
+
+		// Cached hit
+		const second = await analytics.query(
+			{ dataset: 'orders', measures: ['orders'] },
+			{}
+		)
+		expect(second.totals.orders).toBe(1)
+
+		// Bypass cache runs fresh and overwrites cached value
+		const refreshed = await analytics.query(
+			{ dataset: 'orders', measures: ['orders'] },
+			{},
+			{ bypassCache: true }
+		)
+		expect(refreshed.totals.orders).toBe(2)
+
+		// Subsequent normal query reads the refreshed cached value
+		const afterRefresh = await analytics.query(
+			{ dataset: 'orders', measures: ['orders'] },
+			{}
+		)
+		expect(afterRefresh.totals.orders).toBe(2)
+		expect(runs).toBe(2)
+	})
+
+	test('timeoutMs aborts a slow query with TimeoutError', async () => {
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: (_stmt, opts) =>
+						new Promise((_resolve, reject) => {
+							opts?.signal?.addEventListener('abort', () =>
+								reject(opts.signal?.reason)
+							)
+						})
+				}
+			},
+			tenant: () => 't1'
+		})
+
+		await expect(
+			analytics.query(
+				{ dataset: 'orders', measures: ['orders'] },
+				{},
+				{ timeoutMs: 15 }
+			)
+		).rejects.toMatchObject({ name: 'TimeoutError' })
+	})
+
+	test('rowScope isolates cache keys, validates columns and supports joined tables without cycles', async () => {
+		type OrderRow = {
+			id: string
+			tenantId: string
+			regionId: string
+			createdAt: Date
+		}
+		type RegionRow = { id: string; code: string }
+		const ord = table<OrderRow>('orders')
+		const reg = ord.leftJoin(table<RegionRow>('regions'), (r) =>
+			eq(r.col('id'), ord.col('regionId'))
+		)
+		const stray = table<{ id: string }>('stray')
+
+		const ds = defineDataset({
+			key: 'orders',
+			label: 'Orders',
+			description: 'Orders',
+			from: ord,
+			tenantColumn: ord.col('tenantId'),
+			time: { created: { column: ord.col('createdAt'), label: 'Created' } },
+			measures: { count: measure.count({ label: 'Count' }) },
+			dimensions: {}
+		})
+
+		const store = new Map<string, unknown>()
+		let runs = 0
+		const analytics = createAnalytics({
+			datasets: [ds],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (stmt) => {
+						runs++
+						return [{ m_count: stmt.values.includes('EU') ? 10 : 20 }]
+					}
+				}
+			},
+			tenant: () => 't1',
+			rowScope: (_dataset, c: { region: string; bad?: boolean }) =>
+				c.bad ? eq(stray.col('id'), 'x') : eq(reg.col('code'), c.region),
+			cache: {
+				get: (key) => store.get(key),
+				set: (key, value) => store.set(key, value)
+			}
+		})
+
+		const eu = await analytics.query(
+			{ dataset: 'orders', measures: ['count'] },
+			{ region: 'EU' }
+		)
+		const us = await analytics.query(
+			{ dataset: 'orders', measures: ['count'] },
+			{ region: 'US' }
+		)
+		const euCached = await analytics.query(
+			{ dataset: 'orders', measures: ['count'] },
+			{ region: 'EU' }
+		)
+		expect([eu.totals.count, us.totals.count, euCached.totals.count]).toEqual([
+			10, 20, 10
+		])
+		expect(runs).toBe(2)
+
+		await expect(
+			analytics.query(
+				{ dataset: 'orders', measures: ['count'] },
+				{ region: 'EU', bad: true }
+			)
+		).rejects.toThrow(/not joined to orders/)
+	})
+
+	test('formula inherits access from referenced measures and rejects empty between filters', async () => {
+		const ord = table<Order>('orders')
+		const ds = defineDataset({
+			key: 'finance',
+			label: 'Finance',
+			description: 'Finance',
+			from: ord,
+			tenantColumn: ord.col('tenantId'),
+			time: { created: { column: ord.col('createdAt'), label: 'Created' } },
+			measures: {
+				revenue: measure.sum(ord.col('amount'), { label: 'Revenue' }),
+				cost: measure.sum(ord.col('cost'), { label: 'Cost', access: 'staff' })
+			},
+			derivedMeasures: ({ formula }) => ({
+				profit: formula((m) => m('revenue').sub(m('cost')), { label: 'Profit' })
+			}),
+			dimensions: {
+				rating: dimension.number(ord.col('rating'), { label: 'Rating' }),
+				status: dimension.enum(ord.col('status'), {
+					label: 'Status',
+					labels: { OPEN: 'Open', PAID: 'Paid', REFUNDED: 'Refunded' },
+					access: 'staff'
+				})
+			}
+		})
+
+		const analytics = createAnalytics({
+			datasets: [ds],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: () => 't1',
+			authorizeField: (_ds, _key, access, c: { staff: boolean }) =>
+				access === 'staff' ? c.staff : true
+		})
+
+		await expect(
+			analytics.query(
+				{ dataset: 'finance', measures: ['profit'] },
+				{ staff: false }
+			)
+		).rejects.toMatchObject({ code: 'forbidden' })
+
+		// listValues enforces authorizeField and refuses non-discrete dimensions / bad limits
+		await expect(
+			analytics.listValues('finance', 'status', { staff: false })
+		).rejects.toMatchObject({ code: 'forbidden' })
+		expect(
+			await analytics.listValues(
+				'finance',
+				'status',
+				{ staff: true },
+				{ limit: 2 }
+			)
+		).toEqual([
+			{ key: 'OPEN', label: 'Open' },
+			{ key: 'PAID', label: 'Paid' }
+		])
+		await expect(
+			analytics.listValues('finance', 'rating' as never, { staff: true })
+		).rejects.toMatchObject({ code: 'invalid_query' })
+		await expect(
+			analytics.listValues('finance', 'status', { staff: true }, { limit: 0 })
+		).rejects.toMatchObject({ code: 'invalid_query' })
+
+		// between with neither from nor to is refused at runtime
+		await expect(
+			analytics.query(
+				{
+					dataset: 'finance',
+					measures: ['revenue'],
+					filters: [{ dimension: 'rating', op: 'between' } as never]
+				},
+				{ staff: true }
+			)
+		).rejects.toMatchObject({ code: 'invalid_query' })
+	})
 })

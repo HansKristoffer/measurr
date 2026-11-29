@@ -11,7 +11,8 @@ import {
 	type QueryOptions
 } from './analytics.js'
 import type { AnyDataset } from './dataset.js'
-import type { DatasetQuery, ResultOf } from './query.js'
+import type { DatasetQuery, QueryRules, ResultOf } from './query.js'
+import { createTimeoutSignal, streamSettled } from './share.js'
 
 /** Why one query of a batch failed. Errors other than `AnalyticsError` are not described. */
 export type BatchError = {
@@ -26,14 +27,13 @@ export type BatchResult<DS extends readonly AnyDataset[], Q> = {
 
 export type BatchChunk<DS extends readonly AnyDataset[], Q> = {
 	[K in keyof Q & string]:
-		| { key: K; result: ResultOf<DS[number], Q[K]> }
-		| { key: K; error: BatchError }
+		| { key: K; result: ResultOf<DS[number], Q[K]>; error?: undefined }
+		| { key: K; error: BatchError; result?: undefined }
 }[keyof Q & string]
 
-type Queries<DS extends readonly AnyDataset[]> = Record<
-	string,
-	DatasetQuery<DS[number]>
->
+type CheckedQueries<DS extends readonly AnyDataset[], Q> = {
+	[K in keyof Q]: QueryRules<DS[number], Q[K]> & DatasetQuery<DS[number]>
+}
 
 /**
  * Runs named queries in parallel. One query failing does not fail the others: its error is
@@ -44,7 +44,7 @@ type Queries<DS extends readonly AnyDataset[]> = Record<
 export async function queryBatch<
 	DS extends readonly AnyDataset[],
 	Ctx,
-	const Q extends Queries<DS>
+	const Q extends CheckedQueries<DS, Q>
 >(
 	analytics: Analytics<DS, Ctx>,
 	queries: Q,
@@ -55,15 +55,18 @@ export async function queryBatch<
 	const errors: Record<string, BatchError> = {}
 
 	for await (const chunk of streamBatch(analytics, queries, ctx, options)) {
-		if ('error' in chunk) errors[chunk.key] = chunk.error
+		if (chunk.error !== undefined) errors[chunk.key] = chunk.error
 		else results[chunk.key] = chunk.result
 	}
 
 	return { results, errors } as BatchResult<DS, Q>
 }
 
-/** Aborting `signal` stops the batch's statements and rejects with its reason. */
-export type BatchOptions = Pick<QueryOptions, 'signal'>
+/** Aborting `signal` or exceeding `timeoutMs` stops the batch's statements. */
+export type BatchOptions = Pick<
+	QueryOptions,
+	'signal' | 'timeoutMs' | 'bypassCache'
+>
 
 /**
  * Runs named queries in parallel and yields each as it finishes, for a streaming endpoint. A
@@ -72,7 +75,7 @@ export type BatchOptions = Pick<QueryOptions, 'signal'>
 export async function* streamBatch<
 	DS extends readonly AnyDataset[],
 	Ctx,
-	const Q extends Queries<DS>
+	const Q extends CheckedQueries<DS, Q>
 >(
 	analytics: Analytics<DS, Ctx>,
 	queries: Q,
@@ -80,35 +83,41 @@ export async function* streamBatch<
 	options: BatchOptions = {}
 ): AsyncGenerator<BatchChunk<DS, Q>, void, undefined> {
 	options.signal?.throwIfAborted()
+	const { signal: boundedSignal, dispose } = createTimeoutSignal(
+		options.signal,
+		options.timeoutMs
+	)
 	const controller = new AbortController()
-	const signal = options.signal
-		? AbortSignal.any([options.signal, controller.signal])
+	const signal = boundedSignal
+		? AbortSignal.any([boundedSignal, controller.signal])
 		: controller.signal
 
 	try {
 		const batch = analytics.batch()
-		const pending = new Map(
-			Object.entries(queries).map(([key, query]) => {
-				// `never` skips the rules for a query written in place, which cannot be shown for a
-				// generic `DS`; `query` checks every query when it runs.
-				const settled = analytics
-					.query(query as never, ctx, { signal, batch })
-					.then(
-						(result) => ({ key, result }),
-						(error: unknown) => ({ key, error: batchError(error) })
-					)
-				return [key, settled] as const
-			})
+		const tasks = Object.entries(queries).map(([key, query]) =>
+			// `never` skips the rules for a query written in place, which cannot be shown for a
+			// generic `DS`; `query` checks every query when it runs.
+			analytics
+				.query(query as never, ctx, {
+					signal,
+					batch,
+					...(options.bypassCache !== undefined && {
+						bypassCache: options.bypassCache
+					})
+				})
+				.then(
+					(result) => ({ key, result }) as unknown as BatchChunk<DS, Q>,
+					(error: unknown) =>
+						({ key, error: batchError(error) }) as unknown as BatchChunk<DS, Q>
+				)
 		)
 
-		while (pending.size > 0) {
-			const chunk = await Promise.race(pending.values())
-			signal.throwIfAborted()
-			pending.delete(chunk.key)
-			yield chunk as BatchChunk<DS, Q>
+		for await (const chunk of streamSettled(tasks, signal)) {
+			yield chunk
 		}
 	} finally {
 		controller.abort()
+		dispose()
 	}
 }
 
@@ -118,17 +127,27 @@ function batchError(error: unknown): BatchError {
 		: { code: 'internal', message: 'The query failed' }
 }
 
-export type HttpError = {
-	status: 400 | 401 | 403
-	/** The status name oRPC and tRPC use for it. */
-	code: 'BAD_REQUEST' | 'UNAUTHORIZED' | 'FORBIDDEN'
-	message: string
-	/** For a bad request: the engine's code and details, so a model can fix its query. */
-	data?: {
-		code: AnalyticsErrorCode
-		details: AnalyticsErrorDetails[AnalyticsErrorCode]
-	}
-}
+type HttpBadRequestCode = Exclude<
+	AnalyticsErrorCode,
+	'forbidden' | 'missing_tenant'
+>
+
+/** Correlated error code and details carried on a 400 response. */
+export type HttpErrorData = {
+	[C in HttpBadRequestCode]: { code: C; details: AnalyticsErrorDetails[C] }
+}[HttpBadRequestCode]
+
+export type HttpError =
+	| { status: 403; code: 'FORBIDDEN'; message: string; data?: undefined }
+	| { status: 401; code: 'UNAUTHORIZED'; message: string; data?: undefined }
+	| {
+			status: 400
+			/** The status name oRPC and tRPC use for it. */
+			code: 'BAD_REQUEST'
+			message: string
+			/** The engine's code and details, so a model can fix its query. */
+			data: HttpErrorData
+	  }
 
 /**
  * An engine error as an HTTP error: `forbidden` is 403, `missing_tenant` 401, the rest are
@@ -146,6 +165,9 @@ export function toHttpError(error: AnalyticsError): HttpError {
 		status: 400,
 		code: 'BAD_REQUEST',
 		message: error.message,
-		data: { code: error.code, details: error.details }
+		data: {
+			code: error.code,
+			details: error.details
+		} as HttpErrorData
 	}
 }

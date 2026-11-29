@@ -1,5 +1,6 @@
 import {
 	type AggregateFn,
+	type DurationUnit,
 	type ExprNode,
 	type ParamValue,
 	type TableRef,
@@ -8,6 +9,9 @@ import {
 	rootOf,
 	walk
 } from './expr.js'
+
+/** Column alias holding the SQL standard `GROUPING(...)` bitmask in `groupingSets` queries. */
+export const GROUPING_MASK_ALIAS = '__gid'
 
 /**
  * A planned query, still free of SQL. The planner builds it; a dialect renders it. Joins are
@@ -24,10 +28,18 @@ export type SelectStatement = {
 	readonly select: readonly SelectItem[]
 	/** Indexes into `select`. */
 	readonly groupBy: readonly number[]
+	/**
+	 * Optional multi-grouping sets (each an array of indexes into `select`, e.g. `[[], [0], [1]]`).
+	 * When set, `renderStatement` prepends `GROUPING(...) AS "__gid"` and emits
+	 * `GROUP BY GROUPING SETS (...)` with explicit expressions.
+	 */
+	readonly groupingSets?: readonly (readonly number[])[] | undefined
 	readonly orderBy: readonly { index: number; direction: 'asc' | 'desc' }[]
 	readonly limit: number | null
 	/** The moment the query runs; `minutesAgo` expressions count back from it. */
 	readonly now: Date
+	/** Optional SQL comment prepended before `SELECT` (sanitized against comment close sequences). */
+	readonly comment?: string | undefined
 }
 
 export type SelectItem = { readonly alias: string; readonly node: ExprNode }
@@ -44,6 +56,17 @@ export type CompiledStatement = {
 	readonly values: readonly unknown[]
 }
 
+/** Optional dialect capabilities used by the batch planner. */
+export type DialectCapabilities = {
+	/** Supports standard SQL `GROUP BY GROUPING SETS (...)` and `GROUPING(...)` bitmasks. */
+	readonly groupingSets?: boolean | undefined
+	/**
+	 * True when distinct/quantile aggregates share a table scan efficiently alongside single-pass
+	 * aggregates (e.g. ClickHouse columnar pipelines). False on Postgres.
+	 */
+	readonly coalesceMultiPass?: boolean | undefined
+}
+
 /**
  * Everything a database needs: it renders statements and decodes what comes back. A dialect
  * has no driver dependency; the app's `execute` runs the SQL. Postgres ships in this package;
@@ -51,6 +74,7 @@ export type CompiledStatement = {
  */
 export type Dialect = {
 	readonly name: string
+	readonly capabilities?: DialectCapabilities | undefined
 	compile(statement: SelectStatement): CompiledStatement
 	/**
 	 * Numbers may arrive as strings or bigints (numerics, 64-bit integers), or as decimal
@@ -62,17 +86,40 @@ export type Dialect = {
 /** The places where SQL differs between databases. `renderStatement` handles the rest. */
 export type SqlRenderer = {
 	readonly name: string
+	/** Whether to emit ClickHouse `FINAL` after `AS <alias>` for tables with `final: true`. */
+	readonly supportsFinal?: boolean | undefined
 	quote(identifier: string): string
 	/** Registers a parameter and returns its placeholder. `index` is 1-based. */
 	param(
 		value: ParamValue,
 		index: number
 	): { placeholder: string; value: unknown }
-	aggregate(fn: AggregateFn, arg: string | null, where: string | null): string
+	aggregate(
+		fn: AggregateFn,
+		arg: string | null,
+		where: string | null,
+		percentile?: number
+	): string
 	/** Floating-point division that is null when dividing by zero. */
 	divide(left: string, right: string): string
 	toText(expr: string): string
-	/** A `YYYY-MM-DD` string of the bucket's first day in `timezone`. */
+	/** Elapsed time `end - start` in `unit`, floating-point; null if either is null. */
+	duration?(end: string, start: string, unit: DurationUnit): string
+	/** Pattern match (`pattern` is an already-bound placeholder). */
+	like?(item: string, pattern: string, caseInsensitive: boolean): string
+	/** Typed JSON/JSONB field extraction along `path`. */
+	jsonField?(
+		item: string,
+		path: readonly string[],
+		type: 'string' | 'number' | 'boolean'
+	): string
+	/** Scalar array predicate (`contains` or `overlaps`, `values` are already-bound placeholders). */
+	arrayOp?(
+		op: 'contains' | 'overlaps',
+		item: string,
+		values: readonly string[]
+	): string
+	/** Bucket start key in `timezone`: `YYYY-MM-DDTHH:00` for hour, `YYYY-MM-DD` otherwise. */
 	timeBucket(unit: TimeBucketUnit, expr: string, timezone: string): string
 	/** An integer: ISO weekday 1-7 or hour 0-23 in `timezone`. */
 	timePart(part: TimePartName, expr: string, timezone: string): string
@@ -114,9 +161,11 @@ export function renderStatement(
 }
 
 class RenderContext {
-	private readonly aliases = new Map<TableRef, string>()
+	private readonly quotedAliases = new Map<TableRef, string>()
 	private readonly usedAliases = new Set<string>()
 	private readonly values: unknown[] = []
+	/** Deduplicates identical parameters within compatible type contexts (Postgres-enum safe). */
+	private readonly paramPlaceholders = new Map<string, string>()
 
 	constructor(
 		private readonly renderer: SqlRenderer,
@@ -125,26 +174,87 @@ class RenderContext {
 
 	render(statement: SelectStatement): CompiledStatement {
 		const r = this.renderer
-		const nodes = [
-			...statement.select.map((item) => item.node),
-			...statement.where
-		]
-		const joins = collectJoins(nodes, statement.from, statement.virtualJoins)
-
-		const select = statement.select.map(
-			(item) => `${this.expr(item.node)} AS ${r.quote(item.alias)}`
+		const nodes = new Array<ExprNode>(
+			statement.select.length + statement.where.length
 		)
-		const lines = [
+		let n = 0
+		for (let i = 0; i < statement.select.length; i++) {
+			const item = statement.select[i]
+			if (item) nodes[n++] = item.node
+		}
+		for (let i = 0; i < statement.where.length; i++) {
+			const item = statement.where[i]
+			if (item) nodes[n++] = item
+		}
+		const joins = collectJoins(
+			nodes,
+			statement.from,
+			statement.virtualJoins,
+			statement.where
+		)
+
+		const renderedExprs = statement.select.map((item) => this.expr(item.node))
+		const select = statement.select.map(
+			(item, index) => `${renderedExprs[index]} AS ${r.quote(item.alias)}`
+		)
+
+		let groupingClause: string | null = null
+		if (statement.groupingSets && statement.groupingSets.length > 0) {
+			const allGroupIndexes: number[] = []
+			const seen = new Set<number>()
+			for (const set of statement.groupingSets) {
+				for (const index of set) {
+					if (!statement.select[index]) {
+						throw new CompileError(
+							`GROUPING SETS refers to missing select item ${index}`
+						)
+					}
+					if (!seen.has(index)) {
+						seen.add(index)
+						allGroupIndexes.push(index)
+					}
+				}
+			}
+			if (allGroupIndexes.length > 0) {
+				const maskArgs = allGroupIndexes
+					.map((index) => renderedExprs[index])
+					.join(', ')
+				select.unshift(
+					`GROUPING(${maskArgs}) AS ${r.quote(GROUPING_MASK_ALIAS)}`
+				)
+			}
+			const setsSql = statement.groupingSets
+				.map((set) =>
+					set.length === 0
+						? '()'
+						: `(${set.map((index) => renderedExprs[index]).join(', ')})`
+				)
+				.join(', ')
+			groupingClause = `GROUP BY GROUPING SETS (${setsSql})`
+		}
+
+		const lines: string[] = []
+		if (statement.comment) {
+			const clean = statement.comment
+				.replaceAll('/*', '')
+				.replaceAll('*/', '')
+				.replace(/[\r\n]+/g, ' ')
+				.trim()
+			if (clean) lines.push(`/* ${clean} */`)
+		}
+		lines.push(
 			`SELECT ${select.join(', ')}`,
 			`FROM ${this.tableSource(statement.from, joins)}`
-		]
+		)
 
 		if (statement.where.length > 0) {
 			lines.push(
 				`WHERE ${statement.where.map((node) => this.expr(node)).join(' AND ')}`
 			)
 		}
-		if (statement.groupBy.length > 0) {
+		if (groupingClause) {
+			lines.push(groupingClause)
+		} else if (statement.groupBy.length > 0) {
 			// By position: a repeated expression would bind its parameters again, and Postgres
 			// treats `$1` in SELECT and `$3` in GROUP BY as different expressions.
 			const refs = statement.groupBy.map((index) => {
@@ -173,26 +283,35 @@ class RenderContext {
 		return { text: lines.join('\n'), values: this.values }
 	}
 
-	private alias(ref: TableRef): string {
-		const existing = this.aliases.get(ref)
+	private quotedAlias(ref: TableRef): string {
+		const existing = this.quotedAliases.get(ref)
 		if (existing) return existing
 
 		const base = ref.alias ?? ref.name
 		let alias = base
 		for (let n = 2; this.usedAliases.has(alias); n++) alias = `${base}_${n}`
 
-		this.aliases.set(ref, alias)
 		this.usedAliases.add(alias)
-		return alias
+		const quoted = this.renderer.quote(alias)
+		this.quotedAliases.set(ref, quoted)
+		return quoted
+	}
+
+	private tableName(ref: TableRef): string {
+		const q = this.renderer.quote
+		return ref.schema ? `${q(ref.schema)}.${q(ref.name)}` : q(ref.name)
 	}
 
 	private tableSource(root: TableRef, joins: readonly JoinClause[]): string {
-		const q = this.renderer.quote
-		const parts = [`${q(root.name)} AS ${q(this.alias(root))}`]
+		const finalOf = (ref: TableRef) =>
+			ref.final && this.renderer.supportsFinal ? ' FINAL' : ''
+		const parts = [
+			`${this.tableName(root)} AS ${this.quotedAlias(root)}${finalOf(root)}`
+		]
 
 		for (const join of joins) {
 			const keyword = join.type === 'left' ? 'LEFT JOIN' : 'INNER JOIN'
-			const source = `${q(join.table.name)} AS ${q(this.alias(join.table))}`
+			const source = `${this.tableName(join.table)} AS ${this.quotedAlias(join.table)}${finalOf(join.table)}`
 			parts.push(`${keyword} ${source} ON ${this.expr(join.on)}`)
 		}
 
@@ -209,26 +328,54 @@ class RenderContext {
 		return `SELECT 1 FROM ${from} WHERE ${this.expr(where)}`
 	}
 
-	private param(value: ParamValue): string {
+	private param(value: ParamValue, stringContext = 'literal'): string {
+		// Dates, booleans, numbers and nulls share a single SQL type across positions.
+		// Strings are scoped by column context so Postgres never conflates an enum column
+		// parameter with a plain text literal.
+		const dedupeKey =
+			value === null
+				? 'null'
+				: value instanceof Date
+					? `date:${value.getTime()}`
+					: typeof value === 'string'
+						? `str:${stringContext}:${value}`
+						: typeof value === 'boolean'
+							? `bool:${value}`
+							: `num:${Number.isSafeInteger(value) ? 'i' : 'f'}:${Object.is(value, -0) ? '0' : value}`
+
+		const existing = this.paramPlaceholders.get(dedupeKey)
+		if (existing !== undefined) return existing
+
 		const index = this.values.length + 1
 		const { placeholder, value: bound } = this.renderer.param(value, index)
 		this.values.push(bound)
+		this.paramPlaceholders.set(dedupeKey, placeholder)
 
 		return placeholder
 	}
 
-	private expr(node: ExprNode): string {
+	private columnContext(node: ExprNode): string {
+		if (node.kind === 'column') {
+			return `${this.quotedAlias(node.table)}.${node.column}`
+		}
+		return 'literal'
+	}
+
+	private expr(node: ExprNode, stringContext = 'literal'): string {
 		const r = this.renderer
 
 		switch (node.kind) {
 			case 'column':
-				return `${r.quote(this.alias(node.table))}.${r.quote(node.column)}`
+				return `${this.quotedAlias(node.table)}.${r.quote(node.column)}`
 			case 'param':
-				return this.param(node.value)
+				return this.param(node.value, stringContext)
 			case 'minutesAgo':
 				return this.param(new Date(this.now.getTime() - node.minutes * 60_000))
-			case 'compare':
-				return `(${this.expr(node.left)} ${node.op} ${this.expr(node.right)})`
+			case 'compare': {
+				const leftCtx = this.columnContext(node.right)
+				const rightCtx = this.columnContext(node.left)
+				return `(${this.expr(node.left, leftCtx)} ${node.op} ${this.expr(node.right, rightCtx)})`
+			}
 			case 'logical': {
 				if (node.items.length === 0)
 					return node.op === 'and' ? '(1 = 1)' : '(1 = 0)'
@@ -242,7 +389,10 @@ class RenderContext {
 			case 'in': {
 				if (node.values.length === 0)
 					return node.negated ? '(1 = 1)' : '(1 = 0)'
-				const values = node.values.map((value) => this.expr(value)).join(', ')
+				const ctx = this.columnContext(node.item)
+				const values = node.values
+					.map((value) => this.expr(value, ctx))
+					.join(', ')
 				return `(${this.expr(node.item)} ${node.negated ? 'NOT IN' : 'IN'} (${values}))`
 			}
 			case 'case': {
@@ -277,8 +427,46 @@ class RenderContext {
 				return r.aggregate(
 					node.fn,
 					node.arg ? this.expr(node.arg) : null,
-					node.where ? this.expr(node.where) : null
+					node.where ? this.expr(node.where) : null,
+					node.percentile
 				)
+			case 'duration': {
+				if (!r.duration) {
+					throw new CompileError(
+						`Dialect ${r.name} does not support duration() expressions`
+					)
+				}
+				return r.duration(this.expr(node.end), this.expr(node.start), node.unit)
+			}
+			case 'like': {
+				const item = this.expr(node.item)
+				const pattern = this.param(node.pattern)
+				if (r.like) return r.like(item, pattern, node.caseInsensitive)
+				return node.caseInsensitive
+					? `(lower(${item}) LIKE lower(${pattern}))`
+					: `(${item} LIKE ${pattern})`
+			}
+			case 'jsonField': {
+				if (!r.jsonField) {
+					throw new CompileError(
+						`Dialect ${r.name} does not support JSON field extraction`
+					)
+				}
+				return r.jsonField(this.expr(node.item), node.path, node.type)
+			}
+			case 'arrayOp': {
+				if (!r.arrayOp) {
+					throw new CompileError(
+						`Dialect ${r.name} does not support array column predicates`
+					)
+				}
+				const ctx = this.columnContext(node.item)
+				const item = this.expr(node.item)
+				const values = node.values.map((v) =>
+					v.kind === 'param' ? this.param(v.value, ctx) : this.expr(v)
+				)
+				return r.arrayOp(node.op, item, values)
+			}
 			case 'timeBucket':
 				return r.timeBucket(node.unit, this.expr(node.item), node.timezone)
 			case 'timePart':
@@ -288,23 +476,91 @@ class RenderContext {
 }
 
 /**
+ * True when `node` evaluates to NULL whenever every column of `table` is NULL (i.e. an
+ * unmatched LEFT JOIN row). Conservative: returns false for `coalesce`, `case`, `not`, `exists`.
+ */
+function nullIntolerantExpr(node: ExprNode, table: TableRef): boolean {
+	switch (node.kind) {
+		case 'column':
+			return node.table === table
+		case 'lower':
+		case 'toText':
+		case 'jsonField':
+		case 'timeBucket':
+		case 'timePart':
+			return nullIntolerantExpr(node.item, table)
+		case 'arithmetic':
+			return (
+				nullIntolerantExpr(node.left, table) ||
+				nullIntolerantExpr(node.right, table)
+			)
+		case 'duration':
+			return (
+				nullIntolerantExpr(node.end, table) ||
+				nullIntolerantExpr(node.start, table)
+			)
+		default:
+			return false
+	}
+}
+
+/**
+ * True when boolean predicate `node` can never evaluate to TRUE if every column of `table` is
+ * NULL. Safe for promoting `LEFT JOIN table` to `INNER JOIN table`.
+ */
+function rejectsNullTable(node: ExprNode, table: TableRef): boolean {
+	switch (node.kind) {
+		case 'isNull':
+			return node.negated && nullIntolerantExpr(node.item, table)
+		case 'compare':
+			return (
+				nullIntolerantExpr(node.left, table) ||
+				nullIntolerantExpr(node.right, table)
+			)
+		case 'in':
+			return (
+				!node.negated &&
+				node.values.length > 0 &&
+				nullIntolerantExpr(node.item, table)
+			)
+		case 'like':
+			return nullIntolerantExpr(node.item, table)
+		case 'arrayOp':
+			return node.values.length > 0 && nullIntolerantExpr(node.item, table)
+		case 'logical':
+			if (node.items.length === 0) return false
+			return node.op === 'and'
+				? node.items.some((item) => rejectsNullTable(item, table))
+				: node.items.every((item) => rejectsNullTable(item, table))
+		default:
+			return false
+	}
+}
+
+/**
  * The joins `nodes` need, parents before children and `ON` dependencies before the join that
- * uses them. Columns of other roots (such as a subquery's own table) are left alone.
+ * uses them. When `where` is supplied, any `LEFT JOIN` whose unmatched NULL rows are strictly
+ * rejected by `where` (and its required parent joins) is promoted to `INNER JOIN`.
  */
 export function collectJoins(
 	nodes: readonly ExprNode[],
 	root: TableRef,
-	virtualJoins: readonly JoinClause[]
+	virtualJoins: readonly JoinClause[],
+	where?: readonly ExprNode[]
 ): JoinClause[] {
-	const virtualByRoot = new Map(virtualJoins.map((join) => [join.table, join]))
+	const virtualByRoot =
+		virtualJoins.length > 0
+			? new Map(virtualJoins.map((join) => [join.table, join]))
+			: null
 	const ordered: JoinClause[] = []
 	const added = new Set<TableRef>([root])
 
 	const visit = (node: ExprNode) =>
 		walk(node, (inner) => {
 			if (inner.kind !== 'column') return
+			if (added.has(inner.table)) return
 			const columnRoot = rootOf(inner.table)
-			if (columnRoot === root || virtualByRoot.has(columnRoot))
+			if (columnRoot === root || virtualByRoot?.has(columnRoot))
 				ensure(inner.table)
 		})
 
@@ -319,14 +575,49 @@ export function collectJoins(
 			return
 		}
 
-		const virtual = virtualByRoot.get(ref)
+		const virtual = virtualByRoot?.get(ref)
 		if (!virtual) return
 		added.add(ref)
 		visit(virtual.on)
 		ordered.push(virtual)
 	}
 
-	for (const node of nodes) visit(node)
+	for (let i = 0; i < nodes.length; i++) {
+		const node = nodes[i]
+		if (node) visit(node)
+	}
 
-	return ordered
+	if (!where || where.length === 0 || ordered.length === 0) return ordered
+
+	const promoted = new Set<TableRef>()
+	for (const join of ordered) {
+		if (
+			join.type === 'left' &&
+			where.some((cond) => rejectsNullTable(cond, join.table))
+		) {
+			promoted.add(join.table)
+		}
+	}
+	if (promoted.size === 0) return ordered
+
+	// Transitively promote parent LEFT JOINs when a promoted child's ON clause rejects NULL on them.
+	for (let i = ordered.length - 1; i >= 0; i--) {
+		const join = ordered[i]
+		if (!join || !promoted.has(join.table)) continue
+		for (let j = i - 1; j >= 0; j--) {
+			const parent = ordered[j]
+			if (
+				parent &&
+				parent.type === 'left' &&
+				!promoted.has(parent.table) &&
+				rejectsNullTable(join.on, parent.table)
+			) {
+				promoted.add(parent.table)
+			}
+		}
+	}
+
+	return ordered.map((join) =>
+		promoted.has(join.table) ? { ...join, type: 'inner' as const } : join
+	)
 }

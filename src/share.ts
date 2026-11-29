@@ -68,104 +68,88 @@ export function share<T>(
 	})
 }
 
-type Statement<T> = Shared<T> & {
-	/** What every query waiting for the statement needs from it. */
-	measures: Set<string>
-	begin: () => void
-}
-
 /**
- * The statements of queries that run together. Queries whose statements have the same `key`
- * (they count the same rows) get one statement with the measures of all of them.
- *
- * Statements wait until every query that joined has added its own or has finished without
- * one, so the queries of a batch should be started in the same tick. A query that comes later
- * still runs; it shares only with the queries that are waiting then.
+ * Yields each resolved value from `tasks` in completion order in O(N) promise attachments
+ * (instead of O(N²) `Promise.race` loops), waking immediately when `signal` aborts.
  */
-export class StatementBatch<T> {
-	/** Queries that joined and may still add a statement. */
-	private preparing = 0
-	private flushScheduled = false
-	/** The statements that have not begun, by key. */
-	private readonly pending = new Map<string, Statement<T>>()
+export async function* streamSettled<T>(
+	tasks: readonly Promise<T>[],
+	signal?: AbortSignal | undefined
+): AsyncGenerator<T, void, undefined> {
+	if (tasks.length === 0) return
 
-	/**
-	 * Joins a query. Call the returned function once the query has added its statement, or will
-	 * add none soon (it failed, the cache answered, it has label lookups to run first).
-	 */
-	join(): () => void {
-		this.preparing++
-		let arrived = false
-
-		return () => {
-			if (arrived) return
-			arrived = true
-			if (--this.preparing === 0) this.flush()
-		}
+	const ready: T[] = []
+	let head = 0
+	let remaining = tasks.length
+	let wake: (() => void) | null = null
+	const notify = () => {
+		const fn = wake
+		wake = null
+		fn?.()
 	}
 
-	/**
-	 * The result of the statement `key` for this query's `measures` and those of every other
-	 * query that asks for the same key before it starts. Aborting `signal` rejects only this
-	 * caller, and the statement stops (or never starts) when every caller has aborted.
-	 *
-	 * A statement that fails while it holds other queries' measures is run again for this query
-	 * `alone`, so one measure the database refuses fails only the queries that asked for it.
-	 */
-	statement(
-		key: string,
-		request: {
-			measures: readonly string[]
-			/** Runs the statement for the measures collected; the first caller's is used. */
-			together: (measures: string[], signal: AbortSignal) => Promise<T>
-			/** Runs the statement for this query's measures only. */
-			alone: () => Promise<T>
-			signal: AbortSignal | undefined
-		}
-	): Promise<T> {
-		const { measures, together, alone, signal } = request
-		let statement = this.pending.get(key)
-		if (!statement) {
-			const controller = new AbortController()
-			const collected = new Set<string>()
-			let begin = () => {}
-			const begun = new Promise<void>((resolve) => {
-				begin = resolve
-			})
-			statement = {
-				controller,
-				waiting: 0,
-				measures: collected,
-				begin,
-				promise: begun.then(() => together([...collected], controller.signal))
-			}
-			this.pending.set(key, statement)
-		}
-		for (const measure of measures) statement.measures.add(measure)
-		const shared = statement
-
-		// Nobody left to wait for: start with whatever else is added in this tick.
-		if (this.preparing === 0 && !this.flushScheduled) {
-			this.flushScheduled = true
-			queueMicrotask(() => {
-				this.flushScheduled = false
-				if (this.preparing === 0) this.flush()
-			})
-		}
-
-		const abandoned = () => {
-			if (this.pending.get(key) === shared) this.pending.delete(key)
-		}
-		return wait(shared, signal, abandoned).catch((error: unknown) => {
-			const others = shared.measures.size > new Set(measures).size
-			if (signal?.aborted || !others) throw error
-			return alone()
+	for (let i = 0; i < tasks.length; i++) {
+		const task = tasks[i]
+		if (!task) continue
+		void task.then((value) => {
+			ready.push(value)
+			notify()
 		})
 	}
 
-	private flush(): void {
-		const statements = [...this.pending.values()]
-		this.pending.clear()
-		for (const statement of statements) statement.begin()
+	signal?.addEventListener('abort', notify, { once: true })
+	try {
+		while (remaining > 0) {
+			if (head === ready.length) {
+				signal?.throwIfAborted()
+				await new Promise<void>((resolve) => {
+					wake = resolve
+				})
+				signal?.throwIfAborted()
+			}
+			while (head < ready.length) {
+				signal?.throwIfAborted()
+				const item = ready[head++] as T
+				remaining--
+				yield item
+			}
+		}
+	} finally {
+		signal?.removeEventListener('abort', notify)
+	}
+}
+
+/**
+ * Combines a caller's abort signal with a per-call timeout in milliseconds. Call `dispose()` in
+ * a `finally` block so finished operations do not leave pending timers behind.
+ */
+export function createTimeoutSignal(
+	signal: AbortSignal | undefined,
+	timeoutMs: number | undefined
+): { signal: AbortSignal | undefined; dispose: () => void } {
+	if (timeoutMs === undefined) return { signal, dispose: () => {} }
+	if (!Number.isFinite(timeoutMs) || timeoutMs <= 0) {
+		throw new Error(
+			`timeoutMs must be a positive finite number (got ${timeoutMs})`
+		)
+	}
+	const controller = new AbortController()
+	const timer = setTimeout(() => {
+		controller.abort(
+			new DOMException(
+				`The operation timed out after ${timeoutMs}ms`,
+				'TimeoutError'
+			)
+		)
+	}, timeoutMs)
+	if (typeof timer === 'object' && timer !== null && 'unref' in timer) {
+		;(timer as { unref(): void }).unref()
+	}
+	const combined = signal
+		? AbortSignal.any([signal, controller.signal])
+		: controller.signal
+	return {
+		signal: combined,
+		dispose: () => clearTimeout(timer)
 	}
 }

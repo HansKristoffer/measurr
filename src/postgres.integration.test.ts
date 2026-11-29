@@ -195,8 +195,8 @@ describe.skipIf(!url)('postgres integration', () => {
 	})
 
 	test('a comparison counts what each period counts on its own', async () => {
-		const period = { from: '2026-09-08', to: '2026-10-07' }
-		const before = { from: '2026-08-09', to: '2026-09-07' }
+		const period = { from: '2026-09-08', to: '2026-10-07' } as const
+		const before = { from: '2026-08-09', to: '2026-09-07' } as const
 
 		for (const measures of [
 			['orders', 'customers', 'revenue', 'averageAmount'],
@@ -255,8 +255,9 @@ describe.skipIf(!url)('postgres integration', () => {
 		const { results, errors } = await queryBatch(counting, queries, tenantA)
 
 		expect(errors).toEqual({})
-		// The grouped rows of each period, the two costly queries, and one for the rest.
-		expect(texts).toHaveLength(5)
+		// The distinct count and median, the `exists` count, and one GROUPING SETS statement for
+		// `byStatus` whose grand-total row also holds the ungrouped measures of the rest.
+		expect(texts).toHaveLength(3)
 		expect(results.volume).toEqual(
 			await analytics.query(queries.volume, tenantA)
 		)

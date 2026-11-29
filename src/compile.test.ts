@@ -4,17 +4,24 @@ import {
 	type AnyDataset,
 	caseWhen,
 	type CompiledStatement,
+	contains,
 	createAnalytics,
 	defineDataset,
 	type Dialect,
 	dimension,
+	duration,
+	endsWith,
 	eq,
 	gt,
+	ilike,
+	lower,
 	measure,
 	minutesAgo,
+	startsWith,
 	type Tenant,
 	table
 } from './index.js'
+import { clickhouseDialect } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
 	type Order,
@@ -598,5 +605,334 @@ describe('filter and lookup statements', () => {
 				lookup: { tenantColumn: order.col('tenantId') }
 			})
 		).toThrow('columns of one table')
+	})
+})
+
+describe('new SQL primitives across Postgres and ClickHouse', () => {
+	type Ticket = {
+		id: string
+		orgId: string
+		subject: string
+		priority: number
+		isUrgent: boolean
+		openedAt: Date
+		resolvedAt: Date | null
+		revenue: number
+		cost: number
+	}
+
+	const ticket = table<Ticket>('tickets', {
+		schema: 'support',
+		naming: 'snake_case',
+		columns: { orgId: 'organization_id' }
+	})
+
+	const tickets = defineDataset({
+		key: 'tickets',
+		label: 'Tickets',
+		description: 'Support tickets.',
+		from: ticket,
+		tenantColumn: ticket.col('orgId'),
+		time: { opened: { column: ticket.col('openedAt'), label: 'Opened' } },
+		measures: {
+			total: measure.count({ label: 'Total' }),
+			minPriority: measure.min(ticket.col('priority'), { label: 'Min' }),
+			maxPriority: measure.max(ticket.col('priority'), { label: 'Max' }),
+			p95ResolutionHours: measure.percentile(
+				duration(ticket.col('resolvedAt'), ticket.col('openedAt'), 'hours'),
+				0.95,
+				{ label: 'P95 hours' }
+			),
+			revenue: measure.sum(ticket.col('revenue'), { label: 'Revenue' }),
+			cost: measure.sum(ticket.col('cost'), { label: 'Cost' }),
+			billingTickets: measure.countWhere(
+				contains(ticket.col('subject'), 'billing'),
+				{ label: 'Billing' }
+			),
+			prefixMatch: measure.countWhere(
+				startsWith(ticket.col('subject'), 'VIP_'),
+				{ label: 'VIP prefix' }
+			),
+			suffixMatch: measure.countWhere(
+				endsWith(ticket.col('subject'), '%urgent'),
+				{ label: 'Urgent suffix' }
+			),
+			patternMatch: measure.countWhere(
+				ilike(lower(ticket.col('subject')), 'inv%'),
+				{ label: 'Invoice pattern' }
+			)
+		},
+		derivedMeasures: ({ formula }) => ({
+			netProfit: formula((m) => m('revenue').sub(m('cost')), {
+				label: 'Net profit'
+			}),
+			margin: formula((m) => m('revenue').sub(m('cost')).div(m('revenue')), {
+				label: 'Margin',
+				result: 'ratio'
+			})
+		}),
+		dimensions: (dim) => ({
+			urgent: dim.boolean(ticket.col('isUrgent'), {
+				label: 'Urgent',
+				labels: { true: 'Urgent', false: 'Normal' }
+			}),
+			priority: dim.number(ticket.col('priority'), { label: 'Priority' }),
+			hour: dim.timeBucket('opened', 'hour'),
+			quarter: dim.timeBucket('opened', 'quarter'),
+			year: dim.timeBucket('opened', 'year')
+		})
+	})
+
+	test('schema prefix, column overrides, snake_case, duration, percentile, formula, boolean, text matching and time buckets', async () => {
+		const pg = analyticsFor(postgresDialect(), [tickets])
+		const ch = analyticsFor(clickhouseDialect(), [tickets])
+
+		const [pgStmt] = await pg.explain(
+			{
+				dataset: 'tickets',
+				measures: [
+					'minPriority',
+					'maxPriority',
+					'p95ResolutionHours',
+					'margin'
+				],
+				groupBy: ['hour', 'urgent'],
+				filters: [
+					{ dimension: 'priority', op: 'gte', value: 2 },
+					{ dimension: 'hour', op: 'between', from: '2026-10-01T00:00' }
+				]
+			},
+			ctx
+		)
+		expect(pgStmt?.text).toContain('FROM "support"."tickets"')
+		expect(pgStmt?.text).toContain('"tickets"."organization_id" = $')
+		expect(pgStmt?.text).toContain('"tickets"."opened_at"')
+		expect(pgStmt?.text).toContain('"tickets"."resolved_at"')
+		expect(pgStmt?.text).toContain('"tickets"."is_urgent"')
+		expect(pgStmt?.text).toContain('min(')
+		expect(pgStmt?.text).toContain('max(')
+		expect(pgStmt?.text).toContain('percentile_cont(0.95)')
+		expect(pgStmt?.text).toContain('EXTRACT(EPOCH FROM')
+		expect(pgStmt?.text).toContain("date_trunc('hour'")
+		expect(pgStmt?.text).toContain('>= $')
+
+		const [chStmt] = await ch.explain(
+			{
+				dataset: 'tickets',
+				measures: [
+					'minPriority',
+					'maxPriority',
+					'p95ResolutionHours',
+					'billingTickets'
+				],
+				groupBy: ['quarter', 'year'],
+				filters: [{ dimension: 'priority', op: 'lt', value: 5 }]
+			},
+			ctx
+		)
+		expect(chStmt?.text).toContain('FROM `support`.`tickets`')
+		expect(chStmt?.text).toContain('`tickets`.`organization_id` = {p')
+		expect(chStmt?.text).toContain('minOrNull(')
+		expect(chStmt?.text).toContain('maxOrNull(')
+		expect(chStmt?.text).toContain('quantileExactInclusiveOrNull(0.95)')
+		expect(chStmt?.text).toContain('toUnixTimestamp64Milli')
+		expect(chStmt?.text).toContain('toStartOfQuarter')
+		expect(chStmt?.text).toContain('toStartOfYear')
+		expect(chStmt?.text).toContain('ilike(')
+
+		const [pgTextStmt] = await pg.explain(
+			{
+				dataset: 'tickets',
+				measures: [
+					'billingTickets',
+					'prefixMatch',
+					'suffixMatch',
+					'patternMatch'
+				]
+			},
+			ctx
+		)
+		expect(pgTextStmt?.text).toContain('ILIKE $')
+		expect(pgTextStmt?.text).toContain("ESCAPE '\\'")
+		// contains/startsWith/endsWith escape wildcards % and _
+		expect(pgTextStmt?.values).toContain('%billing%')
+		expect(pgTextStmt?.values).toContain('VIP\\_%')
+		expect(pgTextStmt?.values).toContain('%\\%urgent')
+		expect(pgTextStmt?.values).toContain('inv%')
+	})
+
+	test('compare previousYear plans two separate period statements and rowScope injects WHERE', async () => {
+		const analytics = createAnalytics({
+			datasets: [tickets],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: () => 't-1',
+			rowScope: () => gt(ticket.col('priority'), 1),
+			now: () => NOW
+		})
+		const stmts = await analytics.explain(
+			{
+				dataset: 'tickets',
+				measures: ['total', 'netProfit'],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				compare: 'previousYear'
+			},
+			{}
+		)
+		expect(stmts).toHaveLength(2)
+		expect(stmts[0]?.text).toContain('"tickets"."priority" > $')
+		expect(stmts[1]?.text).toContain('"tickets"."priority" > $')
+		expect(stmts[0]?.values).toContain('2026-10-01T00:00:00.000Z')
+		expect(stmts[1]?.values).toContain('2025-10-01T00:00:00.000Z')
+	})
+})
+
+describe('SQL engine compiler optimizations', () => {
+	test('promotes LEFT JOIN to INNER JOIN when WHERE strictly rejects NULL, and keeps LEFT JOIN otherwise', async () => {
+		const analytics = analyticsFor(postgresDialect())
+
+		// Filtered by region isNotEmpty -> promotes LEFT JOIN regions to INNER JOIN regions
+		const [promoted] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['region'],
+				filters: [{ dimension: 'region', op: 'isNotEmpty' }]
+			},
+			ctx
+		)
+		expect(promoted?.text).toContain('INNER JOIN "regions"')
+		expect(promoted?.text).not.toContain('LEFT JOIN "regions"')
+
+		// Grouped by region with no non-null filter -> keeps LEFT JOIN so orders without a region stay
+		const [preserved] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['region']
+			},
+			ctx
+		)
+		expect(preserved?.text).toContain('LEFT JOIN "regions"')
+		expect(preserved?.text).not.toContain('INNER JOIN "regions"')
+	})
+
+	test('prunes FK join when filtering by relation IN without selecting the dimension table', async () => {
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async () => [{ key: 'eu', label: 'Europe' }]
+				}
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			timezone: () => 'Europe/Copenhagen',
+			now: () => NOW
+		})
+
+		const [pruned] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'region', op: 'in', values: ['Europe'] }]
+			},
+			ctx
+		)
+		expect(pruned?.text).not.toContain('JOIN "regions"')
+		expect(pruned?.text).toContain('"orders"."regionId" IN ($')
+
+		// Grouping by region still needs regions.name, so the join stays while the filter stays pushed to orders.regionId
+		const [grouped] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['region'],
+				filters: [{ dimension: 'region', op: 'in', values: ['Europe'] }]
+			},
+			ctx
+		)
+		expect(grouped?.text).toContain('JOIN "regions"')
+		expect(grouped?.text).toContain('"orders"."regionId" IN ($')
+	})
+
+	test('deduplicates repeated parameters while keeping cross-column string bindings separate for Postgres enum safety', async () => {
+		const analytics = analyticsFor(postgresDialect())
+
+		// Same column + same value + repeated Date boundary -> deduplicated cleanly
+		const [compared] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'paidShare', 'refundRate'],
+				period: { last: { days: 7 } },
+				compareToPrevious: true
+			},
+			ctx
+		)
+		// Previously bound the boundary timestamp 10+ times; now only once!
+		const boundaryCount = compared?.values.filter(
+			(v) => v === '2026-09-30T22:00:00.000Z'
+		).length
+		expect(boundaryCount).toBe(1)
+
+		// Identical string value compared against two different columns (tenantId vs status)
+		// MUST get distinct $n placeholders so Postgres does not unify text with an enum type.
+		const [crossCol] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }]
+			},
+			{ tenantId: 'PAID' }
+		)
+		const paidBindings = crossCol?.values.filter((v) => v === 'PAID').length
+		expect(paidBindings).toBe(2)
+	})
+
+	test('compiles Postgres GROUP BY GROUPING SETS with explicit matching expressions and __gid bitmask', async () => {
+		const executed: { text: string; values: readonly unknown[] }[] = []
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (stmt) => {
+						executed.push({ text: stmt.text, values: stmt.values })
+						return [{ __gid: 3, m_orders: 5, m_revenue: 100 }]
+					}
+				}
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			now: () => NOW
+		})
+
+		const batch = analytics.batch()
+		await Promise.all([
+			analytics.query(
+				{ dataset: 'orders', measures: ['orders', 'revenue'] },
+				ctx,
+				{ batch }
+			),
+			analytics.query(
+				{ dataset: 'orders', measures: ['orders'], groupBy: ['status'] },
+				ctx,
+				{ batch }
+			),
+			analytics.query(
+				{ dataset: 'orders', measures: ['revenue'], groupBy: ['size'] },
+				ctx,
+				{ batch }
+			)
+		])
+
+		expect(executed).toHaveLength(1)
+		const sql = executed[0]?.text ?? ''
+		expect(sql).toContain('GROUPING(')
+		expect(sql).toContain('AS "__gid"')
+		expect(sql).toContain('GROUP BY GROUPING SETS (')
+		expect(sql).toContain('()')
+		// Postgres forbids positional ordinals in GROUPING SETS
+		expect(sql).not.toMatch(/GROUPING SETS \([^)]*\(\d+\)/)
 	})
 })
