@@ -126,6 +126,7 @@ export type {
 	ResolvedPeriod,
 	TimeBucketKey
 } from './period.js'
+export { localDate } from './period.js'
 export {
 	allTenants,
 	type NormalizedFilter,

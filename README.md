@@ -734,6 +734,15 @@ try {
 The previous period has the same length and ends the day before. Time buckets use the same
 timezone. `time` picks the time field the period applies to; a time dimension names its own.
 
+`localDate(instant, timezone)` gives the local day an instant falls on, as the `IsoDate` a
+`{ from, to }` period takes, so app code that turns dates into a period counts the same days:
+
+```ts
+import { localDate } from 'measurr'
+
+const period = { from: localDate(from, 'Europe/Copenhagen'), to: localDate(new Date(), 'Europe/Copenhagen') }
+```
+
 `{ all: true }` drops the time filter: every row counts, and time buckets and parts still group
 by the time field. It has no previous period, so `compareToPrevious` with it fails typecheck
 when the query is written in place, and is an `invalid_query` otherwise. The result's `period` is then `{ all: true, timezone }` instead of
