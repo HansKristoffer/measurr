@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.10.0](https://github.com/HansKristoffer/measurr/compare/v0.9.1...v0.10.0) (2026-11-29)
+
+
+### ⚠ BREAKING CHANGES
+
+* enum labels for values the column cannot hold, and a measure key shared with a dimension or derived measure, now fail typecheck. Optional output fields also allow undefined.
+
+### Features
+
+* share dashboard scans, add measurr/prisma and tighten dataset and query types ([#20](https://github.com/HansKristoffer/measurr/issues/20)) ([be65a43](https://github.com/HansKristoffer/measurr/commit/be65a43bb805c59eae6c9d30312b2ceb2d2de8fd))
+
 ## [0.9.1](https://github.com/HansKristoffer/measurr/compare/v0.9.0...v0.9.1) (2026-11-14)
 
 
