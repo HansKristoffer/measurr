@@ -323,8 +323,16 @@ presentTimeseries(result, {
 // points are { ts: Date, bucket: '2026-10-01', value }: ts is the bucket's local start date as
 // UTC midnight, so format `bucket`, not `ts` in the viewer's timezone
 
+presentTimeseries(result, {
+	bucket: 'day', measure: 'orders',
+	series: byStatus ? 'status' : undefined, // split only when asked
+	keys: { orders: 'volume' } // without a series, the one line is named after the measure
+})
+
 presentDistribution(result, { by: 'tag', measure: 'orders', chartType: 'donut', order: ['t2'] })
-// total is what the segments add up to, percent is 0-100; keys order omits go last
+// total is what the segments add up to, percent is 0-100; keys order omits go last.
+// `order` takes the wire keys, so `Object.keys(LABELS)` (a string[]) fails typecheck: use a
+// typed key list such as hanzio's `typedKeys(LABELS)`
 
 presentLeaderboard(result, { by: 'region', measure: 'orders', meta: (values) => ({ revenue: values.revenue }) })
 
