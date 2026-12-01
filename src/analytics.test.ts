@@ -3,6 +3,7 @@ import { z } from 'zod'
 import {
 	type AnalyticsCache,
 	type AnalyticsQueryEvent,
+	type AnalyticsStatementEvent,
 	AnalyticsResultSchema,
 	allTenants,
 	createAnalytics,
@@ -22,7 +23,9 @@ import {
 	sales
 } from './fixtures/orders.js'
 import type { Row } from './analytics.js'
+import { queryBatch } from './handler.js'
 import { planLookup } from './plan.js'
+import { memorySource } from './rows.js'
 
 const refund = table<Refund>('refunds')
 const refundedOrder = refund.leftJoin(table<Order>('orders'), (o) =>
@@ -370,6 +373,347 @@ describe('onQuery', () => {
 		} finally {
 			process.off('unhandledRejection', listener)
 		}
+	})
+})
+
+describe('onStatement', () => {
+	const NOW = new Date('2026-10-07T10:00:00Z')
+	const analyticsHearing = (
+		events: AnalyticsStatementEvent[],
+		execute: (text: string) => Promise<Row[]> = async (text) =>
+			text.includes('AS "label"')
+				? [{ key: 'north', label: 'North' }]
+				: [{ m_orders: 1, m_revenue: 2 }]
+	) =>
+		createAnalytics({
+			datasets: [orders],
+			sources: {
+				warehouse: {
+					dialect: postgresDialect(),
+					execute: async (statement, options) => {
+						options?.report?.({
+							bytesProcessed: 1024,
+							cached: false,
+							id: 'job'
+						})
+						return execute(statement.text)
+					}
+				}
+			},
+			tenant: (ctx: Ctx) => ctx.tenantId,
+			now: () => NOW,
+			onStatement: (event) => {
+				events.push(event)
+			}
+		})
+
+	test('hears each statement, the label lookup too, with what the source reported', async () => {
+		const events: AnalyticsStatementEvent[] = []
+
+		await analyticsHearing(events).query(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'region', op: 'in', values: ['North'] }]
+			},
+			ctx
+		)
+
+		expect(
+			events.map(({ durationMs, ...event }) => {
+				expect(durationMs).toBeGreaterThanOrEqual(0)
+				return event
+			})
+		).toEqual([
+			{
+				dataset: 'orders',
+				source: 'warehouse',
+				rows: 1,
+				outcome: 'success',
+				stats: { bytesProcessed: 1024, cached: false, id: 'job' }
+			},
+			{
+				dataset: 'orders',
+				source: 'warehouse',
+				rows: 1,
+				outcome: 'success',
+				stats: { bytesProcessed: 1024, cached: false, id: 'job' }
+			}
+		])
+	})
+
+	test('a statement a batch shares is heard once', async () => {
+		const events: AnalyticsStatementEvent[] = []
+
+		await queryBatch(
+			analyticsHearing(events),
+			{
+				count: { dataset: 'orders', measures: ['orders'] },
+				revenue: { dataset: 'orders', measures: ['revenue'] }
+			},
+			ctx
+		)
+
+		expect(events).toHaveLength(1)
+	})
+
+	test('a failing statement is heard with its error, and a failing hook fails nothing', async () => {
+		const events: AnalyticsStatementEvent[] = []
+		const failing = analyticsHearing(events, async () => {
+			throw new Error('quota exceeded')
+		})
+		await expect(
+			failing.query({ dataset: 'orders', measures: ['orders'] }, ctx)
+		).rejects.toThrow('quota exceeded')
+
+		expect(events).toMatchObject([
+			{ outcome: 'error', rows: 0, error: new Error('quota exceeded') }
+		])
+
+		const throwing = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async () => [{ m_orders: 3 }]
+				}
+			},
+			tenant: (ctx: Ctx) => ctx.tenantId,
+			onStatement: () => {
+				throw new Error('metrics are down')
+			}
+		})
+		const result = await throwing.query(
+			{ dataset: 'orders', measures: ['orders'] },
+			ctx
+		)
+		expect(result.totals.orders).toBe(3)
+	})
+})
+
+describe('partitionDate and lookupPeriod', () => {
+	type Event = {
+		id: string
+		orgId: string
+		unitId: string
+		at: Date
+		day: string
+	}
+	type Unit = { id: string; name: string }
+	const NOW = new Date('2026-10-07T10:00:00Z')
+	const event = table<Event>('events')
+	const unit = event.leftJoin(table<Unit>('units'), (u) =>
+		eq(u.col('id'), event.col('unitId'))
+	)
+	const events = defineDataset({
+		key: 'events',
+		label: 'Events',
+		description: 'One row per event, in a table partitioned by day.',
+		from: event,
+		tenantColumn: event.col('orgId'),
+		time: {
+			at: {
+				column: event.col('at'),
+				label: 'At',
+				partitionDate: event.col('day')
+			}
+		},
+		lookupPeriod: { last: { days: 7 } },
+		measures: { events: measure.count({ label: 'Events' }) },
+		dimensions: {
+			unit: dimension.relation({
+				label: 'Unit',
+				key: unit.col('id'),
+				name: unit.col('name')
+			}),
+			day: dimension.timeBucket('at', 'day')
+		}
+	})
+	const texts: string[] = []
+	const values: unknown[][] = []
+	const sql = createAnalytics({
+		datasets: [events],
+		sources: {
+			main: {
+				dialect: postgresDialect(),
+				execute: async (statement) => {
+					texts.push(statement.text)
+					values.push([...statement.values])
+					return statement.text.includes('AS "label"')
+						? [{ key: 'u1', label: 'Front desk' }]
+						: []
+				}
+			}
+		},
+		tenant: (ctx: Ctx) => ctx.tenantId,
+		timezone: () => 'Europe/Copenhagen',
+		now: () => NOW
+	})
+
+	test('a period bounds the partition column a day wider on each side', async () => {
+		const [statement] = await sql.explain(
+			{
+				dataset: 'events',
+				measures: ['events'],
+				period: { from: '2026-10-01', to: '2026-10-03' }
+			},
+			ctx
+		)
+
+		// Copenhagen days: from 2026-09-30T22:00Z up to 2026-10-03T22:00Z.
+		expect(statement?.text).toContain(
+			'("events"."day" >= $4) AND ("events"."day" <= $5)'
+		)
+		expect(statement?.values.slice(3)).toEqual(['2026-09-29', '2026-10-04'])
+	})
+
+	test('a comparison and a batch bound the partitions by the span they read', async () => {
+		const statements = await sql.explainBatch(
+			[
+				{
+					dataset: 'events',
+					measures: ['events'],
+					period: { from: '2026-10-01', to: '2026-10-03' },
+					compareToPrevious: true
+				},
+				{
+					dataset: 'events',
+					measures: ['events'],
+					groupBy: ['day'],
+					period: { from: '2026-10-01', to: '2026-10-03' }
+				}
+			],
+			ctx
+		)
+
+		for (const statement of statements) {
+			expect(statement.text).toContain('"events"."day" >= $')
+			expect(statement.text).toContain('"events"."day" <= $')
+		}
+		// The comparison reads 2026-09-28 to 2026-10-03 in Copenhagen.
+		const compared = statements.find((s) => s.text.includes('"p_events"'))
+		expect(compared?.values.slice(-2)).toEqual(['2026-09-26', '2026-10-04'])
+	})
+
+	test('a label lookup reads only the lookup period, and its partitions', async () => {
+		texts.length = 0
+		values.length = 0
+		await sql.query(
+			{
+				dataset: 'events',
+				measures: ['events'],
+				filters: [{ dimension: 'unit', op: 'in', values: ['Front desk'] }]
+			},
+			ctx
+		)
+		await sql.listValues('events', 'unit', ctx)
+
+		const lookups = texts.filter((text) => text.includes('AS "label"'))
+		expect(lookups).toHaveLength(2)
+		for (const text of lookups) {
+			expect(text).toContain('"events"."at" >= $')
+			expect(text).toContain('"events"."day" >= $')
+		}
+		// The last 7 Copenhagen days: 1 to 7 October.
+		expect(values[0]).toContain('2026-09-29')
+		expect(values[0]).toContain(
+			new Date('2026-09-30T22:00:00.000Z').toISOString()
+		)
+	})
+
+	test('evaluated over rows, the bounds count what the period counts', async () => {
+		const rows = createAnalytics({
+			datasets: [events],
+			sources: {
+				main: memorySource<{ events: Event; units: Unit }>({
+					events: [
+						{
+							id: 'e1',
+							orgId: 't1',
+							unitId: 'u1',
+							at: new Date('2026-10-01T10:00:00Z'),
+							day: '2026-10-01'
+						},
+						{
+							id: 'e2',
+							orgId: 't1',
+							unitId: 'u1',
+							at: new Date('2026-10-03T23:30:00Z'),
+							day: '2026-10-04'
+						},
+						{
+							id: 'e3',
+							orgId: 't1',
+							unitId: 'u2',
+							at: new Date('2026-09-20T10:00:00Z'),
+							day: '2026-09-20'
+						}
+					],
+					units: [
+						{ id: 'u1', name: 'Front desk' },
+						{ id: 'u2', name: 'Back room' }
+					]
+				})
+			},
+			tenant: (ctx: Ctx) => ctx.tenantId,
+			now: () => NOW
+		})
+
+		const result = await rows.query(
+			{
+				dataset: 'events',
+				measures: ['events'],
+				period: { from: '2026-10-01', to: '2026-10-03' }
+			},
+			ctx
+		)
+		// e2 is on 3 October in UTC but 4 October in its partition: the bound a day wider keeps it.
+		expect(result.totals.events).toBe(2)
+		// Back room was last seen before the lookup period.
+		await expect(
+			rows.query(
+				{
+					dataset: 'events',
+					measures: ['events'],
+					filters: [{ dimension: 'unit', op: 'in', values: ['Back room'] }]
+				},
+				ctx
+			)
+		).rejects.toMatchObject({ code: 'unknown_value' })
+	})
+
+	test('a timeless dataset refuses a lookup period, and a partition column must be reachable', () => {
+		expect(() =>
+			defineDataset({
+				key: 'units',
+				label: 'Units',
+				description: 'One row per unit.',
+				from: table<Unit>('units'),
+				tenantColumn: null,
+				time: null,
+				lookupPeriod: { last: { days: 7 } } as never,
+				measures: { units: measure.count({ label: 'Units' }) },
+				dimensions: {}
+			})
+		).toThrow('has no time field for lookupPeriod')
+		expect(() =>
+			defineDataset({
+				key: 'events',
+				label: 'Events',
+				description: 'One row per event.',
+				from: event,
+				tenantColumn: event.col('orgId'),
+				time: {
+					at: {
+						column: event.col('at'),
+						label: 'At',
+						partitionDate: table<Event>('other').col('day')
+					}
+				},
+				measures: { events: measure.count({ label: 'Events' }) },
+				dimensions: {}
+			})
+		).toThrow('partitionDate of time field at reads other.day')
 	})
 })
 

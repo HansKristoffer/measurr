@@ -15,7 +15,9 @@ import {
 	DEFAULT_PERIOD,
 	type IsoDate,
 	type IsoHour,
-	type PeriodInput
+	type PeriodInput,
+	type PeriodRange,
+	resolvePeriod
 } from './period.js'
 import { didYouMeanSuffix } from './suggest.js'
 
@@ -957,7 +959,12 @@ export const dimension = {
 // ---------------------------------------------------------------------------------------------
 // Datasets
 
-export type TimeField = { readonly column: ExprNode; readonly label: string }
+export type TimeField = {
+	readonly column: ExprNode
+	readonly label: string
+	/** The `DATE` column the table is partitioned by, holding each row's day of `column`. */
+	readonly partitionDate?: ExprNode | undefined
+}
 
 export type Dataset<
 	K extends string = string,
@@ -983,6 +990,8 @@ export type Dataset<
 			: T
 	/** Kept as a type, so results know whether a query without a period covers all time. */
 	readonly defaultPeriod: P
+	/** The days a label lookup on the fact table reads; all of them when absent. */
+	readonly lookupPeriod?: PeriodRange | undefined
 	readonly measures: M
 	readonly dimensions: Dm
 }
@@ -1161,7 +1170,28 @@ export type DatasetDefinition<
 	S extends string | undefined = undefined,
 	DM extends Record<string, AnyMeasure> = Record<never, never>
 > = DatasetDefinitionBase<K, M, Dm, T, S, DM> & {
-	time: Record<T, { column: Expr<'timestamp'>; label: string }>
+	time: Record<
+		T,
+		{
+			column: Expr<'timestamp'>
+			label: string
+			/**
+			 * The `DATE` column the table is partitioned by, when that is not `column` itself (a
+			 * BigQuery table partitioned by `event_date`), typed as a `YYYY-MM-DD` string. Every
+			 * period on `column` also bounds it, a day wider on each side so the partition's
+			 * timezone does not matter, and the database reads only those partitions.
+			 */
+			partitionDate?: Expr<'string'> | undefined
+		}
+	>
+	/**
+	 * The days a label lookup reads when it runs on the fact table: a filter by name, the valid
+	 * values an unknown value lists, `listValues`. All of them when absent, which on a warehouse
+	 * billed by bytes (BigQuery) is a full scan each time, and fails on a table that requires a
+	 * partition filter. `{ last: { days: 90 } }` finds the names seen in the last 90 days. A
+	 * dimension with its own `lookup` table is read there instead and ignores this.
+	 */
+	lookupPeriod?: PeriodRange | undefined
 	/** The time field periods apply to when a query names none; the first one by default. */
 	defaultTime?: NoInfer<T> | undefined
 	/**
@@ -1183,6 +1213,7 @@ export type TimelessDatasetDefinition<
 	time: null
 	defaultTime?: undefined
 	defaultPeriod?: TimelessPeriod | undefined
+	lookupPeriod?: undefined
 }
 
 /**
@@ -1235,6 +1266,7 @@ export function defineDataset(
 		: Object.entries<{
 				column: Expr<'timestamp'>
 				label: string
+				partitionDate?: Expr<'string'> | undefined
 			}>(definition.time)
 	const firstTime = timeEntries[0]
 	if (!isTimeless && !firstTime) {
@@ -1253,7 +1285,11 @@ export function defineDataset(
 	const time = Object.fromEntries(
 		timeEntries.map(([key, field]) => [
 			key,
-			{ column: field.column.node, label: field.label }
+			{
+				column: field.column.node,
+				label: field.label,
+				...(field.partitionDate && { partitionDate: field.partitionDate.node })
+			}
 		])
 	) as Record<string, TimeField>
 
@@ -1273,6 +1309,22 @@ export function defineDataset(
 		throw new Error(
 			`Dataset ${definition.key}: a timeless dataset (time: null) can only use defaultPeriod { all: true }`
 		)
+	}
+
+	if (definition.lookupPeriod) {
+		// Typed out on a timeless dataset; a JavaScript caller may still pass it.
+		if (isTimeless) {
+			throw new Error(
+				`Dataset ${String((definition as { key: unknown }).key)}: a timeless dataset (time: null) has no time field for lookupPeriod`
+			)
+		}
+		try {
+			resolvePeriod(definition.lookupPeriod, 'UTC', new Date())
+		} catch (error) {
+			throw new Error(
+				`Dataset ${definition.key}: lookupPeriod is not a period: ${error instanceof Error ? error.message : String(error)}`
+			)
+		}
 	}
 
 	const derived = definition.derivedMeasures?.({
@@ -1311,6 +1363,7 @@ export function defineDataset(
 			: (definition.defaultTime ?? (firstTime?.[0] as string)),
 		defaultPeriod:
 			definition.defaultPeriod ?? (isTimeless ? { all: true } : DEFAULT_PERIOD),
+		...(definition.lookupPeriod && { lookupPeriod: definition.lookupPeriod }),
 		measures,
 		dimensions
 	}
@@ -1348,6 +1401,9 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 	if (dataset.scope) check(dataset.scope, 'scope')
 	for (const [key, field] of Object.entries<TimeField>(dataset.time)) {
 		check(field.column, `time field ${key}`)
+		if (field.partitionDate) {
+			check(field.partitionDate, `partitionDate of time field ${key}`)
+		}
 	}
 
 	const measures: Record<string, AnyMeasure> = dataset.measures

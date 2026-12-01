@@ -8,14 +8,17 @@ import type {
 	AnyDataset,
 	AnyDimension,
 	AnyMeasure,
-	FormulaExpr
+	FormulaExpr,
+	TimeField
 } from './dataset.js'
 import { type ExprNode, type ParamValue, someNode } from './expr.js'
 import {
 	type PeriodInput,
 	type ResolvedPeriod,
+	addDays,
 	bucketFilterBound,
-	bucketStarts
+	bucketStarts,
+	resolvePeriod
 } from './period.js'
 import { type ComparisonMode, DEFAULT_LIMIT } from './query.js'
 
@@ -524,6 +527,73 @@ export function baseWhere(
 	}
 
 	return where
+}
+
+/**
+ * Adds, for each time field with a `partitionDate`, the days its bounds in `where` imply: a
+ * row from `start` on is in a partition from the day before `start`'s UTC day on, and one
+ * before `end` in a partition up to the day after, whatever timezone the partition day is in.
+ * The time column's own bounds keep the result exact; these only let the database skip
+ * partitions. Every period filter, batch span and lookup window passes through here.
+ */
+export function withPartitionBounds(
+	dataset: AnyDataset,
+	statement: SelectStatement
+): SelectStatement {
+	const partitioned = Object.values<TimeField>(dataset.time).filter(
+		(field) => field.partitionDate
+	)
+	if (partitioned.length === 0) return statement
+
+	const conjuncts: ExprNode[] = []
+	const flatten = (node: ExprNode) => {
+		if (node.kind === 'logical' && node.op === 'and')
+			node.items.forEach(flatten)
+		else conjuncts.push(node)
+	}
+	statement.where.forEach(flatten)
+
+	const added: ExprNode[] = []
+	for (const field of partitioned) {
+		let start: Date | null = null
+		let end: Date | null = null
+		for (const node of conjuncts) {
+			if (
+				node.kind !== 'compare' ||
+				node.left !== field.column ||
+				node.right.kind !== 'param' ||
+				!(node.right.value instanceof Date)
+			) {
+				continue
+			}
+			const at = node.right.value
+			if ((node.op === '>=' || node.op === '>') && (!start || at > start))
+				start = at
+			if ((node.op === '<' || node.op === '<=') && (!end || at < end)) end = at
+		}
+		const day = field.partitionDate as ExprNode
+		const utcDay = (instant: Date) => instant.toISOString().slice(0, 10)
+		if (start) {
+			added.push({
+				kind: 'compare',
+				op: '>=',
+				left: day,
+				right: param(addDays(utcDay(start), -1))
+			})
+		}
+		if (end) {
+			added.push({
+				kind: 'compare',
+				op: '<=',
+				left: day,
+				right: param(addDays(utcDay(end), 1))
+			})
+		}
+	}
+
+	return added.length > 0
+		? { ...statement, where: [...statement.where, ...added] }
+		: statement
 }
 
 /**
@@ -1523,6 +1593,8 @@ export type LookupOptions = {
 	search?: string | undefined
 	limit?: number | undefined
 	rowScope?: ExprNode | null | undefined
+	/** The tenant's timezone, for the days of the dataset's `lookupPeriod`. */
+	timezone?: string | undefined
 }
 
 function escapeLike(value: string): string {
@@ -1554,10 +1626,21 @@ export function planLookup(
 	const rowScope = options?.rowScope ?? null
 	// With `lookup` (and no caller rowScope), values are read from their own table instead of every fact row.
 	const useLookup = Boolean(lookup && !rowScope)
+	const window =
+		!useLookup && dataset.lookupPeriod && dataset.defaultTime
+			? {
+					time: dataset.defaultTime,
+					...resolvePeriod(
+						dataset.lookupPeriod,
+						options?.timezone ?? 'UTC',
+						now
+					)
+				}
+			: null
 	const where =
 		useLookup && lookup
 			? lookupWhere(dataset, lookup.tenantColumn, tenant)
-			: baseWhere(dataset, tenant, null, rowScope)
+			: baseWhere(dataset, tenant, window, rowScope)
 
 	where.push({ kind: 'isNull', item: nodes.key, negated: true })
 	if (values) {

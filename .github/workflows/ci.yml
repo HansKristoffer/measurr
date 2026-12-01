@@ -67,6 +67,7 @@ jobs:
     env:
       ANALYTICS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       ANALYTICS_TEST_CLICKHOUSE_URL: http://measurr:measurr@localhost:8123
+      ANALYTICS_TEST_BIGQUERY_URL: http://localhost:9050
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -75,6 +76,8 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
+      # A service container cannot pass the emulator its arguments.
+      - run: docker run -d -p 9050:9050 ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
       - run: bun install --frozen-lockfile
       - run: bun test
       - run: bun run build

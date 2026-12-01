@@ -18,6 +18,7 @@ export {
 	type AnalyticsResult,
 	type AnalyticsResultFor,
 	type AnalyticsSource,
+	type AnalyticsStatementEvent,
 	type CacheEntry,
 	createAnalytics,
 	type DatasetCatalogEntry,
@@ -37,7 +38,8 @@ export {
 	type ResolverOutput,
 	type RestrictedFieldKey,
 	type RowScopeResult,
-	type SourceExecuteOptions
+	type SourceExecuteOptions,
+	type StatementStats
 } from './analytics.js'
 export {
 	CompileError,
