@@ -1,7 +1,7 @@
 {
 	"name": "measurr",
 	"version": "0.11.0",
-	"description": "A small typed semantic layer: datasets of measures and dimensions compiled to SQL for Postgres and ClickHouse, or evaluated over rows from an API, with chart shapes and dashboard metrics.",
+	"description": "A small typed semantic layer: datasets of measures and dimensions compiled to SQL for Postgres, ClickHouse and BigQuery, or evaluated over rows from an API, with chart shapes and dashboard metrics.",
 	"type": "module",
 	"module": "./dist/index.js",
 	"main": "./dist/index.js",
@@ -23,6 +23,7 @@
 		"sql",
 		"postgres",
 		"clickhouse",
+		"bigquery",
 		"zod",
 		"llm-tools"
 	],
@@ -52,6 +53,12 @@
 			"bun": "./src/prisma.ts",
 			"import": "./dist/prisma.js",
 			"default": "./dist/prisma.js"
+		},
+		"./bigquery": {
+			"types": "./dist/dialects/bigquery.d.ts",
+			"bun": "./src/dialects/bigquery.ts",
+			"import": "./dist/dialects/bigquery.js",
+			"default": "./dist/dialects/bigquery.js"
 		},
 		"./clickhouse": {
 			"types": "./dist/dialects/clickhouse.d.ts",
@@ -92,7 +99,7 @@
 	},
 	"scripts": {
 		"build": "rm -rf dist && bun run build:js && bun run build:types",
-		"build:js": "bun build ./src/index.ts ./src/dialects/postgres.ts ./src/dialects/clickhouse.ts ./src/prisma.ts ./src/shapes.ts ./src/handler.ts ./src/metrics.ts ./src/rows.ts ./src/testing.ts --root ./src --outdir ./dist --target node --packages external --splitting",
+		"build:js": "bun build ./src/index.ts ./src/dialects/postgres.ts ./src/dialects/clickhouse.ts ./src/dialects/bigquery.ts ./src/prisma.ts ./src/shapes.ts ./src/handler.ts ./src/metrics.ts ./src/rows.ts ./src/testing.ts --root ./src --outdir ./dist --target node --packages external --splitting",
 		"build:types": "tsgo -p tsconfig.build.json",
 		"prepublishOnly": "bun run build",
 		"test": "bun test",
@@ -104,6 +111,7 @@
 	},
 	"devDependencies": {
 		"@biomejs/biome": "^2.5.15",
+		"@google-cloud/bigquery": "^9.6.1",
 		"@types/bun": "latest",
 		"@typescript/native-preview": "^7.0.0-dev.20260306.1",
 		"husky": "^9.1.7",
