@@ -20,6 +20,7 @@ import {
 import { queryBatch } from './handler.js'
 import {
 	type AnalyticsSource,
+	allRows,
 	allTenants,
 	contains,
 	createAnalytics,
@@ -876,7 +877,7 @@ describe('a source over an API', () => {
 			sources: { main: source },
 			tenant: (c: UserCtx) => c.tenantId,
 			rowScope: (_ds, c) =>
-				c.ownerId ? eq(deal.col('ownerId'), c.ownerId) : null,
+				c.ownerId ? eq(deal.col('ownerId'), c.ownerId) : allRows,
 			now: () => NOW
 		})
 

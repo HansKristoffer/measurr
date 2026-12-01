@@ -1,12 +1,17 @@
 import { describe, expect, test } from 'bun:test'
 import {
+	bucketCount,
 	bucketFilterBound,
 	bucketStarts,
+	comparisonPeriod,
+	hasWholeHourOffsets,
 	localDate,
 	localHour,
 	previousPeriod,
 	previousYearPeriod,
+	previousYearSameWeekdaysPeriod,
 	resolvePeriod,
+	sameWeekdaysPeriod,
 	startOfLocalDay,
 	startOfLocalHour
 } from './period.js'
@@ -201,6 +206,78 @@ describe('periods', () => {
 		)
 		const prevLeap = previousYearPeriod(leap)
 		expect([prevLeap.from, prevLeap.to]).toEqual(['2023-02-28', '2023-02-28'])
+
+		// 731-day range spanning leap year does not fail when deriving previousYearPeriod (732 days)
+		const twoYear = resolvePeriod(
+			{ from: '2024-03-01', to: '2026-03-01' },
+			'UTC',
+			NOW
+		)
+		expect(twoYear.days).toBe(731)
+		const twoYearPrev = previousYearPeriod(twoYear)
+		expect([twoYearPrev.from, twoYearPrev.to, twoYearPrev.days]).toEqual([
+			'2023-03-01',
+			'2025-03-01',
+			732
+		])
+	})
+
+	test('sameWeekdaysPeriod and previousYearSameWeekdaysPeriod align weekdays', () => {
+		// 1-day Wednesday -> previous Wednesday (-7d)
+		const oneDay = resolvePeriod(
+			{ from: '2026-10-07', to: '2026-10-07' },
+			'UTC',
+			NOW
+		)
+		expect(sameWeekdaysPeriod(oneDay)).toMatchObject({
+			from: '2026-09-30',
+			to: '2026-09-30',
+			days: 1
+		})
+
+		// 5-day Mon-Fri -> previous Mon-Fri (-7d, non-adjacent)
+		const fiveDay = resolvePeriod(
+			{ from: '2026-10-05', to: '2026-10-09' },
+			'UTC',
+			NOW
+		)
+		expect(sameWeekdaysPeriod(fiveDay)).toMatchObject({
+			from: '2026-09-28',
+			to: '2026-10-02',
+			days: 5
+		})
+
+		// 7-day -> adjacent (-7d)
+		const sevenDay = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-10-07' },
+			'UTC',
+			NOW
+		)
+		const sw7 = sameWeekdaysPeriod(sevenDay)
+		expect([sw7.from, sw7.to]).toEqual(['2026-09-24', '2026-09-30'])
+		expect(sw7.end.getTime()).toBe(sevenDay.start.getTime())
+
+		// 30-day -> -35d (5 weeks)
+		const thirty = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-10-30' },
+			'UTC',
+			NOW
+		)
+		expect(sameWeekdaysPeriod(thirty)).toMatchObject({
+			from: '2026-08-27',
+			to: '2026-09-25',
+			days: 30
+		})
+
+		// previousYearSameWeekdays -> -364d (52 weeks)
+		expect(previousYearSameWeekdaysPeriod(sevenDay)).toMatchObject({
+			from: '2025-10-02',
+			to: '2025-10-08',
+			days: 7
+		})
+		expect(comparisonPeriod(sevenDay, 'previousYearSameWeekdays').from).toBe(
+			'2025-10-02'
+		)
 	})
 
 	test('bucketStarts covers hour, quarter and year buckets', () => {
@@ -219,6 +296,45 @@ describe('periods', () => {
 			'2025-01-01',
 			'2026-01-01'
 		])
+
+		// DST-aware hourly bucketStarts & bucketCount
+		const spring = bucketStarts(
+			'2026-03-29',
+			'2026-03-29',
+			'hour',
+			'Europe/Copenhagen'
+		)
+		expect(spring).toHaveLength(23)
+		expect(spring).not.toContain('2026-03-29T02:00')
+		expect(
+			bucketCount('2026-03-29', '2026-03-29', 'hour', 'Europe/Copenhagen')
+		).toBe(23)
+
+		const fall = bucketStarts(
+			'2026-10-25',
+			'2026-10-25',
+			'hour',
+			'Europe/Copenhagen'
+		)
+		expect(fall).toHaveLength(24)
+		expect(new Set(fall).size).toBe(24)
+		expect(
+			bucketCount('2026-10-25', '2026-10-25', 'hour', 'Europe/Copenhagen')
+		).toBe(24)
+		expect(
+			bucketCount('2026-10-01', '2026-10-07', 'hour', 'Europe/Copenhagen')
+		).toBe(7 * 24)
+
+		// hasWholeHourOffsets
+		const oct = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-10-07' },
+			'UTC',
+			NOW
+		)
+		expect(hasWholeHourOffsets('UTC', oct)).toBe(true)
+		expect(hasWholeHourOffsets('Europe/Copenhagen', oct)).toBe(true)
+		expect(hasWholeHourOffsets('Asia/Kolkata', oct)).toBe(false)
+		expect(hasWholeHourOffsets('Pacific/Chatham', oct)).toBe(false)
 	})
 
 	test('startOfLocalHour handles normal days, DST spring-forward and DST fall-back exactly', () => {

@@ -105,12 +105,18 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 			}
 			return `(${values.map((v) => `(${v} = ANY(${item}))`).join(' OR ')})`
 		},
-		timeBucket: (unit, expr, timezone) =>
-			unit === 'hour'
-				? `to_char(date_trunc('hour', ${local(expr, timezone)}), 'YYYY-MM-DD"T"HH24:00')`
-				: `to_char(date_trunc('${unit}', ${local(expr, timezone)}), 'YYYY-MM-DD')`,
-		timePart: (part, expr, timezone) =>
-			`CAST(extract(${part} FROM ${local(expr, timezone)}) AS integer)`
+		timeBucket: (unit, expr, timezone, dateOnly) =>
+			dateOnly
+				? unit === 'day'
+					? `to_char((${expr})::date, 'YYYY-MM-DD')`
+					: `to_char(date_trunc('${unit}', (${expr})::date), 'YYYY-MM-DD')`
+				: unit === 'hour'
+					? `to_char(date_trunc('hour', ${local(expr, timezone)}), 'YYYY-MM-DD"T"HH24:00')`
+					: `to_char(date_trunc('${unit}', ${local(expr, timezone)}), 'YYYY-MM-DD')`,
+		timePart: (part, expr, timezone, dateOnly) =>
+			dateOnly
+				? `CAST(extract(${part} FROM (${expr})::date) AS integer)`
+				: `CAST(extract(${part} FROM ${local(expr, timezone)}) AS integer)`
 	}
 
 	return {

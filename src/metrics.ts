@@ -7,11 +7,13 @@
 import { z } from 'zod'
 import {
 	type Analytics,
+	type AnalyticsCaps,
 	AnalyticsError,
 	type AnalyticsErrorCode,
 	type ExplainedStatement,
 	ON_CACHE_STATUS,
 	type QueryBatch,
+	mixedCurrency,
 	scopeKey,
 	sha256,
 	stableJson
@@ -19,22 +21,24 @@ import {
 import type { AnyDataset } from './dataset.js'
 import {
 	type IsoDate,
-	localDate,
 	type PeriodInput,
-	previousPeriod,
-	previousYearPeriod,
-	type ResolvedPeriod
+	type ResolvedPeriod,
+	comparisonPeriod,
+	localDate
 } from './period.js'
 import type { Tenant } from './plan.js'
 import { didYouMeanSuffix } from './suggest.js'
 import {
+	COMPARISON_MODES,
 	type ComparisonMode,
 	type DatasetQuery,
-	periodOutput,
-	periodSchema,
+	type DefaultQueryCaps,
+	type QueryCaps,
 	type QueryRules,
 	type ResultOf,
-	type ResultPeriod
+	type ResultPeriod,
+	buildPeriodSchema,
+	periodOutput
 } from './query.js'
 import {
 	type Shared,
@@ -51,7 +55,7 @@ import type {
 } from './shapes.js'
 
 /** The buckets a time series is grouped by. */
-export type MetricBucket = 'day' | 'week' | 'month'
+export type MetricBucket = 'hour' | 'day' | 'week' | 'month'
 
 /** What a metric's `query` and `shape` are run with. */
 export type MetricRun<Filters, Ctx = unknown> = {
@@ -202,7 +206,7 @@ export function metricDefiner<
 	return <
 		const Key extends string,
 		const Kind extends OutputKind,
-		const Q extends QueryRules<DatasetOf<A>, Q> &
+		const Q extends QueryRules<DatasetOf<A>, Q, AnalyticsCaps<A>> &
 			SetByRegistry &
 			DatasetQuery<DatasetOf<A>>,
 		Output extends OutputForKind<Kind>,
@@ -656,12 +660,7 @@ export type MetricRegistry<M extends readonly AnyMetric[], Ctx> = {
 		to: z.ZodOptional<z.ZodDate>
 		granularity: z.ZodOptional<z.ZodEnum<{ [G in TimeGranularity]: G }>>
 		compareToPrevious: z.ZodDefault<z.ZodBoolean>
-		compare: z.ZodOptional<
-			z.ZodEnum<{
-				previousPeriod: 'previousPeriod'
-				previousYear: 'previousYear'
-			}>
-		>
+		compare: z.ZodOptional<z.ZodEnum<{ [C in ComparisonMode]: C }>>
 	}>
 	get<K extends M[number]['key']>(key: K): Extract<M[number], { key: K }>
 	/**
@@ -771,9 +770,10 @@ export type MetricCache<Ctx, Key extends string = string> = {
 export type MetricRegistryOptions<
 	DS extends readonly AnyDataset[],
 	M extends readonly AnyMetric[],
-	Ctx
+	Ctx,
+	Caps extends QueryCaps = DefaultQueryCaps
 > = {
-	analytics: Analytics<DS, Ctx>
+	analytics: Analytics<DS, Ctx, Caps>
 	metrics: M
 	/** Whether `ctx` may run `metric`. Every metric runs when omitted. */
 	canRun?:
@@ -784,6 +784,14 @@ export type MetricRegistryOptions<
 	 * Also deduplicates concurrent in-flight runs of the same `resolve` metric key.
 	 */
 	cache?: MetricCache<Ctx, M[number]['key']> | undefined
+	/**
+	 * Cache discriminator for `resolve` metrics when `analytics` uses `rowScope`. Required at
+	 * startup when `cache` is set, at least one metric uses `resolve`, and `analytics.hasRowScope`
+	 * is true, so cached `resolve` outputs can never collide across row scopes.
+	 */
+	rowScopeKey?:
+		| ((ctx: Ctx) => string | null | Promise<string | null>)
+		| undefined
 	/**
 	 * Hears every failed metric: the registry's own errors as `MetricError`, a failed query or
 	 * `resolve` and a throwing `shape` with what they threw. What it throws is swallowed.
@@ -807,8 +815,9 @@ const NO_FILTERS = z.object({})
 export function createMetricRegistry<
 	DS extends readonly AnyDataset[],
 	const M extends readonly AnyMetric[],
-	Ctx
->(options: MetricRegistryOptions<DS, M, Ctx>): MetricRegistry<M, Ctx> {
+	Ctx,
+	Caps extends QueryCaps = DefaultQueryCaps
+>(options: MetricRegistryOptions<DS, M, Ctx, Caps>): MetricRegistry<M, Ctx> {
 	type Metric = M[number]
 	type Chunk = MetricChunk<Metric>
 	const { analytics, metrics } = options
@@ -823,6 +832,17 @@ export function createMetricRegistry<
 		...Metric['key'][]
 	]
 	if (keys.length === 0) throw new Error('A registry needs a metric')
+	const hasResolveMetric = metrics.some((metric) => Boolean(metric.resolve))
+	if (
+		options.cache &&
+		hasResolveMetric &&
+		analytics.hasRowScope &&
+		!options.rowScopeKey
+	) {
+		throw new Error(
+			'createMetricRegistry: analytics uses rowScope and cache is set for resolve metrics; pass rowScopeKey so cached resolve outputs are isolated per row scope'
+		)
+	}
 
 	const canRun = (metric: Metric, ctx: Ctx) =>
 		options.canRun ? options.canRun(metric, ctx) : true
@@ -837,12 +857,14 @@ export function createMetricRegistry<
 				})
 			)
 			.min(1, 'At least one metric required'),
-		period: (periodSchema as z.ZodType<PeriodInput>).optional(),
+		period: (
+			buildPeriodSchema(analytics.maxPeriodDays) as z.ZodType<PeriodInput>
+		).optional(),
 		from: z.date().optional(),
 		to: z.date().optional(),
 		granularity: z.enum(GRANULARITIES).optional(),
 		compareToPrevious: z.boolean().default(false),
-		compare: z.enum(['previousPeriod', 'previousYear']).optional()
+		compare: z.enum(COMPARISON_MODES).optional()
 	})
 
 	/** In-flight `resolve` metric runs by cache key, for deduplication when `cache` is set. */
@@ -995,6 +1017,24 @@ export function createMetricRegistry<
 		try {
 			const timezone = await analytics.timezone(ctx)
 			const period = await periodOf(request, timezone, ctx)
+			const rowScopeCacheKey =
+				options.cache && options.rowScopeKey
+					? await options.rowScopeKey(ctx)
+					: null
+			const currencyCacheKey =
+				options.cache && analytics.hasCurrency
+					? (() =>
+							analytics.currency(ctx).then((raw) => {
+								if (raw === null) return null
+								if (raw === mixedCurrency) return 'mixed'
+								if (Array.isArray(raw))
+									return `list:${[...new Set(raw)].sort().join(',')}`
+								return `single:${String(raw)}`
+							}))()
+					: null
+			const resolvedCurrencyCacheKey = currencyCacheKey
+				? await currencyCacheKey
+				: null
 			const todayStartMs = options.cache
 				? ((
 						await analytics.period({ preset: 'today' }, ctx)
@@ -1134,7 +1174,9 @@ export function createMetricRegistry<
 						batch,
 						bypassCache,
 						onCache,
-						resolveGate
+						resolveGate,
+						rowScopeCacheKey,
+						resolvedCurrencyCacheKey
 					).then(
 						(result): ChunkBody => ({
 							key: metric.key,
@@ -1199,7 +1241,9 @@ export function createMetricRegistry<
 		batch: QueryBatch,
 		bypassCache: boolean,
 		onCache: (hit: boolean) => void,
-		resolveGate: ResolveCacheGate | null
+		resolveGate: ResolveCacheGate | null,
+		rowScopeCacheKey: string | null,
+		currencyCacheKey: string | null
 	): Promise<{ current: MetricOutput; previous?: MetricOutput }> => {
 		const withPrevious = compare !== null && period !== null
 
@@ -1225,7 +1269,9 @@ export function createMetricRegistry<
 						metricRun,
 						tenant,
 						timezone,
-						target
+						target,
+						rowScopeCacheKey,
+						currencyCacheKey
 					)
 				} catch (error) {
 					resolveGate?.skip()
@@ -1276,10 +1322,8 @@ export function createMetricRegistry<
 			}
 
 			const prevPeriod =
-				withPrevious && period
-					? compare === 'previousYear'
-						? previousYearPeriod(period)
-						: previousPeriod(period)
+				withPrevious && period && compare
+					? comparisonPeriod(period, compare)
 					: null
 			const [current, previous] = await Promise.all([
 				runOne(period),
@@ -1455,7 +1499,9 @@ async function resolveCacheKey(
 	metricRun: MetricRun<unknown, unknown>,
 	tenant: Tenant,
 	timezone: string,
-	period: ResolvedPeriod | null
+	period: ResolvedPeriod | null,
+	rowScopeKey: string | null,
+	currencyKey: string | null
 ): Promise<string> {
 	const text = stableJson({
 		metric: metric.key,
@@ -1464,7 +1510,9 @@ async function resolveCacheKey(
 		timezone,
 		granularity: metricRun.granularity,
 		filters: metricRun.filters,
-		period: period ? [period.from, period.to] : null
+		period: period ? [period.from, period.to] : null,
+		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
+		...(currencyKey !== null && { currency: currencyKey })
 	})
 	return `measurr:metric:${metric.key}:${await sha256(text)}`
 }
@@ -1486,7 +1534,8 @@ function describe(error: unknown): { code: MetricErrorCode; message: string } {
 }
 
 function bucketFor(granularity: TimeGranularity): MetricBucket {
-	if (granularity === 'hour' || granularity === 'day') return 'day'
+	if (granularity === 'hour') return 'hour'
+	if (granularity === 'day') return 'day'
 	if (granularity === 'week') return 'week'
 	return 'month'
 }
@@ -1543,6 +1592,11 @@ const scalarMeta = z.record(
 	z.string(),
 	z.union([z.string(), z.number(), z.boolean(), z.null()])
 )
+const moneyMetaSchema = z.object({
+	currency: z.string().nullable(),
+	minorUnits: z.number().int().min(0).nullable(),
+	unit: z.enum(['minor', 'major'])
+})
 
 const kpiSchema = z.object({
 	kind: z.literal('kpi'),
@@ -1551,7 +1605,8 @@ const kpiSchema = z.object({
 	unit: z.string().optional(),
 	prefix: z.string().optional(),
 	suffix: z.string().optional(),
-	trend: z.enum(['up', 'down', 'flat']).optional()
+	trend: z.enum(['up', 'down', 'flat']).optional(),
+	money: moneyMetaSchema.optional()
 })
 const timeseriesSchema = z.object({
 	kind: z.literal('timeseries'),
@@ -1574,6 +1629,7 @@ const timeseriesSchema = z.object({
 			meta: scalarMeta.optional()
 		})
 	),
+	money: moneyMetaSchema.optional(),
 	truncated: truncatedFlag
 })
 const distributionSchema = z.object({
@@ -1588,6 +1644,7 @@ const distributionSchema = z.object({
 		})
 	),
 	chartType: z.enum(['bar', 'donut', 'pie', 'funnel']).optional(),
+	money: moneyMetaSchema.optional(),
 	truncated: truncatedFlag
 })
 const tableSchema = z.object({
@@ -1597,7 +1654,8 @@ const tableSchema = z.object({
 			key: z.string(),
 			label: z.string(),
 			type: z.enum(['string', 'number', 'date', 'boolean']).optional(),
-			nullable: z.boolean().optional()
+			nullable: z.boolean().optional(),
+			money: moneyMetaSchema.optional()
 		})
 	),
 	rows: z.array(z.record(z.string(), z.unknown())),
@@ -1616,6 +1674,7 @@ const leaderboardSchema = z.object({
 		})
 	),
 	total: z.number().optional(),
+	money: moneyMetaSchema.optional(),
 	truncated: truncatedFlag
 })
 const dimensionRef = z.object({ key: z.string(), label: z.string() })
@@ -1634,6 +1693,7 @@ const pivotSchema = z.object({
 			grandTotal: z.number().optional()
 		})
 		.optional(),
+	money: moneyMetaSchema.optional(),
 	truncated: truncatedFlag
 })
 

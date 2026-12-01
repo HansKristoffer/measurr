@@ -2,6 +2,7 @@ export {
 	type AccessKey,
 	type Analytics,
 	type AnalyticsCache,
+	type AnalyticsCaps,
 	type AnalyticsContext,
 	type AnalyticsDataset,
 	type AnalyticsDatasetKey,
@@ -20,8 +21,11 @@ export {
 	type AnalyticsSource,
 	type AnalyticsStatementEvent,
 	type CacheEntry,
+	type CellPredicate,
+	type CurrencyScope,
 	createAnalytics,
 	type DatasetCatalogEntry,
+	type DatasetsWithRows,
 	type DimensionValueOption,
 	type ExplainedStatement,
 	type FieldKey,
@@ -29,6 +33,8 @@ export {
 	type ListValuesOptions,
 	type ListableDimensionKey,
 	type MeasureResolver,
+	mixedCurrency,
+	type ProjectedRows,
 	type QueryBatch,
 	type QueryOptions,
 	queryDefiner,
@@ -37,7 +43,13 @@ export {
 	type ResolverInput,
 	type ResolverOutput,
 	type RestrictedFieldKey,
+	type RowColumnKey,
+	type RowColumnsOf,
 	type RowScopeResult,
+	type RowsField,
+	type RowsOptions,
+	type RowsQueryInput,
+	type RowsResult,
 	type SourceExecuteOptions,
 	type StatementStats
 } from './analytics.js'
@@ -54,10 +66,14 @@ export {
 	renderStatement
 } from './compile.js'
 export {
+	type AggregateFn,
 	type AnyDataset,
 	type AnyDimension,
 	type AnyMeasure,
+	type AnyRowColumn,
+	type CurrencyMarker,
 	type Dataset,
+	type DatasetRows,
 	type DerivedMeasureHelpers,
 	type DimensionHelpers,
 	type DimensionLookup,
@@ -67,10 +83,19 @@ export {
 	type FormulaExpr,
 	type FormulaMeasure,
 	FormulaTerm,
+	type HasTenantColumn,
+	type MeasureResult,
 	type MeasureValue,
+	type MinorUnits,
+	type MoneyUnit,
 	measure,
 	type Ratio,
-	type ResolvedMeasure
+	type ResolvedMeasure,
+	type RowColumn,
+	type RowSortSpec,
+	type RowsMarker,
+	type TenantMarker,
+	rowColumn
 } from './dataset.js'
 export {
 	ArrayExpr,
@@ -83,6 +108,7 @@ export {
 	caseWhen,
 	coalesce,
 	type ColumnKey,
+	type ColumnMapping,
 	contains,
 	duration,
 	type DurationUnit,
@@ -103,6 +129,7 @@ export {
 	lower,
 	lt,
 	lte,
+	mapColumn,
 	minutesAgo,
 	ne,
 	not,
@@ -130,6 +157,7 @@ export type {
 } from './period.js'
 export { localDate } from './period.js'
 export {
+	allRows,
 	allTenants,
 	type NormalizedFilter,
 	type Tenant,
@@ -147,12 +175,32 @@ export {
 	type DatasetQuery,
 	type DatasetResult,
 	type DatasetTimeKey,
+	type DefaultQueryCaps,
+	type GroupingSetResult,
+	type NonManyToManyGroupableKey,
+	type QueryCaps,
 	type QueryResult,
 	type QueryRules,
 	type ResultFields,
 	type ResultGroupField,
 	type ResultMeasureField,
+	type ResultMeasureMoney,
 	type ResultOf,
 	type ResultPeriod,
-	type ResultWithoutTotals
+	type ResultWithoutTotals,
+	crossGroupingSets,
+	hierarchySets
 } from './query.js'
+export {
+	type AnyRollup,
+	type Rollup,
+	type RollupDimensionMappingFor,
+	type RollupEligibilityContext,
+	type RollupMeasureMappingFor,
+	type RollupSpec,
+	type RollupTimeGrain,
+	type RollupTimeSpec,
+	type RollupTimezoneResolver,
+	defineRollup,
+	withRollups
+} from './rollup.js'

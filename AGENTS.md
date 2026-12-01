@@ -2,9 +2,9 @@
 
 measurr is a small typed semantic layer, published to npm: datasets of measures and dimensions compiled to SQL for Postgres, ClickHouse and BigQuery, or evaluated over rows from an API, with chart shapes and dashboard metrics. The [README](README.md) is the user guide.
 
-## Consumers
+## Consumers & Stability
 
-Only our own apps install measurr. A breaking change is allowed when it is released as one: title the PR `feat!:`, also for a type-only break, and say in the body what an app must change. The apps are upgraded after the release.
+measurr follows strict semver (`1.0.0+`). A breaking change (runtime or type-only) must be titled `feat!:` (or carry a `BREAKING CHANGE:` footer) with migration notes in the PR body. Public exports across all 9 entrypoints are locked by `src/api-surface.test.ts`.
 
 ## Before a PR
 

@@ -11,15 +11,22 @@ import { SQL } from 'bun'
 import {
 	AnalyticsError,
 	AnalyticsResultSchema,
+	allRows,
 	allTenants,
 	caseWhen,
 	createAnalytics,
 	defineDataset,
+	defineRollup,
 	dimension,
 	eq,
 	gte,
+	hierarchySets,
+	mapColumn,
 	measure,
-	table
+	mixedCurrency,
+	rowColumn,
+	table,
+	withRollups
 } from './index.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
@@ -34,7 +41,7 @@ import { orderMetrics } from './fixtures/metrics.js'
 import { queryBatch } from './handler.js'
 import { createMetricRegistry } from './metrics.js'
 import { toTimeseries } from './shapes.js'
-import { assertDatasetContract } from './testing.js'
+import { assertDatasetContract, assertRollupParity } from './testing.js'
 
 const url = process.env.ANALYTICS_TEST_DATABASE_URL
 const NOW = new Date('2026-10-07T10:00:00Z')
@@ -806,5 +813,339 @@ describe.skipIf(!url)('postgres integration', () => {
 		)
 
 		expect(chunk).toMatchObject({ error: 'Access denied', done: true })
+	})
+
+	test('bounded groupingSets, money currency safety, rows drill-down, and declarative rollups on Postgres', async () => {
+		// 1. Bounded groupingSets on orders fixture (NULL region stays distinct from subtotals).
+		const gsResult = await analytics.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status', 'region'],
+				groupingSets: hierarchySets(['status', 'region']),
+				limit: 2,
+				compare: 'sameWeekdays',
+				period: { from: '2026-09-25', to: '2026-10-07' }
+			},
+			tenantA
+		)
+		expect(gsResult.groupingSets).toHaveLength(3)
+		expect(gsResult.groupingSets[0].rows.length).toBeLessThanOrEqual(2)
+		expect(gsResult.groupingSets[2].rows[0]?.orders).toBe(
+			gsResult.totals.orders
+		)
+		expect(gsResult.previous?.groupingSets).toHaveLength(3)
+
+		// 2. Seed a ledger + daily date rollup + hourly timestamp rollup for money, drill-down, and rollup parity.
+		await sql.unsafe(`
+			DROP TABLE IF EXISTS pg_ledger_hourly, pg_ledger_daily, pg_ledger;
+			CREATE TABLE pg_ledger (
+				"id" text PRIMARY KEY,
+				"tenantId" text NOT NULL,
+				"status" text,
+				"currency" text,
+				"amountMinor" integer NOT NULL,
+				"note" text,
+				"isTest" boolean NOT NULL DEFAULT false,
+				"createdAt" timestamptz NOT NULL
+			);
+			INSERT INTO pg_ledger ("id", "tenantId", "status", "currency", "amountMinor", "note", "isTest", "createdAt") VALUES
+				('l1', 'T1', 'paid', 'EUR', 1000, 'alpha', false, '2026-01-05T10:15:00Z'),
+				('l2', 'T1', 'paid', 'EUR', 2000, 'beta', false, '2026-01-05T10:45:00Z'),
+				('l3', 'T1', 'refunded', 'EUR', 500, NULL, false, '2026-01-20T14:00:00Z'),
+				('l4', 'T1', NULL, 'EUR', 800, 'gamma', false, '2026-02-10T09:00:00Z'),
+				('l5', 'T1', 'paid', 'EUR', 9999, 'test-row', true, '2026-01-05T10:20:00Z'),
+				('l6', 'T_MIX', 'paid', 'EUR', 1000, 'mix1', false, '2026-01-05T10:00:00Z'),
+				('l7', 'T_MIX', 'paid', 'DKK', 2500, 'mix2', false, '2026-01-06T10:00:00Z'),
+				('l8', 'T_NULL', 'paid', NULL, 400, 'nullcur', false, '2026-01-05T10:00:00Z');
+			CREATE TABLE pg_ledger_daily AS
+				SELECT
+					"tenantId",
+					("createdAt" AT TIME ZONE 'UTC')::date AS "bucketDate",
+					"status",
+					"currency",
+					"isTest",
+					COUNT(*)::integer AS "cnt",
+					SUM("amountMinor")::integer AS "amtSum",
+					MIN("amountMinor")::integer AS "amtMin",
+					MAX("amountMinor")::integer AS "amtMax"
+				FROM pg_ledger
+				GROUP BY 1, 2, 3, 4, 5;
+			CREATE TABLE pg_ledger_hourly AS
+				SELECT
+					"tenantId",
+					date_trunc('hour', "createdAt" AT TIME ZONE 'UTC') AT TIME ZONE 'UTC' AS "bucketHour",
+					"status",
+					"currency",
+					COUNT(*)::integer AS "cnt",
+					SUM("amountMinor")::integer AS "amtSum",
+					MIN("amountMinor")::integer AS "amtMin",
+					MAX("amountMinor")::integer AS "amtMax"
+				FROM pg_ledger
+				WHERE NOT "isTest"
+				GROUP BY 1, 2, 3, 4;
+		`)
+
+		try {
+			type Ledger = {
+				id: string
+				tenantId: string
+				status: 'paid' | 'refunded' | null
+				currency: string | null
+				amountMinor: number
+				note: string | null
+				isTest: boolean
+				createdAt: Date
+			}
+			type LedgerDaily = {
+				tenantId: string
+				bucketDate: string
+				status: 'paid' | 'refunded' | null
+				currency: string | null
+				isTest: boolean
+				cnt: number
+				amtSum: number
+				amtMin: number
+				amtMax: number
+			}
+			type LedgerHourly = {
+				tenantId: string
+				bucketHour: Date
+				status: 'paid' | 'refunded' | null
+				currency: string | null
+				cnt: number
+				amtSum: number
+				amtMin: number
+				amtMax: number
+			}
+
+			const l = table<Ledger>('pg_ledger')
+			const ld = table<LedgerDaily>('pg_ledger_daily')
+			const lh = table<LedgerHourly>('pg_ledger_hourly')
+
+			const baseLedger = defineDataset({
+				key: 'pg_ledger',
+				label: 'Ledger',
+				description: 'PG ledger.',
+				from: l,
+				tenantColumn: l.col('tenantId'),
+				currencyColumn: l.col('currency'),
+				scope: eq(l.col('isTest'), false),
+				time: { created: { column: l.col('createdAt'), label: 'Created' } },
+				measures: {
+					count: measure.count({ label: 'Count' }),
+					gross: measure.sum(l.col('amountMinor'), {
+						label: 'Gross',
+						money: { unit: 'minor' }
+					}),
+					eurGross: measure.sum(l.col('amountMinor'), {
+						label: 'EUR gross',
+						where: eq(l.col('currency'), 'EUR'),
+						money: { unit: 'minor' }
+					}),
+					avgAmt: measure.avg(l.col('amountMinor'), { label: 'Avg' })
+				},
+				dimensions: (d) => ({
+					status: d.enum(l.col('status'), {
+						label: 'Status',
+						labels: { paid: 'Paid', refunded: 'Refunded' },
+						empty: 'None'
+					}),
+					currency: d.relation({
+						label: 'Currency',
+						key: l.col('currency'),
+						name: l.col('currency')
+					}),
+					day: d.timeBucket('created', 'day'),
+					hour: d.timeBucket('created', 'hour')
+				}),
+				rows: {
+					key: l.col('id'),
+					columns: {
+						id: rowColumn(l.col('id'), { label: 'ID' }),
+						status: rowColumn(l.col('status'), { label: 'Status' }),
+						amountMinor: rowColumn(l.col('amountMinor'), {
+							label: 'Amount',
+							money: { unit: 'minor' }
+						}),
+						note: rowColumn(l.col('note'), { label: 'Note', searchable: true })
+					},
+					defaultSort: [{ by: 'id', direction: 'asc', nulls: 'last' }]
+				}
+			})
+
+			const dailyRu = defineRollup(baseLedger, {
+				key: 'daily_date',
+				from: ld,
+				tenantColumn: ld.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ld.col('bucketDate'),
+					columnType: 'date',
+					timezone: 'UTC'
+				},
+				preScoped: false,
+				dimensions: {
+					status: ld.col('status'),
+					currency: { key: ld.col('currency'), name: ld.col('currency') }
+				},
+				measures: {
+					count: ld.col('cnt'),
+					gross: ld.col('amtSum'),
+					avgAmt: { sum: ld.col('amtSum'), count: ld.col('cnt') }
+				},
+				columns: [
+					mapColumn(l.col('currency'), ld.col('currency')),
+					mapColumn(l.col('isTest'), ld.col('isTest'))
+				]
+			})
+
+			const hourlyRu = defineRollup(baseLedger, {
+				key: 'hourly_ts',
+				from: lh,
+				tenantColumn: lh.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'hour',
+					column: lh.col('bucketHour'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: {
+					status: lh.col('status'),
+					currency: { key: lh.col('currency'), name: lh.col('currency') }
+				},
+				measures: {
+					count: lh.col('cnt'),
+					gross: lh.col('amtSum'),
+					avgAmt: { sum: lh.col('amtSum'), count: lh.col('cnt') }
+				},
+				columns: [mapColumn(l.col('currency'), lh.col('currency'))]
+			})
+
+			const ledgerDs = withRollups(baseLedger, [hourlyRu, dailyRu])
+			const pgTzSource = {
+				dialect: postgresDialect({ timestamps: 'timestamptz' }),
+				execute: (stmt: { text: string; values: readonly unknown[] }) =>
+					sql.unsafe(stmt.text, stmt.values as unknown[])
+			}
+			const ledgerAnalytics = createAnalytics({
+				datasets: [ledgerDs],
+				sources: { db: pgTzSource },
+				tenant: (c: { tenantId: string }) => c.tenantId,
+				rowScope: () => allRows,
+				timezone: () => 'UTC',
+				now: () => new Date('2026-03-01T00:00:00Z')
+			})
+
+			// Money safety on real Postgres: mixed currency & NULL currency throw mixed_currency; filtered measure succeeds.
+			await expect(
+				ledgerAnalytics.query(
+					{
+						dataset: 'pg_ledger',
+						measures: ['gross'],
+						period: { from: '2026-01-01', to: '2026-01-31' }
+					},
+					{ tenantId: 'T_MIX' }
+				)
+			).rejects.toMatchObject({ code: 'mixed_currency' })
+
+			await expect(
+				ledgerAnalytics.query(
+					{
+						dataset: 'pg_ledger',
+						measures: ['gross'],
+						period: { from: '2026-01-01', to: '2026-01-31' }
+					},
+					{ tenantId: 'T_NULL' }
+				)
+			).rejects.toMatchObject({ code: 'mixed_currency' })
+
+			const eurOnly = await ledgerAnalytics.query(
+				{
+					dataset: 'pg_ledger',
+					measures: ['eurGross'],
+					period: { from: '2026-01-01', to: '2026-01-31' }
+				},
+				{ tenantId: 'T_MIX' }
+			)
+			expect(Number(eurOnly.totals.eurGross)).toBe(1000)
+
+			// Grouped by currency on mixed tenant nullifies totals and preserves per-row currency.
+			const groupedMix = await ledgerAnalytics.query(
+				{
+					dataset: 'pg_ledger',
+					measures: ['gross'],
+					groupBy: ['currency'],
+					period: { from: '2026-01-01', to: '2026-01-31' }
+				},
+				{ tenantId: 'T_MIX' }
+			)
+			expect(groupedMix.totals.gross).toBeNull()
+			expect(groupedMix.rows).toHaveLength(2)
+
+			// Drill-down analytics.rows on real Postgres: NULLS FIRST/LAST, OFFSET, search, and cell parity.
+			const nullsFirst = await ledgerAnalytics.rows(
+				{
+					dataset: 'pg_ledger',
+					period: { from: '2026-01-01', to: '2026-02-28' }
+				},
+				{ tenantId: 'T1' },
+				{
+					columns: ['id', 'note', 'amountMinor'],
+					sort: [{ by: 'note', direction: 'asc', nulls: 'first' }],
+					page: 1,
+					pageSize: 2,
+					includeTotal: true
+				}
+			)
+			expect(nullsFirst.rows[0]?.id).toBe('l3') // note is NULL
+			expect(nullsFirst.totalCount).toBe(4)
+			expect(nullsFirst.hasMore).toBe(true)
+
+			const page2 = await ledgerAnalytics.rows(
+				{
+					dataset: 'pg_ledger',
+					period: { from: '2026-01-01', to: '2026-02-28' }
+				},
+				{ tenantId: 'T1' },
+				{
+					columns: ['id', 'note', 'amountMinor'],
+					sort: [{ by: 'note', direction: 'asc', nulls: 'first' }],
+					page: 2,
+					pageSize: 2
+				}
+			)
+			expect(page2.rows).toHaveLength(2)
+			expect(page2.hasMore).toBe(false)
+
+			const nullStatusCell = await ledgerAnalytics.rows(
+				{
+					dataset: 'pg_ledger',
+					period: { from: '2026-01-01', to: '2026-02-28' }
+				},
+				{ tenantId: 'T1' },
+				{ cell: { status: null }, includeTotal: true }
+			)
+			expect(nullStatusCell.totalCount).toBe(1)
+			expect(nullStatusCell.rows[0]?.id).toBe('l4')
+
+			// Declarative rollup parity on real Postgres (both timestamp hourly and date daily!).
+			const parity = await assertRollupParity({
+				dataset: ledgerDs,
+				source: pgTzSource,
+				tenant: 'T1',
+				timezone: 'UTC',
+				period: { from: '2026-01-01', to: '2026-02-28' },
+				now: () => new Date('2026-03-01T00:00:00Z'),
+				currency: mixedCurrency
+			})
+			expect(parity.ok).toBe(true)
+		} finally {
+			await sql.unsafe(
+				'DROP TABLE IF EXISTS pg_ledger_hourly, pg_ledger_daily, pg_ledger;'
+			)
+		}
 	})
 })

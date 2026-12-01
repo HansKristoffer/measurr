@@ -34,8 +34,26 @@ export type SelectStatement = {
 	 * `GROUP BY GROUPING SETS (...)` with explicit expressions.
 	 */
 	readonly groupingSets?: readonly (readonly number[])[] | undefined
-	readonly orderBy: readonly { index: number; direction: 'asc' | 'desc' }[]
+	/**
+	 * Optional per-grouping-set row cap (used by explicit `groupingSets` queries so no single
+	 * set can pull unbounded rows from the database or starve sibling subtotal sets).
+	 */
+	readonly perGroupingSetLimit?:
+		| {
+				readonly limit: number
+				readonly orderBy: readonly {
+					index: number
+					direction: 'asc' | 'desc'
+				}[]
+		  }
+		| undefined
+	readonly orderBy: readonly {
+		index: number
+		direction: 'asc' | 'desc'
+		nulls?: 'first' | 'last' | undefined
+	}[]
 	readonly limit: number | null
+	readonly offset?: number | null | undefined
 	/** The moment the query runs; `minutesAgo` expressions count back from it. */
 	readonly now: Date
 	/** Optional SQL comment prepended before `SELECT` (sanitized against comment close sequences). */
@@ -88,6 +106,8 @@ export type SqlRenderer = {
 	readonly name: string
 	/** Whether to emit ClickHouse `FINAL` after `AS <alias>` for tables with `final: true`. */
 	readonly supportsFinal?: boolean | undefined
+	/** Whether to use `LIMIT n BY "__gid"` for `perGroupingSetLimit` instead of a window subquery. */
+	readonly limitByGroupingMask?: boolean | undefined
 	quote(identifier: string): string
 	/**
 	 * Registers a parameter and returns its placeholder and the value bound to it. `index` is
@@ -130,9 +150,19 @@ export type SqlRenderer = {
 		values: readonly string[]
 	): string
 	/** Bucket start key in `timezone`: `YYYY-MM-DDTHH:00` for hour, `YYYY-MM-DD` otherwise. */
-	timeBucket(unit: TimeBucketUnit, expr: string, timezone: string): string
+	timeBucket(
+		unit: TimeBucketUnit,
+		expr: string,
+		timezone: string,
+		dateOnly?: boolean
+	): string
 	/** An integer: ISO weekday 1-7 or hour 0-23 in `timezone`. */
-	timePart(part: TimePartName, expr: string, timezone: string): string
+	timePart(
+		part: TimePartName,
+		expr: string,
+		timezone: string,
+		dateOnly?: boolean
+	): string
 }
 
 export class CompileError extends Error {
@@ -209,6 +239,7 @@ class RenderContext {
 		)
 
 		let groupingClause: string | null = null
+		let hasGroupingMask = false
 		if (statement.groupingSets && statement.groupingSets.length > 0) {
 			const allGroupIndexes: number[] = []
 			const seen = new Set<number>()
@@ -226,6 +257,7 @@ class RenderContext {
 				}
 			}
 			if (allGroupIndexes.length > 0) {
+				hasGroupingMask = true
 				const grouped = allGroupIndexes.map(
 					(index) => renderedExprs[index] as string
 				)
@@ -245,13 +277,25 @@ class RenderContext {
 		}
 
 		const lines: string[] = []
-		if (statement.comment) {
-			const clean = statement.comment
-				.replaceAll('/*', '')
-				.replaceAll('*/', '')
-				.replace(/[\r\n]+/g, ' ')
-				.trim()
-			if (clean) lines.push(`/* ${clean} */`)
+		const commentLine = statement.comment
+			? (() => {
+					const clean = statement.comment
+						.replaceAll('/*', '')
+						.replaceAll('*/', '')
+						.replace(/[\r\n]+/g, ' ')
+						.trim()
+					return clean ? `/* ${clean} */` : null
+				})()
+			: null
+		if (
+			commentLine &&
+			!(
+				statement.perGroupingSetLimit &&
+				hasGroupingMask &&
+				!r.limitByGroupingMask
+			)
+		) {
+			lines.push(commentLine)
 		}
 		lines.push(
 			`SELECT ${select.join(', ')}`,
@@ -277,19 +321,82 @@ class RenderContext {
 			})
 			lines.push(`GROUP BY ${refs.join(', ')}`)
 		}
+		if (statement.perGroupingSetLimit && hasGroupingMask) {
+			const cap = Math.trunc(statement.perGroupingSetLimit.limit)
+			const orderItems = statement.perGroupingSetLimit.orderBy.map(
+				({ index, direction }) => {
+					const item = statement.select[index]
+					if (!item) {
+						throw new CompileError(
+							`ORDER BY refers to missing select item ${index}`
+						)
+					}
+					return {
+						alias: r.quote(item.alias),
+						dir: direction === 'asc' ? 'ASC' : 'DESC'
+					}
+				}
+			)
+			const gidCol = r.quote(GROUPING_MASK_ALIAS)
+			if (r.limitByGroupingMask) {
+				const orderSql = [
+					`${gidCol} ASC`,
+					...orderItems.map((o) => `${o.alias} ${o.dir}`)
+				].join(', ')
+				lines.push(`ORDER BY ${orderSql}`, `LIMIT ${cap} BY ${gidCol}`)
+				return { text: lines.join('\n'), values: this.values }
+			}
+			const innerSql = lines.join('\n')
+			const gsAlias = r.quote('_gs')
+			const limAlias = r.quote('_lim')
+			const rnCol = r.quote('__rn')
+			const partOrder =
+				orderItems.length > 0
+					? ` ORDER BY ${orderItems.map((o) => `${gsAlias}.${o.alias} ${o.dir}`).join(', ')}`
+					: ''
+			const outCols = [
+				`${limAlias}.${gidCol}`,
+				...statement.select.map((item) => `${limAlias}.${r.quote(item.alias)}`)
+			].join(', ')
+			const wrapped = [
+				...(commentLine ? [commentLine] : []),
+				`SELECT ${outCols}`,
+				`FROM (`,
+				`SELECT ${gsAlias}.*, row_number() OVER (PARTITION BY ${gsAlias}.${gidCol}${partOrder}) AS ${rnCol}`,
+				`FROM (`,
+				innerSql,
+				`) AS ${gsAlias}`,
+				`) AS ${limAlias}`,
+				`WHERE ${limAlias}.${rnCol} <= ${cap}`
+			].join('\n')
+			return { text: wrapped, values: this.values }
+		}
 		if (statement.orderBy.length > 0) {
-			const refs = statement.orderBy.map(({ index, direction }) => {
+			const refs = statement.orderBy.map(({ index, direction, nulls }) => {
 				const item = statement.select[index]
 				if (!item)
 					throw new CompileError(
 						`ORDER BY refers to missing select item ${index}`
 					)
-				return `${r.quote(item.alias)} ${direction === 'asc' ? 'ASC' : 'DESC'}`
+				const nullsSql =
+					nulls === 'first'
+						? ' NULLS FIRST'
+						: nulls === 'last'
+							? ' NULLS LAST'
+							: ''
+				return `${r.quote(item.alias)} ${direction === 'asc' ? 'ASC' : 'DESC'}${nullsSql}`
 			})
 			lines.push(`ORDER BY ${refs.join(', ')}`)
 		}
 		if (statement.limit !== null)
 			lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+		if (
+			statement.offset !== undefined &&
+			statement.offset !== null &&
+			statement.offset > 0
+		) {
+			lines.push(`OFFSET ${Math.trunc(statement.offset)}`)
+		}
 
 		return { text: lines.join('\n'), values: this.values }
 	}
@@ -479,9 +586,19 @@ class RenderContext {
 				return r.arrayOp(node.op, item, values)
 			}
 			case 'timeBucket':
-				return r.timeBucket(node.unit, this.expr(node.item), node.timezone)
+				return r.timeBucket(
+					node.unit,
+					this.expr(node.item),
+					node.timezone,
+					node.dateOnly
+				)
 			case 'timePart':
-				return r.timePart(node.part, this.expr(node.item), node.timezone)
+				return r.timePart(
+					node.part,
+					this.expr(node.item),
+					node.timezone,
+					node.dateOnly
+				)
 		}
 	}
 }

@@ -6,8 +6,8 @@ import {
 	orderMetrics,
 	type Role
 } from './fixtures/metrics.js'
-import { orderBook, orders } from './fixtures/orders.js'
-import { type Analytics, createAnalytics } from './index.js'
+import { type Order, orderBook, orders } from './fixtures/orders.js'
+import { type Analytics, createAnalytics, eq, table } from './index.js'
 import {
 	createMetricRegistry,
 	type MetricChunk,
@@ -479,16 +479,19 @@ describe('registry types', () => {
 			kind: 'timeseries',
 			description: '',
 			filterSchema: z.object({ revenue: z.boolean().optional() }),
-			query: ({ bucket, filters }) => ({
-				dataset: 'orders',
-				measures: filters.revenue ? ['orders', 'revenue'] : ['orders'],
-				groupBy: filters.revenue ? [bucket] : [bucket, 'status']
-			}),
+			query: ({ bucket, filters }) => {
+				const dim = bucket === 'hour' ? 'day' : bucket
+				return {
+					dataset: 'orders',
+					measures: filters.revenue ? ['orders', 'revenue'] : ['orders'],
+					groupBy: filters.revenue ? [dim] : [dim, 'status']
+				}
+			},
 			shape: (result, { bucket }) => {
 				// Neither list is literal, so nothing says which keys a row holds.
 				expectTypeOf(result.rows[0]?.orders).toEqualTypeOf<number | undefined>()
 				return presentTimeseries(result, {
-					bucket,
+					bucket: bucket === 'hour' ? 'day' : bucket,
 					measure: 'orders',
 					series: 'status'
 				})
@@ -581,11 +584,14 @@ describe('periods, resolve metrics and errors', () => {
 		query: ({ bucket }) => ({
 			dataset: 'orders',
 			measures: ['orders'],
-			groupBy: [bucket],
+			groupBy: [bucket === 'hour' ? 'day' : bucket],
 			limit: 2
 		}),
 		shape: (result, { bucket }) =>
-			presentTimeseries(result, { bucket, measure: 'orders' })
+			presentTimeseries(result, {
+				bucket: bucket === 'hour' ? 'day' : bucket,
+				measure: 'orders'
+			})
 	})
 
 	function setup(rows: Record<string, unknown>[] = [], groupedMs = 0) {
@@ -911,12 +917,15 @@ describe('what the registry decides for a metric query', () => {
 		query: ({ bucket }) => ({
 			dataset: 'orders',
 			measures: ['orders'],
-			groupBy: [bucket]
+			groupBy: [bucket === 'hour' ? 'day' : bucket]
 		}),
 		shape: (result, { bucket }) => {
 			// @ts-expect-error a grouped metric query has no totals unless it asks for them
 			void result.totals
-			return presentTimeseries(result, { bucket, measure: 'orders' })
+			return presentTimeseries(result, {
+				bucket: bucket === 'hour' ? 'day' : bucket,
+				measure: 'orders'
+			})
 		}
 	})
 	const split = defineMetric({
@@ -1293,5 +1302,58 @@ describe('resolve cache, includeExecution, compare previousYear and timeoutMs', 
 				{ timeoutMs: 15 }
 			)
 		).rejects.toMatchObject({ name: 'TimeoutError' })
+	})
+
+	test('refuses cached resolve metrics without rowScopeKey when analytics uses rowScope, and isolates cache with rowScopeKey', async () => {
+		const orderTable = table<Order>('orders')
+		const scopedAnalytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenantId: string; scope: string }) => c.tenantId,
+			rowScope: (_ds, c) => eq(orderTable.col('customerId'), c.scope)
+		})
+		const defineScoped = metricDefiner<typeof scopedAnalytics>()
+		const resolved = defineScoped({
+			key: 'custom.kpi',
+			kind: 'kpi',
+			description: 'Scoped resolved',
+			resolve: ({ ctx }) => ({ kind: 'kpi', value: ctx.scope === 'a' ? 1 : 2 })
+		})
+		const store = new Map<string, unknown>()
+		const cache = {
+			get: (k: string) => store.get(k),
+			set: (k: string, v: unknown) => {
+				store.set(k, v)
+			}
+		}
+
+		expect(() =>
+			createMetricRegistry({
+				analytics: scopedAnalytics,
+				metrics: [resolved] as const,
+				cache
+			})
+		).toThrow(/rowScopeKey/)
+
+		const registry = createMetricRegistry({
+			analytics: scopedAnalytics,
+			metrics: [resolved] as const,
+			cache,
+			rowScopeKey: (c) => c.scope
+		})
+		const a = await registry.one(
+			'custom.kpi',
+			{},
+			{ tenantId: 't1', scope: 'a' }
+		)
+		const b = await registry.one(
+			'custom.kpi',
+			{},
+			{ tenantId: 't1', scope: 'b' }
+		)
+		expect(a.current.value).toBe(1)
+		expect(b.current.value).toBe(2)
 	})
 })

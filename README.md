@@ -225,9 +225,22 @@ result.fields
 - `filters` skips falsy entries, so a filter can be conditional:
   `filters: [status && { dimension: 'status', op: 'in', values: [status] }]`. Also for app
   code only; the schema a model gets takes filters and nothing else.
-- `createAnalytics({ maxLimit })` raises the highest `limit` `query` accepts, for app code such
-  as a long time series (`analytics.maxLimit` reads it back). The schema `querySchema` builds
-  keeps 100.
+- `createAnalytics({ maxLimit, maxMeasures, maxGroupBy, maxPeriodDays })` customizes app-side
+  query bounds (`analytics.maxLimit` reads `maxLimit` back). Exact literal `maxMeasures` and
+  `maxGroupBy` caps are enforced at compile time too. The LLM schema built by `querySchema()`
+  keeps conservative defaults (4 measures, 2 groupBy, 100 limit, 731 days) and omits
+  `groupingSets`.
+- `compare` supports `'previousPeriod'`, `'previousYear'`, `'sameWeekdays'` (shifts back by
+  whole weeks to align weekdays), and `'previousYearSameWeekdays'` (shifts back 364 days).
+- `groupingSets` runs multiple rollups/breakdowns in one SQL `GROUP BY GROUPING SETS` scan with
+  per-set SQL row limits (`row_number() OVER (PARTITION BY "__gid" ...)` on Postgres,
+  `LIMIT n+1 BY "__gid"` on ClickHouse). Helpers `hierarchySets(['a', 'b'])` and
+  `crossGroupingSets([['a'], []], [['b'], []])` build typed grouping sets.
+- `rowScope(dataset, ctx)` injects a per-caller row predicate (for example site or team
+  permissions) into every query, lookup and drill-down. It is fail-closed: return `allRows`
+  explicitly for unrestricted callers; returning `null` or `undefined` rejects with
+  `AnalyticsError('missing_row_scope')` (`401`). Add `lookup.scopeColumns: [mapColumn(...)]` on
+  relation dimensions so lookups stay on the dimension table under `rowScope`.
 - `createAnalytics({ concurrency })` caps how many statements run at once on each source, so a
   large dashboard cannot take every pooled connection.
 - `signal` aborts a query: it rejects with the signal's reason, statements waiting for a slot
@@ -455,9 +468,15 @@ const paid = await metrics.one('orders.trend', { filters: { status: 'PAID' } }, 
   them. With week or month buckets the two periods can differ by a bucket: points pair from the
   end, and a previous point before the current period's first bucket is dropped.
 - `granularity` (hour to year, inferred from the period's days when omitted: day up to 31
-  days, week up to 90, else month) picks `run.bucket`: `day`, `week` or `month`; `hour` draws
-  days and `quarter` and `year` draw months, and the output's `granularity` says which. Name
-  time-bucket dimensions after them so `groupBy: [bucket]` works.
+  days, week up to 90, else month) picks `run.bucket`: `'hour' | 'day' | 'week' | 'month'`;
+  `hour` draws `'hour'` (DST-accurate in the caller's timezone) and `quarter` and `year` draw
+  `'month'`, and the output's `granularity` says which. Name time-bucket dimensions after them
+  so `groupBy: [bucket]` works; a daily-only dataset can fall back explicitly
+  (`bucket === 'hour' ? 'day' : bucket`).
+- When caching `resolve` metrics on an analytics instance that uses `rowScope`, pass
+  `rowScopeKey(ctx)` to `createMetricRegistry` (startup throws otherwise) so cached results
+  never leak across row scopes. Resolved currencies from `analytics.currency(ctx)` are hashed
+  into the resolve cache key automatically.
 - The metrics of a request that count the same rows without grouping are read in one statement
   (see [Shared statements](#shared-statements)): a row of counts, sums and shares over one
   dataset with the same filters costs one statement, with or without the previous period.
@@ -529,8 +548,9 @@ customer's rows.
 - Both take `{ signal }` as a fourth argument; aborting it rejects with the signal's reason.
 - Both read queries that count the same rows in one statement (see below).
 - `toHttpError(error)` maps an `AnalyticsError` to `{ status, code, message, data? }`:
-  `forbidden` is 403 `FORBIDDEN`, `missing_tenant` 401 `UNAUTHORIZED`, the rest 400
-  `BAD_REQUEST` with the code and details. The codes are the names oRPC and tRPC use:
+  `forbidden` is 403 `FORBIDDEN`, `missing_tenant` and `missing_row_scope` are 401
+  `UNAUTHORIZED`, and the rest (including `mixed_currency`) are 400 `BAD_REQUEST` with the code
+  and details. The codes are the names oRPC and tRPC use:
 
 ```ts
 try {
@@ -638,6 +658,100 @@ createAnalytics({
   by (the database limits the rows before the value exists), and `ratio` and `uses` cannot name
   one.
 - The contract kit leaves resolved measures out: they are app code, so test them with it.
+
+## Money and multi-currency safety
+
+Mark monetary measures with `money: { unit: 'minor' | 'major' }` (or `{ result: 'money', unit }`
+on `formula` and `resolved`). Minor-unit measures return a branded `MinorUnits | null` type so
+raw cents/øre cannot be formatted as major units by accident.
+
+- **Per-row currency (`currencyColumn`):** declare `currencyColumn` on `defineDataset`. For every
+  money measure, the engine verifies currency uniformity in SQL (catching mixed currencies,
+  `NULL` currencies, and cross-period currency changes in `compare` with
+  `AnalyticsError('mixed_currency')`), while filtered money measures check only their matching
+  rows and grouped multi-currency queries nullify mixed totals with a note.
+- **Per-caller currency (`currency` hook):** required at compile time and startup when a dataset
+  declares a `money` measure without `currencyColumn`. Return an ISO 4217 code, a list of codes,
+  or `mixedCurrency` (fail-closed: `null`/`undefined` are rejected).
+- **Presenters & formatting:** `presentKpi`, `presentTimeseries`, `presentDistribution`,
+  `presentLeaderboard`, `presentPivot` and `presentTable` attach structured `money` metadata
+  (`{ currency, minorUnits, unit }`) and scale minor units to major by default only when the
+  currency is uniform (pass `scale: 'minor'` to keep raw minor units). `minorUnitsOf`,
+  `formatMoney` and `createAnalytics({ minorUnits })` handle ISO 4217 exponents (0, 2, 3) and
+  custom overrides.
+
+## Drill-down rows (`analytics.rows`)
+
+Declare `rows: { key, columns, defaultSort? }` on a dataset using `rowColumn(expr, options)` to
+let users click any aggregate cell and inspect the underlying records:
+
+```ts
+const page = await analytics.rows(
+	{ dataset: 'orders', period: { from: '2026-01-01', to: '2026-01-31' } },
+	ctx,
+	{
+		cell: { status: 'PAID', day: '2026-01-15' },
+		measure: 'paidGross',
+		columns: ['id', 'reference', 'amountMinor'],
+		search: 'acme',
+		sort: [{ by: 'amountMinor', direction: 'desc', nulls: 'last' }],
+		page: 1,
+		pageSize: 50,
+		includeTotal: true
+	}
+)
+```
+
+- Always queries the base table (`dataset.from`), applying tenant, `dataset.scope`, `rowScope`,
+  period, filters, `cell`, optional SQL `measure` predicate, and authorized-only `search`
+  (`searchable: true` is restricted to string columns).
+- Appends `rows.key ASC` as a deterministic tiebreaker, emits explicit `NULLS FIRST`/`NULLS LAST`
+  across Postgres and ClickHouse, enforces `authorizeField` on columns, `sort.by`, `cell`,
+  `measure` and `search`, caps paging via `maxRowsPageSize` (default `500`) and `maxRowsOffset`
+  (default `50_000`), and stays excluded from LLM `querySchema()`.
+
+## Declarative rollups
+
+Attach pre-aggregated summary tables to a dataset without changing any caller queries:
+
+```ts
+import { defineRollup, mapColumn, withRollups } from 'measurr'
+
+const dailyRollup = defineRollup(orders, {
+	key: 'daily',
+	from: ordersDaily,
+	tenantColumn: ordersDaily.col('tenantId'),
+	time: {
+		field: 'created',
+		grain: 'day',
+		column: ordersDaily.col('bucketDate'),
+		columnType: 'date', // 'timestamp' (default) or local 'date'
+		timezone: 'UTC' // or async (tenantId) => ianaZone
+	},
+	preScoped: true, // false rewrites and re-applies dataset.scope via `columns`
+	dimensions: { status: ordersDaily.col('status') },
+	measures: {
+		orders: ordersDaily.col('orderCount'),
+		revenue: ordersDaily.col('revenueSum'),
+		averageAmount: { sum: ordersDaily.col('revenueSum'), count: ordersDaily.col('orderCount') }
+	},
+	columns: [mapColumn(order.col('currency'), ordersDaily.col('currency'))]
+})
+
+export const ordersWithRollups = withRollups(orders, [dailyRollup])
+```
+
+- **Fail-closed routing:** a rollup is used only when every requested leaf measure and
+  grouped/filtered dimension is mapped, `period`, `previous` and all time filters align to the
+  rollup grain in the rollup timezone, timezones are provably sound (exact match, or hourly
+  timestamp rollups with whole-hour offsets in both zones over `period` and `previous`),
+  `rowScope` / unscoped `dataset.scope` / `currencyColumn` rewrite cleanly, no `minutesAgo` or
+  `exists` appears, and optional async `eligible` returns `true`.
+- Ranked by highest `priority` (default `0`), then coarsest grain (`month > week > day > hour`),
+  then fewest mapped dimensions. `onQuery` and `explainBatch` report `rollup`, and `BatchPlanner`
+  partitions rollup statements separately from base-table statements.
+- Verify rollups against base tables with `assertRollupParity` (also run automatically by
+  `assertDatasetContract` when rollups are attached).
 
 ## Tenants and platform admins
 
@@ -959,6 +1073,34 @@ const main: AnalyticsSource = {
 	dialect: postgresDialect({ timestamps: 'utc' }),
 	execute: ({ text, values }) => analyticsDb.$queryRawUnsafe(text, ...values)
 }
+```
+
+**Zero-dependency `pg` / Kysely read-only source:** pass any `Pool` or Kysely `CompiledQuery`
+executor directly inside a read-only transaction with `statement_timeout` (no extra package
+needed):
+
+```ts
+import type { Pool } from 'pg'
+import { postgresDialect } from 'measurr/postgres'
+
+const pgSource = (pool: Pool, timeoutMs = 5_000): AnalyticsSource => ({
+	dialect: postgresDialect(),
+	execute: async ({ text, values }, { signal } = {}) => {
+		const client = await pool.connect()
+		try {
+			await client.query('BEGIN READ ONLY')
+			await client.query(`SET LOCAL statement_timeout = ${Math.trunc(timeoutMs)}`)
+			const res = await client.query(text, [...values])
+			await client.query('COMMIT')
+			return res.rows
+		} catch (error) {
+			await client.query('ROLLBACK').catch(() => {})
+			throw error
+		} finally {
+			client.release()
+		}
+	}
+})
 ```
 
 **`measurr/prisma`** `prismaSource(prisma, options?)` is the first of those as one call: a
@@ -1312,30 +1454,32 @@ await assertMetricContract({ registry: metrics, ctx: seededOwner })
 
 ## Stable API
 
-Kept stable for publishing: `createAnalytics` and its options (with `authorize`,
-`authorizeField` and `cache`), `allTenants`, `analytics.query`, `explain`, `querySchema`,
-`querySchemaFor`, `resultSchema`, `listDatasets`; `AnalyticsResultSchema`, `analyticsToolGuidance`,
-`AnalyticsQueryEvent`; `defineDataset` (with `defaultPeriod` and `tenantColumn: null`),
-`measure.*` and `dimension.*` (with `access`), `table` / `Table`, the expression builders; the
-`Dialect`, `SqlRenderer` and `AnalyticsSource` contracts; `measure.resolved` with the
-`resolvers` option (`MeasureResolver`, `ResolverInput`, `ResolverOutput`); `postgresDialect`,
-`clickhouseDialect` and `toQueryParams`,
-`checkDatasetContract` / `assertDatasetContract`, `analytics.period` and `analytics.scope`,
-the query options (`totals`, `signal`) and the `maxLimit` and `concurrency` options, result
-`fields`, dimension `lookup`; `measurr/shapes` (`toKpi`, `toTimeseries`,
-`toDistribution`, `toPivot`, `toLeaderboard`) and `measurr/handler` (`queryBatch`,
-`streamBatch`, `toHttpError`); and the types `AnalyticsQuery`, `AnalyticsResult`,
-`QueryRules`, `ResultPeriod`, `PeriodInput`, `Tenant`, `TenantId`, `AccessKey`, `AnalyticsCache`, `FieldKey`,
-`Ratio`, `AnalyticsError` codes and their details (`isAnalyticsError`). `ExprNode` and
-`SelectStatement` are exported for dialect authors and may grow new node kinds. The
-presenters and wire outputs in `measurr/shapes`, `measurr/metrics` (with `resolve` metrics and
-the output schemas), `checkMetricContract` / `assertMetricContract` and `analytics.timezone`
-are new and may still change before they join this list, and so are `analytics.batch()`,
-the `batch` query option, `measurr/rows` (`rowSource`, `memorySource`), `measurr/bigquery`
-(`bigqueryDialect`, `bigquerySource`, `toQueryParams`), `onStatement` and `StatementStats`,
-`partitionDate` and `lookupPeriod`, the `SqlRenderer` `groupingMask` and `{ literal }`
-parameters, `defineQuery` /
-`queryDefiner`, timeless datasets (`time: null`) and the expression methods.
+measurr follows strict semver (`1.0.0+`). Public exports across all ten package entrypoints
+(`measurr`, `measurr/postgres`, `measurr/clickhouse`, `measurr/bigquery`, `measurr/prisma`,
+`measurr/shapes`, `measurr/handler`, `measurr/metrics`, `measurr/rows`, and `measurr/testing`)
+are locked by `src/api-surface.test.ts`, including:
+
+- Core engine: `createAnalytics` (with `authorize`, `authorizeField`, `rowScope` / `allRows`,
+  `currency` / `mixedCurrency` / `minorUnits`, `cache`, `resolvers`, `maxLimit`, `maxMeasures`,
+  `maxGroupBy`, `maxPeriodDays`, `maxRowsPageSize`, `maxRowsOffset`, `concurrency`, `onQuery`,
+  `onStatement` / `StatementStats`), `analytics.query`, `analytics.rows`, `explain`,
+  `explainBatch`, `explainRows`, `querySchema`, `querySchemaFor`, `resultSchema`, `listDatasets`,
+  `listValues`, `period`, `scope`, `timezone`, `rowScope`, `currency`, `batch`, `defineQuery` /
+  `queryDefiner`.
+- Definitions & rollups: `defineDataset` (with `partitionDate` and `lookupPeriod`), `measure.*`,
+  `dimension.*`, `rowColumn`, `defineRollup`, `withRollups`, `table` / `Table`, typed expression
+  builders (including `mapColumn`), `hierarchySets`, `crossGroupingSets`, `allTenants`, `allRows`,
+  `mixedCurrency`, `MinorUnits`, `Ratio`.
+- Dialects, sources & handlers: `postgresDialect`, `clickhouseDialect` / `toQueryParams`,
+  `bigqueryDialect` / `bigquerySource`, `prismaSource` / `assertPrismaSchema` / `prismaTables`,
+  `rowSource` / `memorySource`, `queryBatch`, `streamBatch`, `toHttpError`.
+- Shapes, metrics & testing: `to*` / `present*` / `formatMoney` / `minorUnitsOf` / `pickRenderer`,
+  `createMetricRegistry` / `metricDefiner` / `MetricOutputSchema`, `checkDatasetContract` /
+  `assertDatasetContract`, `checkRollupParity` / `assertRollupParity`, `checkMetricContract` /
+  `assertMetricContract`.
+
+Low-level compiler AST types (`ExprNode`, `SelectStatement`) are exported for dialect authors
+and may grow new node kinds in minor releases.
 
 ## Install
 

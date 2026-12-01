@@ -8,13 +8,20 @@ import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import {
 	type AnalyticsSource,
 	type CompiledStatement,
+	allRows,
 	createAnalytics,
 	defineDataset,
+	defineRollup,
 	dimension,
 	eq,
+	hierarchySets,
+	mapColumn,
 	measure,
+	mixedCurrency,
 	type ResultPeriod,
-	table
+	rowColumn,
+	table,
+	withRollups
 } from './index.js'
 import { clickhouseDialect, toQueryParams } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
@@ -22,7 +29,7 @@ import { orders } from './fixtures/orders.js'
 import { sprays } from './fixtures/sprays.js'
 import { queryBatch } from './handler.js'
 import { memorySource } from './rows.js'
-import { assertDatasetContract } from './testing.js'
+import { assertDatasetContract, assertRollupParity } from './testing.js'
 
 const NOW = new Date('2026-10-07T10:00:00Z')
 
@@ -544,5 +551,279 @@ describe.skipIf(!url)('clickhouse integration', () => {
 			tenant: 'A',
 			now: () => NOW
 		})
+	})
+
+	test('bounded groupingSets, money currency safety, rows drill-down, and declarative rollups on ClickHouse', async () => {
+		// 1. Bounded groupingSets with LIMIT n+1 BY `__gid` on ClickHouse
+		const gsResult = await analytics.query(
+			{
+				dataset: 'sprays',
+				measures: ['sprays', 'reports'],
+				groupBy: ['placement', 'day'],
+				groupingSets: hierarchySets(['placement', 'day']),
+				limit: 2,
+				period: { from: '2026-09-20', to: '2026-10-07' }
+			},
+			tenantA
+		)
+		expect(gsResult.groupingSets).toHaveLength(3)
+		expect(gsResult.groupingSets[0].rows.length).toBeLessThanOrEqual(2)
+		expect(gsResult.groupingSets[2].rows[0]?.sprays).toBe(
+			gsResult.totals.sprays
+		)
+
+		// 2. Seed ClickHouse ledger + daily Date rollup + hourly DateTime rollup
+		await send('DROP TABLE IF EXISTS ch_ledger')
+		await send('DROP TABLE IF EXISTS ch_ledger_daily')
+		await send('DROP TABLE IF EXISTS ch_ledger_hourly')
+		await send(`CREATE TABLE ch_ledger (
+			id String,
+			tenantId String,
+			status Nullable(String),
+			currency Nullable(String),
+			amountMinor Int64,
+			note Nullable(String),
+			createdAt DateTime
+		) ENGINE = MergeTree ORDER BY (tenantId, createdAt, id)`)
+		await send(`INSERT INTO ch_ledger VALUES
+			('c1', 'T1', 'paid', 'EUR', 1000, 'alpha', '2026-01-05 10:15:00'),
+			('c2', 'T1', 'paid', 'EUR', 2000, 'beta', '2026-01-05 10:45:00'),
+			('c3', 'T1', 'refunded', 'EUR', 500, NULL, '2026-01-20 14:00:00'),
+			('c4', 'T1', NULL, 'EUR', 800, 'gamma', '2026-02-10 09:00:00'),
+			('c5', 'T_MIX', 'paid', 'EUR', 1000, 'm1', '2026-01-05 10:00:00'),
+			('c6', 'T_MIX', 'paid', 'DKK', 2500, 'm2', '2026-01-06 10:00:00'),
+			('c7', 'T_NULL', 'paid', NULL, 400, 'n1', '2026-01-05 10:00:00')`)
+		await send(`CREATE TABLE ch_ledger_daily ENGINE = MergeTree ORDER BY (tenantId, bucketDate) AS
+			SELECT
+				tenantId,
+				toDate(createdAt) AS bucketDate,
+				status,
+				currency,
+				toInt64(count()) AS cnt,
+				toInt64(sum(amountMinor)) AS amtSum
+			FROM ch_ledger
+			GROUP BY tenantId, bucketDate, status, currency`)
+		await send(`CREATE TABLE ch_ledger_hourly ENGINE = MergeTree ORDER BY (tenantId, bucketHour) AS
+			SELECT
+				tenantId,
+				toStartOfHour(createdAt) AS bucketHour,
+				status,
+				currency,
+				toInt64(count()) AS cnt,
+				toInt64(sum(amountMinor)) AS amtSum
+			FROM ch_ledger
+			GROUP BY tenantId, bucketHour, status, currency`)
+
+		try {
+			type ChLedger = {
+				id: string
+				tenantId: string
+				status: 'paid' | 'refunded' | null
+				currency: string | null
+				amountMinor: number
+				note: string | null
+				createdAt: Date
+			}
+			type ChDaily = {
+				tenantId: string
+				bucketDate: string
+				status: 'paid' | 'refunded' | null
+				currency: string | null
+				cnt: number
+				amtSum: number
+			}
+			type ChHourly = {
+				tenantId: string
+				bucketHour: Date
+				status: 'paid' | 'refunded' | null
+				currency: string | null
+				cnt: number
+				amtSum: number
+			}
+
+			const l = table<ChLedger>('ch_ledger')
+			const ld = table<ChDaily>('ch_ledger_daily')
+			const lh = table<ChHourly>('ch_ledger_hourly')
+
+			const baseCh = defineDataset({
+				key: 'ch_ledger',
+				label: 'CH Ledger',
+				description: 'ClickHouse ledger.',
+				from: l,
+				tenantColumn: l.col('tenantId'),
+				currencyColumn: l.col('currency'),
+				time: { created: { column: l.col('createdAt'), label: 'Created' } },
+				measures: {
+					count: measure.count({ label: 'Count' }),
+					gross: measure.sum(l.col('amountMinor'), {
+						label: 'Gross',
+						money: { unit: 'minor' }
+					}),
+					eurGross: measure.sum(l.col('amountMinor'), {
+						label: 'EUR gross',
+						where: eq(l.col('currency'), 'EUR'),
+						money: { unit: 'minor' }
+					}),
+					avgAmt: measure.avg(l.col('amountMinor'), { label: 'Avg' })
+				},
+				dimensions: (d) => ({
+					status: d.enum(l.col('status'), {
+						label: 'Status',
+						labels: { paid: 'Paid', refunded: 'Refunded' },
+						empty: 'None'
+					}),
+					day: d.timeBucket('created', 'day'),
+					hour: d.timeBucket('created', 'hour')
+				}),
+				rows: {
+					key: l.col('id'),
+					columns: {
+						id: rowColumn(l.col('id'), { label: 'ID' }),
+						status: rowColumn(l.col('status'), { label: 'Status' }),
+						amountMinor: rowColumn(l.col('amountMinor'), {
+							label: 'Amount',
+							money: { unit: 'minor' }
+						}),
+						note: rowColumn(l.col('note'), { label: 'Note', searchable: true })
+					},
+					defaultSort: [{ by: 'id', direction: 'asc', nulls: 'last' }]
+				}
+			})
+
+			const dailyRu = defineRollup(baseCh, {
+				key: 'ch_daily',
+				from: ld,
+				tenantColumn: ld.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ld.col('bucketDate'),
+					columnType: 'date',
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: { status: ld.col('status') },
+				measures: {
+					count: ld.col('cnt'),
+					gross: ld.col('amtSum'),
+					avgAmt: { sum: ld.col('amtSum'), count: ld.col('cnt') }
+				},
+				columns: [mapColumn(l.col('currency'), ld.col('currency'))]
+			})
+
+			const hourlyRu = defineRollup(baseCh, {
+				key: 'ch_hourly',
+				from: lh,
+				tenantColumn: lh.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'hour',
+					column: lh.col('bucketHour'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: { status: lh.col('status') },
+				measures: {
+					count: lh.col('cnt'),
+					gross: lh.col('amtSum'),
+					avgAmt: { sum: lh.col('amtSum'), count: lh.col('cnt') }
+				},
+				columns: [mapColumn(l.col('currency'), lh.col('currency'))]
+			})
+
+			const chDs = withRollups(baseCh, [hourlyRu, dailyRu])
+			const chAnalytics = createAnalytics({
+				datasets: [chDs],
+				sources: { db: source },
+				tenant: (c: { tenantId: string }) => c.tenantId,
+				rowScope: () => allRows,
+				timezone: () => 'UTC',
+				now: () => new Date('2026-03-01T00:00:00Z')
+			})
+
+			// Money safety on real ClickHouse
+			await expect(
+				chAnalytics.query(
+					{
+						dataset: 'ch_ledger',
+						measures: ['gross'],
+						period: { from: '2026-01-01', to: '2026-01-31' }
+					},
+					{ tenantId: 'T_MIX' }
+				)
+			).rejects.toMatchObject({ code: 'mixed_currency' })
+
+			await expect(
+				chAnalytics.query(
+					{
+						dataset: 'ch_ledger',
+						measures: ['gross'],
+						period: { from: '2026-01-01', to: '2026-01-31' }
+					},
+					{ tenantId: 'T_NULL' }
+				)
+			).rejects.toMatchObject({ code: 'mixed_currency' })
+
+			const eurOnly = await chAnalytics.query(
+				{
+					dataset: 'ch_ledger',
+					measures: ['eurGross'],
+					period: { from: '2026-01-01', to: '2026-01-31' }
+				},
+				{ tenantId: 'T_MIX' }
+			)
+			expect(Number(eurOnly.totals.eurGross)).toBe(1000)
+
+			// Drill-down analytics.rows on real ClickHouse: NULLS FIRST, OFFSET, cell parity
+			const nullsFirst = await chAnalytics.rows(
+				{
+					dataset: 'ch_ledger',
+					period: { from: '2026-01-01', to: '2026-02-28' }
+				},
+				{ tenantId: 'T1' },
+				{
+					columns: ['id', 'note', 'amountMinor'],
+					sort: [{ by: 'note', direction: 'asc', nulls: 'first' }],
+					page: 1,
+					pageSize: 2,
+					includeTotal: true
+				}
+			)
+			expect(nullsFirst.rows[0]?.id).toBe('c3')
+			expect(nullsFirst.totalCount).toBe(4)
+			expect(nullsFirst.hasMore).toBe(true)
+
+			const page2 = await chAnalytics.rows(
+				{
+					dataset: 'ch_ledger',
+					period: { from: '2026-01-01', to: '2026-02-28' }
+				},
+				{ tenantId: 'T1' },
+				{
+					columns: ['id', 'note', 'amountMinor'],
+					sort: [{ by: 'note', direction: 'asc', nulls: 'first' }],
+					page: 2,
+					pageSize: 2
+				}
+			)
+			expect(page2.rows).toHaveLength(2)
+			expect(page2.hasMore).toBe(false)
+
+			// Rollup parity on real ClickHouse (Date daily + DateTime hourly!)
+			const parity = await assertRollupParity({
+				dataset: chDs,
+				source,
+				tenant: 'T1',
+				timezone: 'UTC',
+				period: { from: '2026-01-01', to: '2026-02-28' },
+				now: () => new Date('2026-03-01T00:00:00Z'),
+				currency: mixedCurrency
+			})
+			expect(parity.ok).toBe(true)
+		} finally {
+			await send('DROP TABLE IF EXISTS ch_ledger')
+			await send('DROP TABLE IF EXISTS ch_ledger_daily')
+			await send('DROP TABLE IF EXISTS ch_ledger_hourly')
+		}
 	})
 })
