@@ -10,12 +10,21 @@ import type {
 	AnyMeasure,
 	FormulaExpr
 } from './dataset.js'
-import { type ExprNode, type ParamValue, someNode } from './expr.js'
 import {
+	type ExprNode,
+	type ParamValue,
+	buildColumnMap,
+	rewriteColumnNodes,
+	someNode
+} from './expr.js'
+import {
+	type IsoDate,
 	type PeriodInput,
 	type ResolvedPeriod,
+	addDays,
+	bucketCount,
 	bucketFilterBound,
-	bucketStarts
+	localDate
 } from './period.js'
 import { type ComparisonMode, DEFAULT_LIMIT } from './query.js'
 
@@ -24,6 +33,7 @@ export type NormalizedQuery = {
 	dataset: string
 	measures: string[]
 	groupBy: string[]
+	groupingSets: string[][] | null
 	filters: NormalizedFilter[]
 	period: PeriodInput
 	time: string
@@ -55,6 +65,7 @@ export type ParsedQuery = {
 	dataset: string
 	measures: readonly string[]
 	groupBy?: readonly string[] | undefined
+	groupingSets?: readonly (readonly string[])[] | undefined
 	filters?: readonly NormalizedFilter[] | undefined
 	period?: PeriodInput | undefined
 	time?: string | undefined
@@ -82,6 +93,9 @@ export function normalizeQuery(
 		measures: [...new Set(parsed.measures)],
 		// Order matters: the first grouped dimension leads the rows.
 		groupBy: [...new Set(parsed.groupBy ?? [])],
+		groupingSets: parsed.groupingSets
+			? parsed.groupingSets.map((set) => [...new Set(set)])
+			: null,
 		filters,
 		period: parsed.period ?? dataset.defaultPeriod,
 		time: parsed.time ?? dataset.defaultTime ?? '',
@@ -100,6 +114,12 @@ export function normalizeQuery(
  * symbol, so no query input (JSON, a model's tool call) can ever carry it.
  */
 export const allTenants: unique symbol = Symbol('measurr.allTenants')
+
+/**
+ * What `rowScope(dataset, ctx)` returns when a caller has no row-level restriction beyond
+ * `tenant(ctx)` and `dataset.scope`. It is a symbol so a missing/undefined branch fails closed.
+ */
+export const allRows: unique symbol = Symbol('measurr.allRows')
 
 export type TenantId = string | number
 
@@ -147,8 +167,9 @@ export function measureNode(dataset: AnyDataset, key: string): ExprNode {
 
 	switch (entry.kind) {
 		case 'aggregate':
-			return entry.node
+			return entry.rollupNode ?? entry.node
 		case 'share': {
+			if (entry.rollupNode) return entry.rollupNode
 			const numeratorWhere = entry.denominator
 				? and([entry.numerator, entry.denominator])
 				: entry.numerator
@@ -313,7 +334,7 @@ export function maxPossibleGroups(
 				// `bucketStarts(...).length` buckets can appear (no extra NULL bucket).
 				bound =
 					period && (!queryTime || dim.time === queryTime)
-						? bucketStarts(period.from, period.to, dim.unit).length
+						? bucketCount(period.from, period.to, dim.unit, period.timezone)
 						: Number.POSITIVE_INFINITY
 				break
 			default:
@@ -414,6 +435,26 @@ export function rollupRawTotals(
 			}
 			totals[alias] = best
 		}
+		if (dataset.currencyColumn && entry.result === 'money') {
+			const minAlias = columnAlias.currencyMin(key)
+			const maxAlias = columnAlias.currencyMax(key)
+			let minCur: string | null = null
+			let maxCur: string | null = null
+			for (let i = 0; i < rawRows.length; i++) {
+				const rawMin = rawRows[i]?.[minAlias]
+				if (rawMin !== null && rawMin !== undefined) {
+					const s = String(rawMin)
+					if (minCur === null || s < minCur) minCur = s
+				}
+				const rawMax = rawRows[i]?.[maxAlias]
+				if (rawMax !== null && rawMax !== undefined) {
+					const s = String(rawMax)
+					if (maxCur === null || s > maxCur) maxCur = s
+				}
+			}
+			totals[minAlias] = minCur
+			totals[maxAlias] = maxCur
+		}
 	}
 	return totals
 }
@@ -451,6 +492,7 @@ export function dimensionNodes(
 				throw new Error(
 					`Dataset ${dataset.key} has no time field ${entry.time}`
 				)
+			const dateOnly = field.columnType === 'date'
 			return {
 				key:
 					entry.kind === 'timeBucket'
@@ -458,13 +500,15 @@ export function dimensionNodes(
 								kind: 'timeBucket',
 								unit: entry.unit,
 								item: field.column,
-								timezone
+								timezone,
+								...(dateOnly && { dateOnly: true })
 							}
 						: {
 								kind: 'timePart',
 								part: entry.part,
 								item: field.column,
-								timezone
+								timezone,
+								...(dateOnly && { dateOnly: true })
 							},
 				label: null,
 				virtualJoin: null
@@ -492,7 +536,13 @@ function tenantWhere(
 export function baseWhere(
 	dataset: AnyDataset,
 	tenant: Tenant,
-	period: { time: string; start: Date; end: Date } | null,
+	period: {
+		time: string
+		start: Date
+		end: Date
+		from?: IsoDate | undefined
+		to?: IsoDate | undefined
+	} | null,
 	rowScope?: ExprNode | null | undefined
 ): ExprNode[] {
 	const where: ExprNode[] = []
@@ -512,15 +562,37 @@ export function baseWhere(
 		const field = dataset.time[period.time]
 		if (!field)
 			throw new Error(`Dataset ${dataset.key} has no time field ${period.time}`)
-		where.push(
-			{
-				kind: 'compare',
-				op: '>=',
-				left: field.column,
-				right: param(period.start)
-			},
-			{ kind: 'compare', op: '<', left: field.column, right: param(period.end) }
-		)
+		if (field.columnType === 'date' && period.from && period.to) {
+			where.push(
+				{
+					kind: 'compare',
+					op: '>=',
+					left: field.column,
+					right: param(period.from)
+				},
+				{
+					kind: 'compare',
+					op: '<',
+					left: field.column,
+					right: param(addDays(period.to, 1))
+				}
+			)
+		} else {
+			where.push(
+				{
+					kind: 'compare',
+					op: '>=',
+					left: field.column,
+					right: param(period.start)
+				},
+				{
+					kind: 'compare',
+					op: '<',
+					left: field.column,
+					right: param(period.end)
+				}
+			)
+		}
 	}
 
 	return where
@@ -611,6 +683,10 @@ export function filterNode(
 		if (!field) {
 			throw new Error(`Dataset ${dataset.key} has no time field ${entry.time}`)
 		}
+		const boundParam = (at: Date) =>
+			field.columnType === 'date'
+				? param(localDate(at, context.timezone))
+				: param(at)
 		if (filter.op === 'between') {
 			const bounds: ExprNode[] = []
 			if (filter.from !== undefined) {
@@ -624,7 +700,7 @@ export function filterNode(
 					kind: 'compare',
 					op: lower.op,
 					left: field.column,
-					right: param(lower.at)
+					right: boundParam(lower.at)
 				})
 			}
 			if (filter.to !== undefined) {
@@ -638,7 +714,7 @@ export function filterNode(
 					kind: 'compare',
 					op: upper.op,
 					left: field.column,
-					right: param(upper.at)
+					right: boundParam(upper.at)
 				})
 			}
 			if (bounds.length === 0) {
@@ -664,7 +740,7 @@ export function filterNode(
 			kind: 'compare',
 			op: bound.op,
 			left: field.column,
-			right: param(bound.at)
+			right: boundParam(bound.at)
 		}
 	}
 
@@ -756,7 +832,68 @@ export const columnAlias = {
 	/** A measure over the previous period, in a statement that counts both periods. */
 	previousMeasure: (key: string) => `p_${key}`,
 	groupKey: (key: string) => `g_${key}`,
-	groupLabel: (key: string) => `g_${key}__label`
+	groupLabel: (key: string) => `g_${key}__label`,
+	currencyMin: (key: string) => `__cur_min_${key}`,
+	currencyMax: (key: string) => `__cur_max_${key}`,
+	prevCurrencyMin: (key: string) => `__pcur_min_${key}`,
+	prevCurrencyMax: (key: string) => `__pcur_max_${key}`
+}
+
+/** Leaf aggregate measures with `result === 'money'` referenced (directly or via ratio/formula/resolved) by `keys`. */
+export function moneyLeafMeasures(
+	dataset: AnyDataset,
+	keys: readonly string[]
+): string[] {
+	return sqlMeasures(dataset, keys, undefined, true).filter((key) => {
+		const entry = dataset.measures[key]
+		return entry?.kind === 'aggregate' && entry.result === 'money'
+	})
+}
+
+/**
+ * Hidden `min`/`max(coalesce(toText(currencyColumn), ''))` projections per leaf money measure
+ * (respecting each measure's own `where` plus optional `extraWhere`). Catches mixed currencies
+ * and NULL/empty currency rows in one pass without extra SQL statements.
+ */
+export function currencySelectItems(
+	dataset: AnyDataset,
+	keys: readonly string[],
+	options?: {
+		extraWhere?: ExprNode | null | undefined
+		previous?: boolean | undefined
+	}
+): SelectItem[] {
+	if (!dataset.currencyColumn) return []
+	const curExpr: ExprNode = {
+		kind: 'coalesce',
+		items: [{ kind: 'toText', item: dataset.currencyColumn }, param('')]
+	}
+	const extraWhere = options?.extraWhere ?? null
+	const previous = Boolean(options?.previous)
+	const items: SelectItem[] = []
+	for (const key of moneyLeafMeasures(dataset, keys)) {
+		const entry = measureOf(dataset, key)
+		if (entry.kind !== 'aggregate') continue
+		const where =
+			entry.node.where && extraWhere
+				? and([entry.node.where, extraWhere])
+				: (entry.node.where ?? extraWhere)
+		items.push(
+			{
+				alias: previous
+					? columnAlias.prevCurrencyMin(key)
+					: columnAlias.currencyMin(key),
+				node: { kind: 'aggregate', fn: 'min', arg: curExpr, where }
+			},
+			{
+				alias: previous
+					? columnAlias.prevCurrencyMax(key)
+					: columnAlias.currencyMax(key),
+				node: { kind: 'aggregate', fn: 'max', arg: curExpr, where }
+			}
+		)
+	}
+	return items
 }
 
 /** The previous period's measures of a row that holds both periods, under the usual aliases. */
@@ -764,10 +901,17 @@ export function previousRow(
 	raw: Record<string, unknown>
 ): Record<string, unknown> {
 	const prefix = columnAlias.previousMeasure('')
+	const curMinPrefix = columnAlias.prevCurrencyMin('')
+	const curMaxPrefix = columnAlias.prevCurrencyMax('')
 	const row: Record<string, unknown> = {}
 	for (const [alias, value] of Object.entries(raw)) {
-		if (alias.startsWith(prefix))
+		if (alias.startsWith(prefix)) {
 			row[columnAlias.measure(alias.slice(prefix.length))] = value
+		} else if (alias.startsWith(curMinPrefix)) {
+			row[columnAlias.currencyMin(alias.slice(curMinPrefix.length))] = value
+		} else if (alias.startsWith(curMaxPrefix)) {
+			row[columnAlias.currencyMax(alias.slice(curMaxPrefix.length))] = value
+		}
 	}
 	return row
 }
@@ -849,6 +993,7 @@ export function planQuery(
 			node: measureNode(dataset, key)
 		})
 	}
+	select.push(...currencySelectItems(dataset, query.measures))
 	// Only resolved measures that use nothing: the statement still returns the groups.
 	if (select.length === 0) select.push(ROW_COUNT)
 
@@ -861,6 +1006,161 @@ export function planQuery(
 		orderBy: groupKeys.length > 0 ? orderBy(dataset, query, select) : [],
 		limit: grouped && groupKeys.length > 0 ? query.limit + 1 : null,
 		now: context.now
+	}
+}
+
+/**
+ * Computes the SQL `GROUPING(col_0, col_1, ...)` bitmask for one grouping set: bit
+ * `totalGroupCols - 1 - pos` is 1 when select item `pos` is aggregated away (absent from
+ * `setIndexes`), matching PostgreSQL and ClickHouse `GROUPING(...)` bit ordering.
+ */
+export function groupingSetBitmask(
+	totalGroupCols: number,
+	setIndexes: readonly number[]
+): number {
+	const idxSet = new Set(setIndexes)
+	let gid = 0
+	for (let pos = 0; pos < totalGroupCols; pos++) {
+		if (!idxSet.has(pos)) gid |= 1 << (totalGroupCols - 1 - pos)
+	}
+	return gid
+}
+
+export type PlannedGroupingSets = {
+	statement: SelectStatement
+	/** `__gid` for each entry in `query.groupingSets` (`-1` when every set is `[]` and no mask is emitted). */
+	setGids: number[]
+	/** `__gid` for the grand-totals `[]` set (`-1` when ungrouped, `null` when `includeTotals` is false). */
+	totalsGid: number | null
+}
+
+/**
+ * Plans one `GROUP BY GROUPING SETS` statement for a query with explicit `groupingSets`,
+ * applying a per-set SQL row bound (`limit + 1` per `__gid`) so every grouping set stays bounded.
+ */
+export function planGroupingSets(
+	dataset: AnyDataset,
+	query: NormalizedQuery,
+	context: PlanContext,
+	includeTotals: boolean
+): PlannedGroupingSets {
+	const requestedSets = query.groupingSets ?? []
+	const usedDimSet = new Set<string>()
+	for (const set of requestedSets) {
+		for (const dimKey of set) usedDimSet.add(dimKey)
+	}
+	const groupDims = query.groupBy.filter((dimKey) => usedDimSet.has(dimKey))
+
+	// When every requested set is `[]`, `GROUPING()` would have zero arguments: run ungrouped.
+	if (groupDims.length === 0) {
+		return {
+			statement: planQuery(dataset, query, context, false),
+			setGids: requestedSets.map(() => -1),
+			totalsGid: includeTotals ? -1 : null
+		}
+	}
+
+	const select: SelectItem[] = []
+	const dimToSelectIndexes = new Map<string, number[]>()
+	for (const dimKey of groupDims) {
+		const nodes = dimensionNodes(dataset, dimKey, context.timezone)
+		const indexes = [select.length]
+		select.push({ alias: columnAlias.groupKey(dimKey), node: nodes.key })
+		if (nodes.label) {
+			indexes.push(select.length)
+			select.push({ alias: columnAlias.groupLabel(dimKey), node: nodes.label })
+		}
+		dimToSelectIndexes.set(dimKey, indexes)
+	}
+	const totalGroupCols = select.length
+
+	const sqlSets: number[][] = []
+	const seenGids = new Set<number>()
+	const registerSet = (dims: readonly string[]): number => {
+		const indexes: number[] = []
+		for (const dimKey of dims) {
+			const idxs = dimToSelectIndexes.get(dimKey)
+			if (idxs) indexes.push(...idxs)
+		}
+		const gid = groupingSetBitmask(totalGroupCols, indexes)
+		if (!seenGids.has(gid)) {
+			seenGids.add(gid)
+			sqlSets.push(indexes)
+		}
+		return gid
+	}
+
+	const setGids = requestedSets.map((set) => registerSet(set))
+	const totalsGid = includeTotals ? registerSet([]) : null
+
+	const firstSqlMeasure =
+		query.measures.find((key) => measureOf(dataset, key).kind !== 'resolved') ??
+		sqlMeasures(dataset, query.measures)[0]
+	const groupedSortBy =
+		query.sort && query.sort.by in dataset.measures
+			? query.sort.by
+			: firstSqlMeasure
+	for (const key of sqlMeasures(dataset, query.measures, groupedSortBy)) {
+		select.push({
+			alias: columnAlias.measure(key),
+			node: measureNode(dataset, key)
+		})
+	}
+	select.push(...currencySelectItems(dataset, query.measures))
+	if (select.length === totalGroupCols) select.push(ROW_COUNT)
+
+	const indexOf = (alias: string) =>
+		select.findIndex((item) => item.alias === alias)
+	const pushed = new Set<number>()
+	const perSetOrder: { index: number; direction: 'asc' | 'desc' }[] = []
+	const pushOrder = (index: number, direction: 'asc' | 'desc') => {
+		if (index < 0 || pushed.has(index)) return
+		pushed.add(index)
+		perSetOrder.push({ index, direction })
+	}
+
+	const explicitSortIsMeasure = Boolean(
+		query.sort && query.sort.by in dataset.measures
+	)
+	if (query.sort) {
+		const sortIndex = explicitSortIsMeasure
+			? indexOf(columnAlias.measure(query.sort.by))
+			: indexOf(columnAlias.groupKey(query.sort.by))
+		pushOrder(sortIndex, query.sort.direction)
+	}
+	if (!explicitSortIsMeasure) {
+		for (const dimKey of groupDims) {
+			const kind = dimensionOf(dataset, dimKey).kind
+			if (kind === 'timeBucket' || kind === 'timePart') {
+				pushOrder(indexOf(columnAlias.groupKey(dimKey)), 'asc')
+			}
+		}
+		if (firstSqlMeasure) {
+			pushOrder(indexOf(columnAlias.measure(firstSqlMeasure)), 'desc')
+		}
+	}
+	for (const dimKey of groupDims) {
+		pushOrder(indexOf(columnAlias.groupKey(dimKey)), 'asc')
+	}
+
+	return {
+		statement: {
+			from: dataset.from,
+			virtualJoins: [],
+			where: queryWhere(dataset, query, context, context.period),
+			select,
+			groupBy: [],
+			groupingSets: sqlSets,
+			perGroupingSetLimit: {
+				limit: query.limit + 1,
+				orderBy: perSetOrder
+			},
+			orderBy: [],
+			limit: null,
+			now: context.now
+		},
+		setGids,
+		totalsGid
 	}
 }
 
@@ -882,7 +1182,9 @@ export function planGroupedComparison(
 		kind: 'compare',
 		op,
 		left: field.column,
-		right: param(context.period.start)
+		right: param(
+			field.columnType === 'date' ? context.period.from : context.period.start
+		)
 	})
 
 	const select: SelectItem[] = []
@@ -932,13 +1234,24 @@ export function planGroupedComparison(
 			}
 		)
 	}
+	select.push(
+		...currencySelectItems(dataset, query.measures, {
+			extraWhere: boundary('>=')
+		}),
+		...currencySelectItems(dataset, query.measures, {
+			extraWhere: boundary('<'),
+			previous: true
+		})
+	)
 
 	return {
 		from: dataset.from,
 		virtualJoins,
 		where: queryWhere(dataset, query, context, {
 			start: previous.start,
-			end: context.period.end
+			end: context.period.end,
+			from: previous.from,
+			to: context.period.to
 		}),
 		select,
 		groupBy,
@@ -1083,13 +1396,24 @@ function queryWhere(
 	dataset: AnyDataset,
 	query: NormalizedQuery,
 	context: PlanContext,
-	period: { start: Date; end: Date } | null
+	period: {
+		start: Date
+		end: Date
+		from?: IsoDate | undefined
+		to?: IsoDate | undefined
+	} | null
 ): ExprNode[] {
 	return intersectTimeBounds([
 		...baseWhere(
 			dataset,
 			context.tenant,
-			period && { time: query.time, start: period.start, end: period.end },
+			period && {
+				time: query.time,
+				start: period.start,
+				end: period.end,
+				from: period.from,
+				to: period.to
+			},
 			context.rowScope
 		),
 		...query.filters.map((filter) => filterNode(dataset, filter, context))
@@ -1337,7 +1661,9 @@ export function planComparison(
 		kind: 'compare',
 		op,
 		left: field.column,
-		right: param(context.period.start)
+		right: param(
+			field.columnType === 'date' ? context.period.from : context.period.start
+		)
 	})
 
 	const select: SelectItem[] = []
@@ -1354,6 +1680,15 @@ export function planComparison(
 			}
 		)
 	}
+	select.push(
+		...currencySelectItems(dataset, query.measures, {
+			extraWhere: boundary('>=')
+		}),
+		...currencySelectItems(dataset, query.measures, {
+			extraWhere: boundary('<'),
+			previous: true
+		})
+	)
 	if (select.length === 0) select.push(ROW_COUNT)
 
 	return {
@@ -1361,7 +1696,9 @@ export function planComparison(
 		virtualJoins: [],
 		where: queryWhere(dataset, query, context, {
 			start: previous.start,
-			end: context.period.end
+			end: context.period.end,
+			from: previous.from,
+			to: context.period.to
 		}),
 		select,
 		groupBy: [],
@@ -1384,6 +1721,11 @@ export function onlyWhere(node: ExprNode, condition: ExprNode): ExprNode {
 				...node,
 				left: onlyWhere(node.left, condition),
 				right: onlyWhere(node.right, condition)
+			}
+		case 'coalesce':
+			return {
+				...node,
+				items: node.items.map((item) => onlyWhere(item, condition))
 			}
 		case 'param':
 			return node
@@ -1552,11 +1894,21 @@ export function planLookup(
 	const nodes = dimensionNodes(dataset, dimensionKey, 'UTC')
 	const label = nodes.label ?? nodes.key
 	const rowScope = options?.rowScope ?? null
-	// With `lookup` (and no caller rowScope), values are read from their own table instead of every fact row.
-	const useLookup = Boolean(lookup && !rowScope)
+	// With `lookup` (and no caller rowScope, or a rowScope that rewrites cleanly via `lookup.scopeColumns`),
+	// values are read from their own table instead of every fact row.
+	const rewrittenLookupScope =
+		lookup && rowScope && lookup.scopeColumns
+			? rewriteColumnNodes(rowScope, buildColumnMap(lookup.scopeColumns))
+			: null
+	const useLookup = Boolean(
+		lookup && (!rowScope || rewrittenLookupScope !== null)
+	)
 	const where =
 		useLookup && lookup
-			? lookupWhere(dataset, lookup.tenantColumn, tenant)
+			? [
+					...lookupWhere(dataset, lookup.tenantColumn, tenant),
+					...(rewrittenLookupScope ? [rewrittenLookupScope] : [])
+				]
 			: baseWhere(dataset, tenant, null, rowScope)
 
 	where.push({ kind: 'isNull', item: nodes.key, negated: true })
@@ -1628,6 +1980,316 @@ function lookupWhere(
 		return []
 	}
 	return tenantWhere(tenantColumn, tenant)
+}
+
+/** Hidden column alias for per-row currency detection in drill-down `analytics.rows`. */
+export const ROW_CURRENCY_ALIAS = '__row_cur'
+
+/** Translates a clicked aggregate cell `{ [dim]: key | null }` into exact SQL WHERE predicates. */
+export function cellFilterNodes(
+	dataset: AnyDataset,
+	cell: Readonly<Record<string, string | number | null | undefined>>,
+	context: PlanContext
+): ExprNode[] {
+	const predicates: ExprNode[] = []
+	for (const [dimKey, value] of Object.entries(cell)) {
+		if (value === undefined) continue
+		const entry = dimensionOf(dataset, dimKey)
+		const { key } = dimensionNodes(dataset, dimKey, context.timezone)
+
+		if (value === null) {
+			if (entry.kind === 'manyToMany') {
+				predicates.push({
+					kind: 'exists',
+					table: entry.table,
+					where: entry.on,
+					negated: true
+				})
+			} else {
+				predicates.push({ kind: 'isNull', item: key, negated: false })
+			}
+			continue
+		}
+
+		if (entry.kind === 'manyToMany') {
+			predicates.push({
+				kind: 'exists',
+				table: entry.table,
+				where: and([
+					entry.on,
+					{ kind: 'compare', op: '=', left: key, right: param(value) }
+				]),
+				negated: false
+			})
+			continue
+		}
+
+		if (entry.kind === 'timeBucket') {
+			const field = dataset.time[entry.time]
+			if (!field) {
+				throw new Error(
+					`Dataset ${dataset.key} has no time field ${entry.time}`
+				)
+			}
+			const lower = bucketFilterBound(
+				String(value),
+				entry.unit,
+				'>=',
+				context.timezone
+			)
+			const upper = bucketFilterBound(
+				String(value),
+				entry.unit,
+				'<=',
+				context.timezone
+			)
+			predicates.push(
+				{
+					kind: 'compare',
+					op: lower.op,
+					left: field.column,
+					right: param(lower.at)
+				},
+				{
+					kind: 'compare',
+					op: upper.op,
+					left: field.column,
+					right: param(upper.at)
+				}
+			)
+			continue
+		}
+
+		const target =
+			entry.kind === 'relation' ? (prunableFkColumn(key) ?? key) : key
+		predicates.push({
+			kind: 'compare',
+			op: '=',
+			left: target,
+			right: param(value)
+		})
+	}
+	return predicates
+}
+
+/** Row-level predicate of a measure (an aggregate's `where`, or a share's numerator+denominator). */
+export function measureWhereNode(
+	dataset: AnyDataset,
+	measureKey: string
+): ExprNode | null {
+	const entry = measureOf(dataset, measureKey)
+	switch (entry.kind) {
+		case 'aggregate':
+			return entry.node.where
+		case 'share':
+			return entry.denominator
+				? and([entry.numerator, entry.denominator])
+				: entry.numerator
+		case 'ratio':
+		case 'formula':
+			return null
+		case 'resolved':
+			throw new Error(
+				`Dataset ${dataset.key}: resolved measure ${measureKey} has no row-level predicate`
+			)
+	}
+}
+
+export type PlanRowsOptions = {
+	columns: readonly string[]
+	cell?:
+		| Readonly<Record<string, string | number | null | undefined>>
+		| undefined
+	measure?: string | undefined
+	search?: string | undefined
+	searchableColumns?: readonly string[] | undefined
+	sort: readonly {
+		by: string
+		direction: 'asc' | 'desc'
+		nulls: 'first' | 'last'
+	}[]
+	limit: number
+	offset: number
+	includeCurrency: boolean
+}
+
+function rowsWhere(
+	dataset: AnyDataset,
+	query: NormalizedQuery,
+	context: PlanContext,
+	options: Pick<
+		PlanRowsOptions,
+		'cell' | 'measure' | 'search' | 'searchableColumns'
+	>
+): ExprNode[] {
+	const where: ExprNode[] = [
+		...baseWhere(
+			dataset,
+			context.tenant,
+			context.period && {
+				time: query.time,
+				start: context.period.start,
+				end: context.period.end
+			},
+			context.rowScope
+		),
+		...query.filters.map((filter) => filterNode(dataset, filter, context))
+	]
+	if (options.cell) {
+		where.push(...cellFilterNodes(dataset, options.cell, context))
+	}
+	if (options.measure) {
+		const mWhere = measureWhereNode(dataset, options.measure)
+		if (mWhere) where.push(mWhere)
+	}
+	if (
+		options.search !== undefined &&
+		options.search !== '' &&
+		dataset.rows &&
+		options.searchableColumns &&
+		options.searchableColumns.length > 0
+	) {
+		const pattern = `%${escapeLike(options.search)}%`
+		const items: ExprNode[] = []
+		for (const colKey of options.searchableColumns) {
+			const col = dataset.rows.columns[colKey]
+			if (!col) continue
+			items.push({
+				kind: 'like',
+				item: col.expr,
+				pattern,
+				caseInsensitive: true
+			})
+		}
+		if (items.length > 0) {
+			where.push(
+				items.length === 1 && items[0]
+					? items[0]
+					: { kind: 'logical', op: 'or', items }
+			)
+		}
+	}
+	return intersectTimeBounds(where)
+}
+
+function sameColumnNode(a: ExprNode, b: ExprNode): boolean {
+	return (
+		a.kind === 'column' &&
+		b.kind === 'column' &&
+		a.table === b.table &&
+		a.column === b.column
+	)
+}
+
+/** Plans one paginated drill-down `SELECT` on `dataset.from` with explicit NULLS and tiebreak key. */
+export function planRows(
+	dataset: AnyDataset,
+	query: NormalizedQuery,
+	context: PlanContext,
+	options: PlanRowsOptions
+): SelectStatement {
+	if (!dataset.rows) {
+		throw new Error(`Dataset ${dataset.key} has no rows configuration`)
+	}
+	const rowsConfig = dataset.rows
+	const select: SelectItem[] = []
+	const aliasToIndex = new Map<string, number>()
+
+	for (const colKey of options.columns) {
+		const col = rowsConfig.columns[colKey]
+		if (!col) {
+			throw new Error(`Dataset ${dataset.key} has no row column ${colKey}`)
+		}
+		aliasToIndex.set(colKey, select.length)
+		select.push({ alias: colKey, node: col.expr })
+	}
+
+	if (options.includeCurrency && dataset.currencyColumn) {
+		select.push({
+			alias: ROW_CURRENCY_ALIAS,
+			node: {
+				kind: 'coalesce',
+				items: [{ kind: 'toText', item: dataset.currencyColumn }, param('')]
+			}
+		})
+	}
+
+	const orderByList: {
+		index: number
+		direction: 'asc' | 'desc'
+		nulls: 'first' | 'last'
+	}[] = []
+	let hasTiebreak = false
+
+	for (const term of options.sort) {
+		const col = rowsConfig.columns[term.by]
+		if (!col) {
+			throw new Error(`Dataset ${dataset.key} has no row column ${term.by}`)
+		}
+		if (sameColumnNode(col.expr, rowsConfig.key)) hasTiebreak = true
+		let index = aliasToIndex.get(term.by)
+		if (index === undefined) {
+			index = select.length
+			const hiddenAlias = `__sort_${term.by}`
+			aliasToIndex.set(term.by, index)
+			select.push({ alias: hiddenAlias, node: col.expr })
+		}
+		orderByList.push({
+			index,
+			direction: term.direction,
+			nulls: term.nulls
+		})
+	}
+
+	if (!hasTiebreak) {
+		let keyIndex = -1
+		for (let i = 0; i < select.length; i++) {
+			const item = select[i]
+			if (item && sameColumnNode(item.node, rowsConfig.key)) {
+				keyIndex = i
+				break
+			}
+		}
+		if (keyIndex < 0) {
+			keyIndex = select.length
+			select.push({ alias: '__row_key', node: rowsConfig.key })
+		}
+		orderByList.push({ index: keyIndex, direction: 'asc', nulls: 'last' })
+	}
+
+	return {
+		from: dataset.from,
+		virtualJoins: [],
+		where: rowsWhere(dataset, query, context, options),
+		select,
+		groupBy: [],
+		orderBy: orderByList,
+		limit: options.limit + 1,
+		offset: options.offset,
+		now: context.now
+	}
+}
+
+/** Plans the matching-row `COUNT(*)` companion query when `includeTotal: true`. */
+export function planRowsCount(
+	dataset: AnyDataset,
+	query: NormalizedQuery,
+	context: PlanContext,
+	options: Pick<
+		PlanRowsOptions,
+		'cell' | 'measure' | 'search' | 'searchableColumns'
+	>
+): SelectStatement {
+	return {
+		from: dataset.from,
+		virtualJoins: [],
+		where: rowsWhere(dataset, query, context, options),
+		select: [ROW_COUNT],
+		groupBy: [],
+		orderBy: [],
+		limit: null,
+		now: context.now
+	}
 }
 
 // ---------------------------------------------------------------------------------------------

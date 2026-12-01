@@ -145,12 +145,14 @@ export type ExprNode =
 			readonly unit: TimeBucketUnit
 			readonly item: ExprNode
 			readonly timezone: string
+			readonly dateOnly?: boolean | undefined
 	  }
 	| {
 			readonly kind: 'timePart'
 			readonly part: TimePartName
 			readonly item: ExprNode
 			readonly timezone: string
+			readonly dateOnly?: boolean | undefined
 	  }
 	/** The moment the query runs, minus `minutes`; rendered as a timestamp parameter. */
 	| { readonly kind: 'minutesAgo'; readonly minutes: number }
@@ -1200,6 +1202,156 @@ export function walk(node: ExprNode, visit: (node: ExprNode) => void): void {
 		case 'minutesAgo':
 			return
 	}
+}
+
+/** A plain column node. */
+export type ColumnNode = Extract<ExprNode, { kind: 'column' }>
+
+/** A type-checked pair mapping a base-table column to a target-table column. */
+export type ColumnMapping = readonly [ColumnNode, ColumnNode]
+
+/**
+ * Type-checked column mapping pair used by `defineRollup({ columns })` and
+ * `dimension.relation({ lookup: { scopeColumns } })`. Both sides must be plain columns of
+ * matching SQL and value types.
+ */
+export function mapColumn<T extends SqlType, V>(
+	from: Expr<T, V>,
+	to: Expr<T, V>
+): ColumnMapping {
+	if (from.node.kind !== 'column' || to.node.kind !== 'column') {
+		throw new Error(
+			'mapColumn expects plain table.col(...) expressions on both sides'
+		)
+	}
+	return [from.node, to.node]
+}
+
+/** Indexes `ColumnMapping` pairs by source `TableRef` identity and column name. */
+export function buildColumnMap(
+	mappings: readonly ColumnMapping[]
+): Map<TableRef, Map<string, ExprNode>> {
+	const map = new Map<TableRef, Map<string, ExprNode>>()
+	for (const [from, to] of mappings) {
+		let cols = map.get(from.table)
+		if (!cols) {
+			cols = new Map()
+			map.set(from.table, cols)
+		}
+		cols.set(from.column, to)
+	}
+	return map
+}
+
+/** Transforms every node in an `ExprNode` tree bottom-up, returning a new tree. */
+export function mapNode(
+	node: ExprNode,
+	fn: (node: ExprNode) => ExprNode
+): ExprNode {
+	let mapped: ExprNode
+	switch (node.kind) {
+		case 'compare':
+			mapped = {
+				...node,
+				left: mapNode(node.left, fn),
+				right: mapNode(node.right, fn)
+			}
+			break
+		case 'arithmetic':
+			mapped = {
+				...node,
+				left: mapNode(node.left, fn),
+				right: mapNode(node.right, fn)
+			}
+			break
+		case 'duration':
+			mapped = {
+				...node,
+				end: mapNode(node.end, fn),
+				start: mapNode(node.start, fn)
+			}
+			break
+		case 'logical':
+		case 'coalesce':
+			mapped = {
+				...node,
+				items: node.items.map((item) => mapNode(item, fn))
+			}
+			break
+		case 'not':
+		case 'isNull':
+		case 'lower':
+		case 'toText':
+		case 'like':
+		case 'jsonField':
+		case 'timeBucket':
+		case 'timePart':
+			mapped = { ...node, item: mapNode(node.item, fn) }
+			break
+		case 'in':
+		case 'arrayOp':
+			mapped = {
+				...node,
+				item: mapNode(node.item, fn),
+				values: node.values.map((v) => mapNode(v, fn))
+			}
+			break
+		case 'case':
+			mapped = {
+				...node,
+				branches: node.branches.map((branch) => ({
+					when: mapNode(branch.when, fn),
+					result: mapNode(branch.result, fn)
+				})),
+				otherwise: node.otherwise ? mapNode(node.otherwise, fn) : null
+			}
+			break
+		case 'aggregate':
+			mapped = {
+				...node,
+				arg: node.arg ? mapNode(node.arg, fn) : null,
+				where: node.where ? mapNode(node.where, fn) : null
+			}
+			break
+		case 'exists':
+			mapped = { ...node, where: mapNode(node.where, fn) }
+			break
+		case 'column':
+		case 'param':
+		case 'minutesAgo':
+			mapped = node
+			break
+	}
+	return fn(mapped)
+}
+
+/**
+ * Rewrites column references in `node` using `columnMap`.
+ * Fail-closed: returns `null` if any column is unmapped, if any `exists` node is encountered,
+ * or if an unmapped joined-table column is encountered.
+ */
+export function rewriteColumnNodes(
+	node: ExprNode,
+	columnMap: ReadonlyMap<TableRef, ReadonlyMap<string, ExprNode>>
+): ExprNode | null {
+	let failed = false
+	const rewritten = mapNode(node, (inner) => {
+		if (failed) return inner
+		if (inner.kind === 'exists') {
+			failed = true
+			return inner
+		}
+		if (inner.kind === 'column') {
+			const replacement = columnMap.get(inner.table)?.get(inner.column)
+			if (!replacement) {
+				failed = true
+				return inner
+			}
+			return replacement
+		}
+		return inner
+	})
+	return failed ? null : rewritten
 }
 
 /** True when any node in the tree matches `predicate`, stopping at the first match. */

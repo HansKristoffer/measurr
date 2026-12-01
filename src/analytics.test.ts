@@ -2,18 +2,29 @@ import { describe, expect, test } from 'bun:test'
 import { z } from 'zod'
 import {
 	type AnalyticsCache,
+	AnalyticsError,
 	type AnalyticsQueryEvent,
 	AnalyticsResultSchema,
+	allRows,
 	allTenants,
 	createAnalytics,
+	crossGroupingSets,
 	defineDataset,
 	dimension,
 	eq,
+	exists,
+	hierarchySets,
+	inList,
+	mapColumn,
 	measure,
 	type Tenant,
 	table
 } from './index.js'
+import { buildColumnMap, rewriteColumnNodes } from './expr.js'
+import { toHttpError } from './handler.js'
+import { clickhouseDialect } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
+import { rowSource } from './rows.js'
 import {
 	type Order,
 	type Refund,
@@ -1378,5 +1389,491 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 				{ staff: true }
 			)
 		).rejects.toMatchObject({ code: 'invalid_query' })
+	})
+
+	test('rowScope fails closed without allRows, maps to 401 and supports lookup.scopeColumns', async () => {
+		type Item = {
+			id: string
+			tenantId: string
+			locationId: string
+			createdAt: Date
+		}
+		type Location = { id: string; tenantId: string; name: string }
+		const item = table<Item>('items')
+		const loc = item.leftJoin(table<Location>('locations'), (l) =>
+			eq(l.col('id'), item.col('locationId'))
+		)
+		const ds = defineDataset({
+			key: 'items',
+			label: 'Items',
+			description: 'Items',
+			from: item,
+			tenantColumn: item.col('tenantId'),
+			time: { created: { column: item.col('createdAt'), label: 'Created' } },
+			measures: { count: measure.count({ label: 'Count' }) },
+			dimensions: {
+				location: dimension.relation({
+					label: 'Location',
+					key: loc.col('id'),
+					name: loc.col('name'),
+					lookup: {
+						tenantColumn: loc.col('tenantId'),
+						scopeColumns: [mapColumn(item.col('locationId'), loc.col('id'))]
+					}
+				})
+			}
+		})
+
+		const seenSql: string[] = []
+		const analytics = createAnalytics({
+			datasets: [ds],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (stmt) => {
+						seenSql.push(stmt.text)
+						if (stmt.text.includes('AS "label"')) {
+							return [{ key: 'l1', label: 'North' }]
+						}
+						return [{ m_count: 3 }]
+					}
+				}
+			},
+			tenant: () => 't1',
+			rowScope: (_dataset, ctx: { locations?: string[] | 'all' }) => {
+				if (ctx.locations === 'all') return allRows
+				if (!ctx.locations) return undefined as never
+				return inList(item.col('locationId'), ctx.locations)
+			}
+		})
+
+		expect(analytics.hasRowScope).toBe(true)
+
+		// Missing rowScope fails closed across query, explain, listValues and rowScope()
+		await expect(
+			analytics.query({ dataset: 'items', measures: ['count'] }, {})
+		).rejects.toMatchObject({ code: 'missing_row_scope' })
+		await expect(
+			analytics.explain({ dataset: 'items', measures: ['count'] }, {})
+		).rejects.toMatchObject({ code: 'missing_row_scope' })
+		await expect(
+			analytics.listValues('items', 'location', {})
+		).rejects.toMatchObject({ code: 'missing_row_scope' })
+		await expect(analytics.rowScope('items', {})).rejects.toMatchObject({
+			code: 'missing_row_scope'
+		})
+		expect(
+			toHttpError(new AnalyticsError('missing_row_scope', 'missing')).status
+		).toBe(401)
+
+		// allRows allows unrestricted access
+		expect(await analytics.rowScope('items', { locations: 'all' })).toEqual({
+			where: null,
+			cacheKey: null
+		})
+		const allRes = await analytics.query(
+			{ dataset: 'items', measures: ['count'] },
+			{ locations: 'all' }
+		)
+		expect(allRes.totals.count).toBe(3)
+
+		// Scoped lookup stays on lookup table when scopeColumns cover rowScope
+		seenSql.length = 0
+		await analytics.listValues('items', 'location', { locations: ['l1'] })
+		expect(seenSql[0]).toContain('FROM "locations"')
+		expect(seenSql[0]).not.toContain('FROM "items"')
+		expect(seenSql[0]).toContain('"locations"."id" IN')
+
+		// Unmapped column or EXISTS in rewriteColumnNodes fails closed (returns null)
+		const colMap = buildColumnMap([
+			mapColumn(item.col('locationId'), loc.col('id'))
+		])
+		expect(rewriteColumnNodes(eq(item.col('id'), 'x').node, colMap)).toBeNull()
+		expect(
+			rewriteColumnNodes(
+				exists(table<Location>('locations'), (l) =>
+					eq(l.col('id'), item.col('locationId'))
+				).node,
+				colMap
+			)
+		).toBeNull()
+		expect(() =>
+			mapColumn(eq(item.col('id'), 'x') as never, loc.col('id') as never)
+		).toThrow()
+	})
+
+	test('sameWeekdays, previousYearSameWeekdays and configurable maxPeriodDays', async () => {
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async () => [{ m_orders: 1 }]
+				}
+			},
+			tenant: () => 't1',
+			now: () => new Date('2026-10-07T10:00:00Z'),
+			maxPeriodDays: 1826
+		})
+
+		const sevenDayStmts = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				compare: 'sameWeekdays'
+			},
+			{}
+		)
+		expect(sevenDayStmts).toHaveLength(1)
+
+		const fiveDayStmts = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { from: '2026-10-05', to: '2026-10-09' },
+				compare: 'sameWeekdays'
+			},
+			{}
+		)
+		expect(fiveDayStmts).toHaveLength(2)
+
+		const yoySw = await analytics.query(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				compare: 'previousYearSameWeekdays'
+			},
+			{}
+		)
+		expect(yoySw.previous.period).toEqual({
+			from: '2025-10-02',
+			to: '2025-10-08',
+			timezone: 'UTC'
+		})
+
+		const threeYear = await analytics.period(
+			{ from: '2023-01-01', to: '2026-01-01' },
+			{}
+		)
+		expect(threeYear?.days).toBe(1097)
+		expect(
+			analytics.querySchema().safeParse({
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { last: { days: 1000 } }
+			}).success
+		).toBe(false)
+	})
+
+	test('app limits (maxMeasures, maxGroupBy) and exposed groupingSets', async () => {
+		expect(hierarchySets(['status', 'region'])).toEqual([
+			['status', 'region'],
+			['status'],
+			[]
+		])
+		expect(crossGroupingSets([['status'], []], [['region'], []])).toEqual([
+			['status', 'region'],
+			['status'],
+			['region'],
+			[]
+		])
+
+		const rowsData: Order[] = [
+			{
+				id: 'o1',
+				tenantId: 't1',
+				customerId: 'c1',
+				status: 'PAID',
+				amount: 100,
+				cost: 40,
+				rating: 5,
+				regionId: 'r1' as Order['regionId'],
+				isTest: false,
+				createdAt: new Date('2026-10-02T10:00:00Z'),
+				shippedAt: new Date('2026-10-03T10:00:00Z'),
+				metadata: null
+			},
+			{
+				id: 'o2',
+				tenantId: 't1',
+				customerId: 'c2',
+				status: 'PAID',
+				amount: 200,
+				cost: 80,
+				rating: 4,
+				regionId: null,
+				isTest: false,
+				createdAt: new Date('2026-10-03T10:00:00Z'),
+				shippedAt: new Date('2026-10-04T10:00:00Z'),
+				metadata: null
+			},
+			{
+				id: 'o3',
+				tenantId: 't1',
+				customerId: 'c1',
+				status: 'OPEN',
+				amount: 50,
+				cost: 20,
+				rating: 3,
+				regionId: 'r2' as Order['regionId'],
+				isTest: false,
+				createdAt: new Date('2026-10-04T10:00:00Z'),
+				shippedAt: null,
+				metadata: null
+			},
+			{
+				id: 'o4',
+				tenantId: 't1',
+				customerId: 'c3',
+				status: 'REFUNDED',
+				amount: 75,
+				cost: 30,
+				rating: 2,
+				regionId: 'r1' as Order['regionId'],
+				isTest: false,
+				createdAt: new Date('2026-09-25T10:00:00Z'),
+				shippedAt: null,
+				metadata: null
+			}
+		]
+		const regionRows = [
+			{ id: 'r1', tenantId: 't1', name: 'North' },
+			{ id: 'r2', tenantId: 't1', name: 'South' }
+		]
+
+		let executedCount = 0
+		const inner = rowSource({
+			tables: {
+				orders: () => rowsData,
+				regions: () => regionRows
+			}
+		})
+		const countingSource = {
+			dialect: inner.dialect,
+			execute: async (
+				stmt: Parameters<typeof inner.execute>[0],
+				opts?: Parameters<typeof inner.execute>[1]
+			) => {
+				executedCount++
+				return inner.execute(stmt, opts)
+			}
+		}
+
+		const app = createAnalytics({
+			datasets: [orders],
+			sources: { db: countingSource },
+			tenant: () => 't1',
+			now: () => new Date('2026-10-07T10:00:00Z'),
+			maxMeasures: 6,
+			maxGroupBy: 3
+		})
+		expect(app.maxMeasures).toBe(6)
+		expect(app.maxGroupBy).toBe(3)
+
+		// LLM querySchema keeps default caps (4 measures, 2 groupBy, no groupingSets).
+		expect(
+			app.querySchema().safeParse({
+				dataset: 'orders',
+				measures: [
+					'orders',
+					'revenue',
+					'averageAmount',
+					'averageRating',
+					'customers'
+				]
+			}).success
+		).toBe(false)
+		expect(
+			app.querySchema().safeParse({
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['status', 'region', 'day']
+			}).success
+		).toBe(false)
+
+		// Raised caps work at runtime and single-scan groupingSets returns every level.
+		const res = await app.query(
+			{
+				dataset: 'orders',
+				measures: [
+					'orders',
+					'revenue',
+					'averageAmount',
+					'averageRating',
+					'customers'
+				],
+				groupBy: ['status', 'region'],
+				groupingSets: hierarchySets(['status', 'region']),
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{}
+		)
+		expect(executedCount).toBe(1)
+		expect(res.totals.orders).toBe(3)
+		expect(res.totals.revenue).toBe(350)
+		// `['status', 'region']` is in groupingSets, so `res.rows` mirrors it.
+		expect(res.rows).toEqual(res.groupingSets[0].rows)
+		expect(res.groupingSets.map((g) => g.groupBy)).toEqual([
+			['status', 'region'],
+			['status'],
+			[]
+		])
+		// NULL region key stays distinct from subtotal rows!
+		const nullRegionRow = res.groupingSets[0].rows.find(
+			(r) => r.status.key === 'PAID' && r.region.key === null
+		)
+		expect(nullRegionRow?.revenue).toBe(200)
+		const paidSubtotal = res.groupingSets[1].rows.find(
+			(r) => r.status.key === 'PAID'
+		)
+		expect(paidSubtotal?.revenue).toBe(300)
+		expect(res.groupingSets[2].rows).toHaveLength(1)
+		expect(res.groupingSets[2].rows[0]?.revenue).toBe(350)
+
+		// Without full groupBy in groupingSets, `rows` is empty, `totals` still populated from internal [].
+		const partial = await app.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status', 'region'],
+				groupingSets: [['status']],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{}
+		)
+		expect(partial.rows).toEqual([])
+		expect(partial.totals.orders).toBe(3)
+		expect(partial.groupingSets).toHaveLength(1)
+		expect(partial.groupingSets[0].rows).toHaveLength(2)
+
+		// Per-set limit + truncated flag + totals: false + comparison.
+		const limited = await app.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status', 'region'],
+				groupingSets: [['status', 'region'], ['status']],
+				limit: 1,
+				totals: false,
+				compare: 'previousPeriod',
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{}
+		)
+		expect(limited.truncated).toBe(true)
+		expect('totals' in limited).toBe(false)
+		expect(limited.groupingSets[0].rows).toHaveLength(1)
+		expect(limited.groupingSets[1].rows).toHaveLength(1)
+		expect(limited.previous.groupingSets[0].rows).toHaveLength(1)
+		expect(limited.previous.groupingSets[0].rows[0]?.status.key).toBe(
+			'REFUNDED'
+		)
+
+		// Fallback dialect (capabilities.groupingSets = false) produces identical results.
+		let fallbackExecCount = 0
+		const fallbackApp = createAnalytics({
+			datasets: [orders],
+			sources: {
+				db: {
+					dialect: { ...inner.dialect, capabilities: { groupingSets: false } },
+					execute: async (stmt, opts) => {
+						fallbackExecCount++
+						return inner.execute(stmt, opts)
+					}
+				}
+			},
+			tenant: () => 't1',
+			now: () => new Date('2026-10-07T10:00:00Z')
+		})
+		const fallbackRes = await fallbackApp.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status', 'region'],
+				groupingSets: [['status', 'region'], ['status']],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{}
+		)
+		// 3 unique sets: ['status', 'region'], ['status'], and internal [] for totals.
+		expect(fallbackExecCount).toBe(3)
+		expect(fallbackRes.totals.revenue).toBe(350)
+		expect(fallbackRes.groupingSets[0].rows).toHaveLength(3)
+		expect(fallbackRes.groupingSets[1].rows).toHaveLength(2)
+
+		// Validation rejects manyToMany and dims outside groupBy.
+		await expect(
+			app.query(
+				{
+					dataset: 'orders',
+					measures: ['orders'],
+					groupBy: ['tag'],
+					groupingSets: [['tag']] as never
+				},
+				{}
+			)
+		).rejects.toMatchObject({ code: 'invalid_query' })
+		await expect(
+			app.query(
+				{
+					dataset: 'orders',
+					measures: ['orders'],
+					groupBy: ['status'],
+					groupingSets: [['region']] as never
+				},
+				{}
+			)
+		).rejects.toMatchObject({ code: 'invalid_query' })
+
+		// Postgres and ClickHouse SQL emit bounded per-grouping-set limits.
+		const pgExplainApp = createAnalytics({
+			datasets: [orders],
+			sources: { db: { dialect: postgresDialect(), execute: async () => [] } },
+			tenant: () => 't1',
+			now: () => new Date('2026-10-07T10:00:00Z')
+		})
+		const pgStmts = await pgExplainApp.explain(
+			{
+				dataset: 'orders',
+				measures: ['revenue'],
+				groupBy: ['status', 'region'],
+				groupingSets: [['status', 'region'], ['status']],
+				limit: 25,
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{}
+		)
+		expect(pgStmts).toHaveLength(1)
+		expect(pgStmts[0]?.text).toContain('GROUP BY GROUPING SETS')
+		expect(pgStmts[0]?.text).toContain(
+			'row_number() OVER (PARTITION BY "_gs"."__gid"'
+		)
+		expect(pgStmts[0]?.text).toContain('WHERE "_lim"."__rn" <= 26')
+
+		const chExplainApp = createAnalytics({
+			datasets: [sales],
+			sources: {
+				db: { dialect: clickhouseDialect(), execute: async () => [] }
+			},
+			tenant: () => 't1',
+			authorizeField: () => true,
+			now: () => new Date('2026-10-07T10:00:00Z')
+		})
+		const chStmts = await chExplainApp.explain(
+			{
+				dataset: 'sales',
+				measures: ['revenue'],
+				groupBy: ['status', 'customer'],
+				groupingSets: [['status', 'customer'], ['status']],
+				limit: 25,
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{}
+		)
+		expect(chStmts).toHaveLength(1)
+		expect(chStmts[0]?.text).toContain('GROUP BY GROUPING SETS')
+		expect(chStmts[0]?.text).toContain('LIMIT 26 BY `__gid`')
 	})
 })

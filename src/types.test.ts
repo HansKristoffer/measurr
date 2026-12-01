@@ -1,6 +1,7 @@
 import { describe, expectTypeOf, test } from 'bun:test'
 import {
 	type AccessKey,
+	type AggregateFn,
 	allTenants,
 	type AnalyticsContext,
 	type AnalyticsDataset,
@@ -18,14 +19,18 @@ import {
 	type Ratio,
 	type ResultPeriod,
 	type RestrictedFieldKey,
+	type RollupMeasureMappingFor,
 	contains,
 	createAnalytics,
+	crossGroupingSets,
 	defineDataset,
+	defineRollup,
 	dimension,
 	duration,
 	endsWith,
 	eq,
 	type Expr,
+	hierarchySets,
 	caseWhen,
 	coalesce,
 	type DatasetQuery,
@@ -38,11 +43,15 @@ import {
 	literal,
 	lower,
 	measure,
+	type MinorUnits,
+	mixedCurrency,
 	notExists,
 	queryDefiner,
+	rowColumn,
 	startsWith,
 	table,
-	toText
+	toText,
+	withRollups
 } from './index.js'
 import { postgresDialect } from './dialects/postgres.js'
 import { queryBatch, streamBatch, toHttpError } from './handler.js'
@@ -1581,6 +1590,13 @@ describe('integrations', () => {
 						prefix?: string | undefined
 						suffix?: string | undefined
 						trend?: 'up' | 'down' | 'flat' | undefined
+						money?:
+							| {
+									currency: string | null
+									minorUnits: number | null
+									unit: 'minor' | 'major'
+							  }
+							| undefined
 				  }
 				| undefined
 			>()
@@ -2067,6 +2083,605 @@ describe('developer experience', () => {
 			notExists(table<{ orderId: string }>('refunds'), (r) =>
 				r.col('orderId').eq(order.col('id'))
 			)
+		})
+	})
+
+	test('custom QueryCaps, utility types, and groupingSets typing', () => {
+		typeOnly(async () => {
+			type WideCtx = { tenantId: string }
+			const c: WideCtx = { tenantId: 't1' }
+			const wide = createAnalytics({
+				datasets: [orders],
+				sources: { db: source },
+				tenant: (caller: WideCtx) => caller.tenantId,
+				maxMeasures: 6,
+				maxGroupBy: 3
+			})
+			const narrow = createAnalytics({
+				datasets: [orders],
+				sources: { db: source },
+				tenant: (caller: WideCtx) => caller.tenantId,
+				maxMeasures: 2,
+				maxGroupBy: 1
+			})
+
+			// Wide caps accept 6 measures & 3 groupBy, reject 7 measures & 4 groupBy.
+			await wide.query(
+				{
+					dataset: 'orders',
+					measures: [
+						'orders',
+						'revenue',
+						'averageAmount',
+						'averageRating',
+						'customers',
+						'refunded'
+					],
+					groupBy: ['status', 'region', 'day']
+				},
+				c
+			)
+			await wide.query(
+				{
+					dataset: 'orders',
+					// @ts-expect-error exceeds maxMeasures: 6
+					measures: [
+						'orders',
+						'revenue',
+						'averageAmount',
+						'averageRating',
+						'customers',
+						'refunded',
+						'paidShare'
+					]
+				},
+				c
+			)
+			await wide.query(
+				{
+					dataset: 'orders',
+					measures: ['orders'],
+					// @ts-expect-error exceeds maxGroupBy: 3
+					groupBy: ['status', 'region', 'day', 'month']
+				},
+				c
+			)
+
+			// Narrow caps reject 3 measures & 2 groupBy.
+			await narrow.query(
+				{
+					dataset: 'orders',
+					// @ts-expect-error exceeds maxMeasures: 2
+					measures: ['orders', 'revenue', 'refunded']
+				},
+				c
+			)
+			await narrow.query(
+				{
+					dataset: 'orders',
+					measures: ['orders'],
+					// @ts-expect-error exceeds maxGroupBy: 1
+					groupBy: ['status', 'region']
+				},
+				c
+			)
+
+			// Utility types & helpers preserve raised caps on `wide`.
+			type WideKey = AnalyticsDatasetKey<typeof wide>
+			expectTypeOf<WideKey>().toEqualTypeOf<'orders'>()
+			type WideDs = AnalyticsDataset<typeof wide, 'orders'>
+			expectTypeOf<WideDs['key']>().toEqualTypeOf<'orders'>()
+
+			const defineWideQuery = queryDefiner<typeof wide>()
+			const savedWide = defineWideQuery({
+				dataset: 'orders',
+				measures: [
+					'orders',
+					'revenue',
+					'averageAmount',
+					'averageRating',
+					'customers',
+					'refunded'
+				],
+				groupBy: ['status', 'region', 'day']
+			})
+			type SavedWideRes = AnalyticsResult<typeof wide, typeof savedWide>
+			expectTypeOf<SavedWideRes['totals']['orders']>().toEqualTypeOf<number>()
+
+			const runWide = <const Q extends AnalyticsQuery<typeof wide, Q>>(q: Q) =>
+				wide.query(q, c)
+			await runWide(savedWide)
+			await queryBatch(wide, { w: savedWide }, c)
+
+			// Grouping sets preserve literal tuples and per-set row types.
+			const hSets = hierarchySets(['status', 'region'])
+			expectTypeOf(hSets).toEqualTypeOf<
+				readonly [
+					readonly ['status', 'region'],
+					readonly ['status'],
+					readonly []
+				]
+			>()
+			const cSets = crossGroupingSets([['status'], []], [['region'], []])
+			expectTypeOf(cSets).toEqualTypeOf<
+				readonly [
+					readonly ['status', 'region'],
+					readonly ['status'],
+					readonly ['region'],
+					readonly []
+				]
+			>()
+
+			const gsRes = await wide.query(
+				{
+					dataset: 'orders',
+					measures: ['orders', 'revenue'],
+					groupBy: ['status', 'region'],
+					groupingSets: hSets,
+					compare: 'previousPeriod'
+				},
+				c
+			)
+			expectTypeOf(gsRes.groupingSets[0].groupBy).toEqualTypeOf<
+				readonly ['status', 'region']
+			>()
+			expectTypeOf(gsRes.groupingSets[0].rows[0]?.status).toEqualTypeOf<
+				{ key: 'OPEN' | 'PAID' | 'REFUNDED'; label: string } | undefined
+			>()
+			expectTypeOf(gsRes.groupingSets[1].groupBy).toEqualTypeOf<
+				readonly ['status']
+			>()
+			expectTypeOf(gsRes.groupingSets[2].groupBy).toEqualTypeOf<readonly []>()
+			expectTypeOf(gsRes.previous.groupingSets[0].groupBy).toEqualTypeOf<
+				readonly ['status', 'region']
+			>()
+
+			// groupingSets rejects dimensions outside groupBy and rejects manyToMany.
+			await wide.query(
+				{
+					dataset: 'orders',
+					measures: ['orders'],
+					groupBy: ['status'],
+					// @ts-expect-error region is not in groupBy
+					groupingSets: [['region']]
+				},
+				c
+			)
+			await wide.query(
+				{
+					dataset: 'orders',
+					measures: ['orders'],
+					groupBy: ['tag'],
+					// @ts-expect-error manyToMany disallowed in groupingSets
+					groupingSets: [['tag']]
+				},
+				c
+			)
+		})
+	})
+
+	test('money measures, MinorUnits brand, and compile-time currency requirement', () => {
+		typeOnly(async () => {
+			type Pay = {
+				id: string
+				tenantId: string
+				currency: string
+				amountMinor: number
+				amountMajor: number
+				createdAt: Date
+			}
+			const pay = table<Pay>('pay')
+			const noCol = defineDataset({
+				key: 'pay_no_col',
+				label: 'Pay',
+				description: 'No currency column.',
+				from: pay,
+				tenantColumn: pay.col('tenantId'),
+				time: { created: { column: pay.col('createdAt'), label: 'Created' } },
+				measures: {
+					minor: measure.sum(pay.col('amountMinor'), {
+						label: 'Minor',
+						money: { unit: 'minor' }
+					}),
+					major: measure.sum(pay.col('amountMajor'), {
+						label: 'Major',
+						money: { unit: 'major' }
+					})
+				},
+				dimensions: {}
+			})
+			const withCol = defineDataset({
+				key: 'pay_with_col',
+				label: 'Pay with col',
+				description: 'Has currency column.',
+				from: pay,
+				tenantColumn: pay.col('tenantId'),
+				currencyColumn: pay.col('currency'),
+				time: { created: { column: pay.col('createdAt'), label: 'Created' } },
+				measures: {
+					minor: measure.sum(pay.col('amountMinor'), {
+						label: 'Minor',
+						money: { unit: 'minor' }
+					})
+				},
+				dimensions: {}
+			})
+
+			// Dataset with currencyColumn does NOT require currency hook.
+			createAnalytics({
+				datasets: [withCol],
+				sources: { db: source },
+				tenant: () => 't1'
+			})
+
+			// Dataset with money measure and NO currencyColumn REQUIRES currency hook.
+			// @ts-expect-error currency hook is required
+			createAnalytics({
+				datasets: [noCol],
+				sources: { db: source },
+				tenant: () => 't1'
+			})
+
+			// Fail-closed CurrencyScope rejects null / undefined at compile time.
+			createAnalytics({
+				datasets: [noCol],
+				sources: { db: source },
+				tenant: () => 't1',
+				// @ts-expect-error null is not a valid CurrencyScope
+				currency: () => null
+			})
+
+			const moneyApp = createAnalytics({
+				datasets: [noCol],
+				sources: { db: source },
+				tenant: () => 't1',
+				currency: (ctx: { multi: boolean }) =>
+					ctx.multi ? mixedCurrency : 'EUR'
+			})
+			const res = await moneyApp.query(
+				{ dataset: 'pay_no_col', measures: ['minor', 'major'] },
+				{ multi: false }
+			)
+			expectTypeOf(res.totals.minor).toEqualTypeOf<MinorUnits | null>()
+			expectTypeOf(res.totals.major).toEqualTypeOf<number | null>()
+			// MinorUnits is assignable to number, but plain number is not MinorUnits.
+			const asNum: number | null = res.totals.minor
+			void asNum
+			// @ts-expect-error plain number is not MinorUnits
+			const notMinor: MinorUnits = 100
+			void notMinor
+		})
+	})
+
+	test('rowColumn overloads, drill-down projection, search gating, and access folding', () => {
+		typeOnly(async () => {
+			type Inv = {
+				id: string
+				tenantId: string
+				currency: string
+				reference: string | null
+				amountMinor: number
+				amountMajor: number
+				internalNote: string | null
+				createdAt: Date
+			}
+			const inv = table<Inv>('inv')
+
+			// searchable is rejected on non-string columns
+			rowColumn(inv.col('amountMinor'), {
+				label: 'Amount',
+				// @ts-expect-error searchable is only valid for string columns
+				searchable: true
+			})
+
+			const dsWithRows = defineDataset({
+				key: 'inv_rows',
+				label: 'Invoices',
+				description: 'With rows.',
+				from: inv,
+				tenantColumn: inv.col('tenantId'),
+				currencyColumn: inv.col('currency'),
+				time: { created: { column: inv.col('createdAt'), label: 'Created' } },
+				measures: { count: measure.count({ label: 'Count' }) },
+				dimensions: {},
+				rows: {
+					key: inv.col('id'),
+					columns: {
+						id: rowColumn(inv.col('id'), { label: 'ID' }),
+						reference: rowColumn(inv.col('reference'), {
+							label: 'Ref',
+							searchable: true
+						}),
+						amountMinor: rowColumn(inv.col('amountMinor'), {
+							label: 'Minor',
+							money: { unit: 'minor' }
+						}),
+						amountMajor: rowColumn(inv.col('amountMajor'), {
+							label: 'Major',
+							money: { unit: 'major' }
+						}),
+						secret: rowColumn(inv.col('internalNote'), {
+							label: 'Secret',
+							access: 'row_secret'
+						})
+					},
+					defaultSort: [{ by: 'id', direction: 'asc' }]
+				}
+			})
+
+			const dsNoSearch = defineDataset({
+				key: 'inv_no_search',
+				label: 'No search',
+				description: 'Rows without searchable cols.',
+				from: inv,
+				tenantColumn: inv.col('tenantId'),
+				time: { created: { column: inv.col('createdAt'), label: 'Created' } },
+				measures: { count: measure.count({ label: 'Count' }) },
+				dimensions: {},
+				rows: {
+					key: inv.col('id'),
+					columns: {
+						id: rowColumn(inv.col('id'), { label: 'ID' })
+					},
+					defaultSort: [{ by: 'id', direction: 'asc' }]
+				}
+			})
+
+			const dsNoRows = defineDataset({
+				key: 'inv_no_rows',
+				label: 'No rows',
+				description: 'No rows config.',
+				from: inv,
+				tenantColumn: inv.col('tenantId'),
+				time: { created: { column: inv.col('createdAt'), label: 'Created' } },
+				measures: { count: measure.count({ label: 'Count' }) },
+				dimensions: {}
+			})
+
+			// Restricted rowColumn folds into AccessKey and RestrictedFieldKey
+			expectTypeOf<AccessKey<typeof dsWithRows>>().toEqualTypeOf<'row_secret'>()
+			expectTypeOf<
+				RestrictedFieldKey<typeof dsWithRows>
+			>().toEqualTypeOf<'secret'>()
+
+			const app = createAnalytics({
+				datasets: [dsWithRows, dsNoSearch, dsNoRows],
+				sources: { db: source },
+				tenant: () => 't1',
+				authorizeField: () => true
+			})
+
+			// Projected columns infer MinorUnits vs number vs string | null
+			const projected = await app.rows(
+				{ dataset: 'inv_rows' },
+				{},
+				{
+					columns: ['id', 'amountMinor', 'amountMajor', 'reference'],
+					search: 'abc'
+				}
+			)
+			expectTypeOf(projected.rows[0]?.id).toEqualTypeOf<string | undefined>()
+			expectTypeOf(projected.rows[0]?.amountMinor).toEqualTypeOf<
+				MinorUnits | undefined
+			>()
+			expectTypeOf(projected.rows[0]?.amountMajor).toEqualTypeOf<
+				number | undefined
+			>()
+			expectTypeOf(projected.rows[0]?.reference).toEqualTypeOf<
+				string | null | undefined
+			>()
+			// Omitted includeTotal narrows totalCount to undefined; includeTotal: true narrows to number
+			expectTypeOf(projected.totalCount).toEqualTypeOf<undefined>()
+			const withTotal = await app.rows(
+				{ dataset: 'inv_rows' },
+				{},
+				{ columns: ['id'], includeTotal: true }
+			)
+			expectTypeOf(withTotal.totalCount).toEqualTypeOf<number>()
+			const dynamicTotal = await app.rows(
+				{ dataset: 'inv_rows' },
+				{},
+				{ columns: ['id'], includeTotal: Math.random() > 0.5 }
+			)
+			expectTypeOf(dynamicTotal.totalCount).toEqualTypeOf<number | undefined>()
+
+			// Search disallowed when dataset has no searchable column
+			await app.rows(
+				{ dataset: 'inv_no_search' },
+				{},
+				{
+					// @ts-expect-error no searchable columns on inv_no_search
+					search: 'abc'
+				}
+			)
+
+			// Dataset without rows config disallowed in analytics.rows
+			await app.rows(
+				{
+					// @ts-expect-error inv_no_rows has no rows config
+					dataset: 'inv_no_rows'
+				},
+				{}
+			)
+		})
+	})
+
+	test('defineRollup and withRollups type safety', () => {
+		typeOnly(() => {
+			// Non-distributive RollupMeasureMappingFor resolves wide AggregateFn to never
+			type WideMeasure = {
+				readonly kind: 'aggregate'
+				readonly result: 'number'
+				readonly fn: AggregateFn
+				readonly moneyUnit: undefined
+				readonly label: string
+				readonly description: string | undefined
+				readonly access: string | undefined
+				readonly node: never
+			}
+			expectTypeOf<
+				RollupMeasureMappingFor<WideMeasure>
+			>().toEqualTypeOf<never>()
+
+			type Ev = {
+				id: string
+				tenantId: string
+				status: 'paid' | 'open'
+				amount: number
+				createdAt: Date
+			}
+			type EvRollup = {
+				tenantId: string
+				bucket: Date
+				bucketDate: string
+				status: 'paid' | 'open'
+				cnt: number
+				amtSum: number
+				amtAvg: number
+			}
+			const ev = table<Ev>('ev')
+			const ru = table<EvRollup>('ev_ru')
+
+			const ds = defineDataset({
+				key: 'ev',
+				label: 'Events',
+				description: 'Events.',
+				from: ev,
+				tenantColumn: ev.col('tenantId'),
+				time: { created: { column: ev.col('createdAt'), label: 'Created' } },
+				measures: {
+					count: measure.count({ label: 'Count' }),
+					avgAmt: measure.avg(ev.col('amount'), { label: 'Avg' }),
+					distinct: measure.countDistinct(ev.col('id'), { label: 'Distinct' })
+				},
+				dimensions: (d) => ({
+					status: d.enum(ev.col('status'), {
+						label: 'Status',
+						labels: { paid: 'Paid', open: 'Open' }
+					})
+				})
+			})
+
+			const tenantless = defineDataset({
+				key: 'global_ev',
+				label: 'Global',
+				description: 'No tenant.',
+				from: ev,
+				tenantColumn: null,
+				time: { created: { column: ev.col('createdAt'), label: 'Created' } },
+				measures: { count: measure.count({ label: 'Count' }) },
+				dimensions: {}
+			})
+
+			// Valid rollup preserves exact dataset type via withRollups
+			const okRollup = defineRollup(ds, {
+				key: 'daily',
+				from: ru,
+				tenantColumn: ru.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ru.col('bucket'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: { status: ru.col('status') },
+				measures: {
+					count: ru.col('cnt'),
+					avgAmt: { sum: ru.col('amtSum'), count: ru.col('cnt') }
+				}
+			})
+			const wrapped = withRollups(ds, [okRollup])
+			expectTypeOf(wrapped).toEqualTypeOf<typeof ds>()
+
+			// Rejects pre-averaged Expr for avg measure
+			defineRollup(ds, {
+				key: 'bad_avg',
+				from: ru,
+				tenantColumn: ru.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ru.col('bucket'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: {},
+				measures: {
+					// @ts-expect-error avg requires { sum, count }, not a single Expr
+					avgAmt: ru.col('amtAvg')
+				}
+			})
+
+			// Rejects countDistinct in rollup measures
+			defineRollup(ds, {
+				key: 'bad_distinct',
+				from: ru,
+				tenantColumn: ru.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ru.col('bucket'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: {},
+				measures: {
+					// @ts-expect-error countDistinct cannot be mapped on a rollup
+					distinct: ru.col('cnt')
+				}
+			})
+
+			// Rejects missing preScoped
+			// @ts-expect-error preScoped is required
+			defineRollup(ds, {
+				key: 'no_prescoped',
+				from: ru,
+				tenantColumn: ru.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ru.col('bucket'),
+					timezone: 'UTC'
+				},
+				dimensions: {},
+				measures: { count: ru.col('cnt') }
+			})
+
+			// Rejects columnType: 'date' with grain: 'hour'
+			defineRollup(ds, {
+				key: 'bad_date_hour',
+				from: ru,
+				tenantColumn: ru.col('tenantId'),
+				// @ts-expect-error columnType 'date' cannot use grain 'hour'
+				time: {
+					field: 'created',
+					grain: 'hour',
+					column: ru.col('bucketDate'),
+					columnType: 'date',
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: {},
+				measures: { count: ru.col('cnt') }
+			})
+
+			// Tenantless dataset requires tenantColumn: null on rollup
+			defineRollup(tenantless, {
+				key: 'bad_tenant',
+				from: ru,
+				// @ts-expect-error tenantless dataset requires tenantColumn: null
+				tenantColumn: ru.col('tenantId'),
+				time: {
+					field: 'created',
+					grain: 'day',
+					column: ru.col('bucket'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: {},
+				measures: { count: ru.col('cnt') }
+			})
 		})
 	})
 })

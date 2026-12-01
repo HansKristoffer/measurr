@@ -81,6 +81,7 @@ export function clickhouseDialect(
 	const renderer: SqlRenderer = {
 		name: 'clickhouse',
 		supportsFinal: true,
+		limitByGroupingMask: true,
 		quote: (identifier) =>
 			identifier.includes('\\') || identifier.includes('`')
 				? `\`${identifier.replaceAll('\\', '\\\\').replaceAll('`', '\\`')}\``
@@ -153,8 +154,8 @@ export function clickhouseDialect(
 			}
 			return `hasAny(${item}, [${values.join(', ')}])`
 		},
-		timeBucket(unit, expr, timezone) {
-			const local = zone(expr, timezone)
+		timeBucket(unit, expr, timezone, dateOnly) {
+			const local = dateOnly ? `toDate(${expr})` : zone(expr, timezone)
 			switch (unit) {
 				case 'hour':
 					return `formatDateTime(toStartOfHour(${local}), '%Y-%m-%dT%H:00')`
@@ -170,10 +171,10 @@ export function clickhouseDialect(
 					return `toString(toStartOfYear(${local}))`
 			}
 		},
-		timePart: (part, expr, timezone) =>
-			part === 'isodow'
-				? `toDayOfWeek(${zone(expr, timezone)})`
-				: `toHour(${zone(expr, timezone)})`
+		timePart: (part, expr, timezone, dateOnly) => {
+			const local = dateOnly ? `toDate(${expr})` : zone(expr, timezone)
+			return part === 'isodow' ? `toDayOfWeek(${local})` : `toHour(${local})`
+		}
 	}
 
 	const settingsClause = (hasGroupingSets: boolean): string => {

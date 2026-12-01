@@ -52,14 +52,17 @@ export const orderTrend = defineMetric({
 	kind: 'timeseries',
 	description: 'Orders over time, optionally split by status',
 	filterSchema: z.object({ byStatus: z.boolean().optional() }),
-	query: ({ bucket, filters }) => ({
-		dataset: 'orders',
-		measures: ['orders'],
-		groupBy: filters.byStatus ? [bucket, 'status'] : [bucket]
-	}),
+	query: ({ bucket, filters }) => {
+		const dim = bucket === 'hour' ? 'day' : bucket
+		return {
+			dataset: 'orders',
+			measures: ['orders'],
+			groupBy: filters.byStatus ? [dim, 'status'] : [dim]
+		}
+	},
 	shape: (result, { bucket, filters }) =>
 		presentTimeseries(result, {
-			bucket,
+			bucket: bucket === 'hour' ? 'day' : bucket,
 			measure: 'orders',
 			series: filters.byStatus ? 'status' : undefined,
 			keys: { orders: 'volume' },

@@ -4,8 +4,7 @@
 		".": {
 			"release-type": "node",
 			"package-name": "measurr",
-			"include-component-in-tag": false,
-			"bump-minor-pre-major": true
+			"include-component-in-tag": false
 		}
 	}
 }

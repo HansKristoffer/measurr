@@ -2701,14 +2701,14 @@ function compileExpr(
 				kind: 'timeBucket',
 				unit: node.unit,
 				item: compileExpr(node.item, slots, nowMs),
-				timezone: node.timezone
+				timezone: node.dateOnly ? 'UTC' : node.timezone
 			}
 		case 'timePart':
 			return {
 				kind: 'timePart',
 				part: node.part,
 				item: compileExpr(node.item, slots, nowMs),
-				timezone: node.timezone
+				timezone: node.dateOnly ? 'UTC' : node.timezone
 			}
 	}
 }
@@ -2870,6 +2870,7 @@ async function evaluate(
 			)
 			const groups =
 				keys.length > 0 ? groupBy(matching, keys, context) : [matching]
+			const setRows: Row[] = []
 			for (let g = 0; g < groups.length; g++) {
 				const group = groups[g] as Scope[]
 				const row: Row = {}
@@ -2883,7 +2884,27 @@ async function evaluate(
 						row[item.alias] = groupValue(item.node, group, context)
 					}
 				}
-				rows.push(row)
+				setRows.push(row)
+			}
+			if (statement.perGroupingSetLimit) {
+				const { limit, orderBy: setOrder } = statement.perGroupingSetLimit
+				if (setOrder.length > 0) {
+					setRows.sort((a, b) => {
+						for (const { index, direction } of setOrder) {
+							const alias = compiledSelect[index]?.alias
+							if (!alias) continue
+							const diff = compareForOrder(a[alias], b[alias])
+							if (diff !== 0) return direction === 'asc' ? diff : -diff
+						}
+						return 0
+					})
+				}
+				const cap = Math.trunc(limit)
+				for (let r = 0; r < setRows.length && r < cap; r++) {
+					rows.push(setRows[r] as Row)
+				}
+			} else {
+				for (let r = 0; r < setRows.length; r++) rows.push(setRows[r] as Row)
 			}
 		}
 	} else {
@@ -2894,38 +2915,73 @@ async function evaluate(
 			return item.node
 		})
 
-		// Without GROUP BY the aggregates are over every row, also when there are none.
-		const groups =
-			groupKeys.length > 0 ? groupBy(matching, groupKeys, context) : [matching]
-		rows = new Array<Row>(groups.length)
-		for (let g = 0; g < groups.length; g++) {
-			const group = groups[g] as Scope[]
-			const row: Row = {}
-			for (let s = 0; s < compiledSelect.length; s++) {
-				const item = compiledSelect[s]
-				if (item) row[item.alias] = groupValue(item.node, group, context)
+		const hasAggregates = statement.select.some((item) =>
+			someNode(item.node, (n) => n.kind === 'aggregate')
+		)
+		if (groupKeys.length === 0 && !hasAggregates) {
+			rows = new Array<Row>(matching.length)
+			for (let i = 0; i < matching.length; i++) {
+				const scope = matching[i] as Scope
+				const row: Row = {}
+				for (let s = 0; s < compiledSelect.length; s++) {
+					const item = compiledSelect[s]
+					if (item) row[item.alias] = evalNode(item.node, scope, context)
+				}
+				rows[i] = row
 			}
-			rows[g] = row
+		} else {
+			// Without GROUP BY the aggregates are over every row, also when there are none.
+			const groups =
+				groupKeys.length > 0
+					? groupBy(matching, groupKeys, context)
+					: [matching]
+			rows = new Array<Row>(groups.length)
+			for (let g = 0; g < groups.length; g++) {
+				const group = groups[g] as Scope[]
+				const row: Row = {}
+				for (let s = 0; s < compiledSelect.length; s++) {
+					const item = compiledSelect[s]
+					if (item) row[item.alias] = groupValue(item.node, group, context)
+				}
+				rows[g] = row
+			}
 		}
 	}
 
 	if (statement.orderBy.length > 0 && rows.length > 1) {
-		const order = statement.orderBy.map(({ index, direction }) => ({
+		const order = statement.orderBy.map(({ index, direction, nulls }) => ({
 			alias: statement.select[index]?.alias ?? '',
-			asc: direction === 'asc'
+			asc: direction === 'asc',
+			nulls
 		}))
 		rows.sort((a, b) => {
 			for (let i = 0; i < order.length; i++) {
 				const entry = order[i]
 				if (!entry) continue
-				const sorted = compareForOrder(a[entry.alias], b[entry.alias])
+				const av = a[entry.alias]
+				const bv = b[entry.alias]
+				if (entry.nulls !== undefined) {
+					const aNull = av === null || av === undefined
+					const bNull = bv === null || bv === undefined
+					if (aNull && bNull) continue
+					if (aNull) return entry.nulls === 'first' ? -1 : 1
+					if (bNull) return entry.nulls === 'first' ? 1 : -1
+				}
+				const sorted = compareForOrder(av, bv)
 				if (sorted !== 0) return entry.asc ? sorted : -sorted
 			}
 			return 0
 		})
 	}
 
-	return statement.limit === null ? rows : rows.slice(0, statement.limit)
+	const offset =
+		statement.offset !== undefined &&
+		statement.offset !== null &&
+		statement.offset > 0
+			? Math.trunc(statement.offset)
+			: 0
+	if (statement.limit === null) return offset > 0 ? rows.slice(offset) : rows
+	return rows.slice(offset, offset + Math.trunc(statement.limit))
 }
 
 /** The columns a statement reads from each table, join conditions included. */
@@ -3477,6 +3533,13 @@ function groupValue(
 				groupValue(node.left, group, context),
 				groupValue(node.right, group, context)
 			)
+		case 'coalesce': {
+			for (let i = 0; i < node.items.length; i++) {
+				const value = groupValue(node.items[i] as EvalNode, group, context)
+				if (value !== null && value !== undefined) return value
+			}
+			return null
+		}
 		default: {
 			const first = group[0]
 			return first ? evalNode(node, first, context) : null
@@ -3488,7 +3551,7 @@ function aggregate(
 	node: Extract<EvalNode, { kind: 'aggregate' }>,
 	group: readonly Scope[],
 	context: Context
-): number | null {
+): number | string | null {
 	const { fn, arg, where } = node
 
 	if (fn === 'count' || !arg) {
@@ -3547,22 +3610,46 @@ function aggregate(
 	}
 
 	if (fn === 'min' || fn === 'max') {
-		let best: number | null = null
+		let bestNum: number | null = null
+		let bestStr: string | null = null
+		let isString =
+			arg.kind === 'toText' ||
+			(arg.kind === 'coalesce' &&
+				arg.items.some((item) => item.kind === 'toText'))
 		for (let i = 0; i < group.length; i++) {
 			const scope = group[i] as Scope
 			if (where && !isTrue(evalNode(where, scope, context))) continue
 			const raw = evalNode(arg, scope, context)
 			if (raw === null) continue
+			if (isString) {
+				const str = String(raw)
+				if (bestStr === null || (fn === 'min' ? str < bestStr : str > bestStr))
+					bestStr = str
+				continue
+			}
 			const num =
 				typeof raw === 'number'
 					? Number.isNaN(raw)
 						? null
 						: raw
 					: decodeNumber(raw)
-			if (num === null) continue
-			if (best === null || (fn === 'min' ? num < best : num > best)) best = num
+			if (num === null) {
+				if (typeof raw === 'string') {
+					isString = true
+					bestStr = bestNum !== null ? String(bestNum) : null
+					if (
+						bestStr === null ||
+						(fn === 'min' ? raw < bestStr : raw > bestStr)
+					) {
+						bestStr = raw
+					}
+				}
+				continue
+			}
+			if (bestNum === null || (fn === 'min' ? num < bestNum : num > bestNum))
+				bestNum = num
 		}
-		return best
+		return isString ? bestStr : bestNum
 	}
 
 	// Median / percentile: collect numeric values once and sort only when needed.

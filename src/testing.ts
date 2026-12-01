@@ -6,6 +6,7 @@
  */
 import {
 	type AnalyticsSource,
+	type CurrencyScope,
 	createAnalytics,
 	isAnalyticsError
 } from './analytics.js'
@@ -17,9 +18,17 @@ import {
 	measure
 } from './dataset.js'
 import type { AnyMetric, MetricRegistry } from './metrics.js'
-import type { PeriodInput } from './period.js'
+import {
+	type PeriodInput,
+	addDays,
+	comparisonPeriod,
+	isoWeekday,
+	localDate,
+	resolvePeriod
+} from './period.js'
 import { type Tenant, type TenantId, allTenants } from './plan.js'
 import { MAX_MEASURES } from './query.js'
+import { isPeriodAlignedToGrain } from './rollup.js'
 
 export type ContractCheck = {
 	name: string
@@ -43,6 +52,8 @@ export type ContractOptions = {
 	/** Defaults to the last 365 days. */
 	period?: PeriodInput
 	now?: () => Date
+	/** Currency scope when testing a dataset with money measures and no `currencyColumn`. */
+	currency?: CurrencyScope
 }
 
 const COUNT = '__contractCount'
@@ -101,6 +112,9 @@ export async function checkDatasetContract(
 		tenant: (ctx: { tenant: Tenant }) => ctx.tenant,
 		authorizeField: () => true,
 		timezone: () => timezone,
+		...(options.currency !== undefined && {
+			currency: () => options.currency as CurrencyScope
+		}),
 		...(options.now && { now: options.now })
 	})
 
@@ -300,7 +314,328 @@ export async function checkDatasetContract(
 		})
 	}
 
+	if (dataset.rollups && dataset.rollups.length > 0) {
+		const rollupReport = await checkRollupParity(options)
+		checks.push(...rollupReport.checks)
+	}
+
 	return { ok: checks.every((entry) => entry.ok), checks }
+}
+
+function numbersMatch(a: unknown, b: unknown): boolean {
+	if (a === b) return true
+	if (typeof a === 'number' && typeof b === 'number') {
+		return Math.abs(a - b) <= 1e-9 * Math.max(1, Math.abs(a), Math.abs(b))
+	}
+	return false
+}
+
+function compareProbeRows(
+	baseRows: readonly ProbeRow[],
+	rollupRows: readonly ProbeRow[],
+	groupDims: readonly string[],
+	measures: readonly string[]
+): string | undefined {
+	if (baseRows.length !== rollupRows.length) {
+		return `row count mismatch: base returned ${baseRows.length}, rollup returned ${rollupRows.length}`
+	}
+	const keyOf = (row: ProbeRow) =>
+		JSON.stringify(
+			groupDims.map((d) => {
+				const cell = row[d]
+				return typeof cell === 'object' && cell !== null ? cell.key : cell
+			})
+		)
+	const byKey = new Map<string, ProbeRow>()
+	for (const row of baseRows) byKey.set(keyOf(row), row)
+
+	for (const rRow of rollupRows) {
+		const k = keyOf(rRow)
+		const bRow = byKey.get(k)
+		if (!bRow) return `rollup returned unexpected group ${k}`
+		for (const m of measures) {
+			if (!numbersMatch(bRow[m], rRow[m])) {
+				return `group ${k} measure ${m}: base=${String(bRow[m])}, rollup=${String(rRow[m])}`
+			}
+		}
+	}
+	return undefined
+}
+
+function compareTotals(
+	baseTotals: Record<string, number | null>,
+	rollupTotals: Record<string, number | null>,
+	measures: readonly string[]
+): string | undefined {
+	for (const m of measures) {
+		if (!numbersMatch(baseTotals[m], rollupTotals[m])) {
+			return `total ${m}: base=${String(baseTotals[m])}, rollup=${String(rollupTotals[m])}`
+		}
+	}
+	return undefined
+}
+
+function defaultAlignedPeriodForGrain(
+	grain: 'hour' | 'day' | 'week' | 'month',
+	timezone: string,
+	now: Date
+): PeriodInput {
+	const today = localDate(now, timezone)
+	if (grain === 'month') {
+		const monthStart = `${today.slice(0, 8)}01`
+		const prevMonthEnd = addDays(monthStart, -1)
+		const startYear = Number(prevMonthEnd.slice(0, 4)) - 1
+		return {
+			from: `${startYear}-${prevMonthEnd.slice(5, 7)}-01` as `${number}-${number}-${number}`,
+			to: prevMonthEnd
+		}
+	}
+	if (grain === 'week') {
+		const thisMonday = addDays(today, -(isoWeekday(today) - 1))
+		const lastSunday = addDays(thisMonday, -1)
+		return {
+			from: addDays(lastSunday, -7 * 52 + 1),
+			to: lastSunday
+		}
+	}
+	return { last: { days: 365 } }
+}
+
+/**
+ * Verifies every declarative rollup attached to `options.dataset` matches the base table
+ * across mapped measures, mapped dimensions, time buckets, and period comparisons.
+ */
+export async function checkRollupParity(
+	options: ContractOptions
+): Promise<ContractReport> {
+	const { dataset } = options
+	const rollups = dataset.rollups ?? []
+	const checks: ContractCheck[] = []
+
+	if (rollups.length === 0) {
+		return { ok: true, checks }
+	}
+
+	const nowFn = options.now ?? (() => new Date())
+	const at = nowFn()
+
+	const check = async (
+		name: string,
+		body: () => Promise<string | undefined>
+	) => {
+		try {
+			const problem = await body()
+			checks.push({ name, ok: problem === undefined, message: problem })
+		} catch (error) {
+			checks.push({
+				name,
+				ok: false,
+				message: error instanceof Error ? error.message : String(error)
+			})
+		}
+	}
+
+	for (const rollup of rollups) {
+		let rollupTz: string
+		if (typeof rollup.time.timezone === 'string') {
+			rollupTz = rollup.time.timezone
+		} else if (options.tenant !== allTenants) {
+			const resolved = await rollup.time.timezone(options.tenant)
+			rollupTz = resolved ?? options.timezone ?? 'UTC'
+		} else {
+			rollupTz = options.timezone ?? 'UTC'
+		}
+		const queryTz = options.timezone ?? rollupTz
+		const period =
+			options.period ??
+			defaultAlignedPeriodForGrain(rollup.time.grain, rollupTz, at)
+
+		// Isolate this rollup on a copy of the dataset so we specifically test parity for `rollup`.
+		const singleRollupDataset: AnyDataset = {
+			...dataset,
+			rollups: [rollup]
+		}
+		let lastRoutedRollup: string | undefined
+		const analytics = createAnalytics({
+			datasets: [singleRollupDataset],
+			sources: { main: options.source },
+			tenant: (ctx: { tenant: Tenant }) => ctx.tenant,
+			authorizeField: () => true,
+			timezone: () => queryTz,
+			...(options.currency !== undefined && {
+				currency: () => options.currency as CurrencyScope
+			}),
+			now: nowFn,
+			onQuery: (event) => {
+				if (event.outcome === 'success') lastRoutedRollup = event.rollup
+			}
+		})
+
+		const mappedMeasures = Object.keys(rollup.measures)
+		if (mappedMeasures.length === 0) continue
+
+		const runPair = async (
+			query: Record<string, unknown>,
+			groupDims: readonly string[],
+			measures: readonly string[],
+			expectComparison = false
+		): Promise<string | undefined> => {
+			const input = {
+				dataset: dataset.key,
+				time: rollup.time.field,
+				period,
+				limit: 100,
+				...query
+			}
+			lastRoutedRollup = undefined
+			const rollupRes = (await analytics.query(
+				input as never,
+				{ tenant: options.tenant },
+				{ useRollups: true }
+			)) as unknown as ProbeResult & {
+				previous?: {
+					rows: ProbeRow[]
+					totals?: Record<string, number | null>
+				}
+			}
+			if (lastRoutedRollup !== rollup.key) {
+				return `query did not route to rollup "${rollup.key}" (routed to ${lastRoutedRollup ?? 'base table'})`
+			}
+			const baseRes = (await analytics.query(
+				input as never,
+				{ tenant: options.tenant },
+				{ useRollups: false }
+			)) as unknown as ProbeResult & {
+				previous?: {
+					rows: ProbeRow[]
+					totals?: Record<string, number | null>
+				}
+			}
+			const totalsDiff = compareTotals(
+				baseRes.totals,
+				rollupRes.totals,
+				measures
+			)
+			if (totalsDiff) return totalsDiff
+			if (groupDims.length > 0) {
+				const rowsDiff = compareProbeRows(
+					baseRes.rows,
+					rollupRes.rows,
+					groupDims,
+					measures
+				)
+				if (rowsDiff) return rowsDiff
+			}
+			if (expectComparison && baseRes.previous && rollupRes.previous) {
+				if (baseRes.previous.totals && rollupRes.previous.totals) {
+					const prevTotalsDiff = compareTotals(
+						baseRes.previous.totals,
+						rollupRes.previous.totals,
+						measures
+					)
+					if (prevTotalsDiff) return `previous ${prevTotalsDiff}`
+				}
+				if (groupDims.length > 0) {
+					const prevRowsDiff = compareProbeRows(
+						baseRes.previous.rows,
+						rollupRes.previous.rows,
+						groupDims,
+						measures
+					)
+					if (prevRowsDiff) return `previous ${prevRowsDiff}`
+				}
+			}
+			return undefined
+		}
+
+		// 1. Ungrouped totals across all mapped measures (in chunks of MAX_MEASURES).
+		for (let i = 0; i < mappedMeasures.length; i += MAX_MEASURES) {
+			const batch = mappedMeasures.slice(i, i + MAX_MEASURES)
+			await check(`rollup ${rollup.key}: totals (${batch.join(', ')})`, () =>
+				runPair({ measures: batch }, [], batch)
+			)
+		}
+
+		const firstBatch = mappedMeasures.slice(0, MAX_MEASURES)
+
+		// 2. Grouped by each mapped dimension.
+		for (const dimKey of Object.keys(rollup.dimensions)) {
+			const dim = dataset.dimensions[dimKey]
+			if (!dim?.groupable) continue
+			await check(`rollup ${rollup.key}: group by ${dimKey}`, () =>
+				runPair(
+					{ measures: firstBatch, groupBy: [dimKey] },
+					[dimKey],
+					firstBatch
+				)
+			)
+		}
+
+		// 3. Grouped by a compatible timeBucket dimension if declared.
+		const grainRank = {
+			hour: 1,
+			day: 2,
+			week: 3,
+			month: 4,
+			quarter: 5,
+			year: 6
+		}
+		for (const [dimKey, dim] of Object.entries<AnyDimension>(
+			dataset.dimensions
+		)) {
+			if (
+				dim.kind === 'timeBucket' &&
+				dim.groupable &&
+				dim.time === rollup.time.field &&
+				grainRank[rollup.time.grain] <= grainRank[dim.unit]
+			) {
+				await check(`rollup ${rollup.key}: timeBucket ${dimKey}`, () =>
+					runPair(
+						{ measures: firstBatch, groupBy: [dimKey] },
+						[dimKey],
+						firstBatch
+					)
+				)
+				break
+			}
+		}
+
+		// 4. Period comparison parity when previous period is also aligned.
+		if (!('all' in period)) {
+			const resolved = resolvePeriod(period, queryTz, at)
+			const prev = comparisonPeriod(resolved, 'previousPeriod')
+			if (
+				isPeriodAlignedToGrain(resolved, rollup.time.grain, rollupTz) &&
+				isPeriodAlignedToGrain(prev, rollup.time.grain, rollupTz)
+			) {
+				await check(`rollup ${rollup.key}: previousPeriod comparison`, () =>
+					runPair(
+						{ measures: firstBatch, compare: 'previousPeriod' },
+						[],
+						firstBatch,
+						true
+					)
+				)
+			}
+		}
+	}
+
+	return { ok: checks.every((entry) => entry.ok), checks }
+}
+
+/** Runs `checkRollupParity` and throws with every failed check listed. */
+export async function assertRollupParity(
+	options: ContractOptions
+): Promise<ContractReport> {
+	const report = await checkRollupParity(options)
+	const failed = report.checks.filter((entry) => !entry.ok)
+	if (failed.length > 0) {
+		const lines = failed.map((entry) => `- ${entry.name}: ${entry.message}`)
+		throw new Error(
+			`Rollups on dataset ${options.dataset.key} break parity:\n${lines.join('\n')}`
+		)
+	}
+	return report
 }
 
 /** Runs `checkDatasetContract` and throws with every failed check listed. */

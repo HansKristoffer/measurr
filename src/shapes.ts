@@ -3,6 +3,7 @@
  * leaderboard. Pure functions over `analytics.query` results, with the previous period when the
  * query compared with it. They add no numbers the result does not hold.
  */
+import type { MoneyUnit } from './dataset.js'
 import type { TimeBucketUnit } from './expr.js'
 import { type TimeBucketKey, bucketStarts } from './period.js'
 import type { ResultFields } from './query.js'
@@ -396,10 +397,20 @@ export function toTimeseries<
 	const currentStarts =
 		'all' in result.period
 			? null
-			: bucketStarts(result.period.from, result.period.to, unit)
+			: bucketStarts(
+					result.period.from,
+					result.period.to,
+					unit,
+					result.period.timezone
+				)
 	const previousStarts =
 		previous && !('all' in previous.period)
-			? bucketStarts(previous.period.from, previous.period.to, unit)
+			? bucketStarts(
+					previous.period.from,
+					previous.period.to,
+					unit,
+					previous.period.timezone
+				)
 			: null
 
 	const buildPoints = (
@@ -659,6 +670,107 @@ function sortNumeric(values: DimensionValue[]): DimensionValue[] {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Currency & money helpers
+
+/** Structured currency metadata attached to presented outputs of `money` measures. */
+export type MoneyMeta = {
+	currency: string | null
+	minorUnits: number | null
+	unit: MoneyUnit
+}
+
+const minorUnitsCache = new Map<string, number>()
+
+/**
+ * Returns the ISO 4217 minor-unit exponent for `currency` (e.g. `2` for `'USD'`/`'EUR'`/`'DKK'`,
+ * `0` for `'JPY'`, `3` for `'KWD'`). Checks `overrides` first for custom or non-ISO codes.
+ */
+export function minorUnitsOf(
+	currency: string,
+	overrides?: Readonly<Record<string, number>>
+): number {
+	const override = overrides?.[currency] ?? overrides?.[currency.toUpperCase()]
+	if (override !== undefined) {
+		if (!Number.isInteger(override) || override < 0) {
+			throw new Error(
+				`minorUnits override for ${currency} must be a non-negative integer, not ${override}`
+			)
+		}
+		return override
+	}
+	const upper = currency.toUpperCase()
+	const cached = minorUnitsCache.get(upper)
+	if (cached !== undefined) return cached
+	try {
+		const digits =
+			new Intl.NumberFormat('en-US', {
+				style: 'currency',
+				currency: upper
+			}).resolvedOptions().maximumFractionDigits ?? 2
+		minorUnitsCache.set(upper, digits)
+		return digits
+	} catch {
+		throw new Error(
+			`Unknown currency code "${currency}": pass minorUnits: { ${currency}: <digits> } if this is a custom currency`
+		)
+	}
+}
+
+/** Formats a monetary value using `Intl.NumberFormat` (scaling from minor units when `unit === 'minor'`). */
+export function formatMoney(
+	value: number,
+	options: {
+		currency: string
+		unit?: MoneyUnit | undefined
+		minorUnits?: number | undefined
+		locale?: string | undefined
+	}
+): string {
+	const digits = options.minorUnits ?? minorUnitsOf(options.currency)
+	const major = options.unit === 'minor' ? value / 10 ** digits : value
+	return new Intl.NumberFormat(options.locale ?? 'en-US', {
+		style: 'currency',
+		currency: options.currency,
+		minimumFractionDigits: digits,
+		maximumFractionDigits: digits
+	}).format(major)
+}
+
+function moneyScaling(
+	result: AnyResult,
+	measureKey: string,
+	scale: MoneyUnit = 'major'
+): { divisor: number; meta: MoneyMeta | undefined } {
+	const money = result.fields?.measures.find(
+		(field) => field.key === measureKey
+	)?.money
+	if (!money) return { divisor: 1, meta: undefined }
+	if (
+		money.unit === 'minor' &&
+		scale === 'major' &&
+		money.currency !== null &&
+		money.minorUnits !== null
+	) {
+		return {
+			divisor: 10 ** money.minorUnits,
+			meta: {
+				currency: money.currency,
+				minorUnits: money.minorUnits,
+				unit: 'major'
+			}
+		}
+	}
+	return {
+		divisor: 1,
+		meta: {
+			currency: money.currency,
+			minorUnits: money.minorUnits,
+			unit: money.unit
+		}
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
 // Presentation: what a dashboard draws. Keys are strings, a missing value is 0, a share is
 // 0-100, and labels, units and chart types are the caller's to choose.
 
@@ -682,6 +794,8 @@ export type KpiOutput = {
 	prefix?: string | undefined
 	suffix?: string | undefined
 	trend?: 'up' | 'down' | 'flat' | undefined
+	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
+	money?: MoneyMeta | undefined
 }
 
 export type TimeSeriesPoint = {
@@ -715,6 +829,8 @@ export type TimeSeriesOutput<
 	kind: 'timeseries'
 	granularity: TimeGranularity
 	series: TimeSeriesSeries<SeriesKey, Meta>[]
+	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
+	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`: the newest buckets are missing. */
 	truncated?: true | undefined
 }
@@ -734,6 +850,8 @@ export type DistributionOutput<Key extends string = string> = {
 	total: number
 	segments: DistributionSegment<Key>[]
 	chartType?: DistributionChartType | undefined
+	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
+	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`. */
 	truncated?: true | undefined
 }
@@ -743,6 +861,8 @@ export type TableColumn<Key extends string = string> = {
 	label: string
 	type?: 'string' | 'number' | 'date' | 'boolean' | undefined
 	nullable?: boolean | undefined
+	/** Present for `money` measure columns; carries currency code, exponent and emitted unit. */
+	money?: MoneyMeta | undefined
 }
 
 export type TableOutput<
@@ -772,6 +892,8 @@ export type PivotOutput = {
 		columnTotals?: number[] | undefined
 		grandTotal?: number | undefined
 	}
+	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
+	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`. */
 	truncated?: true | undefined
 }
@@ -788,6 +910,8 @@ export type LeaderboardOutput<Meta = ScalarMeta | undefined> = {
 	kind: 'leaderboard'
 	items: LeaderboardItem<Meta>[]
 	total?: number | undefined
+	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
+	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`. */
 	truncated?: true | undefined
 }
@@ -893,9 +1017,11 @@ const fieldLabel = (result: AnyResult, key: string) =>
 	result.fields?.measures.find((field) => field.key === key)?.label ??
 	key
 
-type KpiDisplay = Omit<KpiOutput, 'kind' | 'value'> & {
+type KpiDisplay = Omit<KpiOutput, 'kind' | 'value' | 'money'> & {
 	/** A 0-1 share, drawn as 0-100 with the unit `'PERCENTAGE'`. */
 	percent?: boolean | undefined
+	/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+	scale?: MoneyUnit | undefined
 }
 
 /** `R` when it has exactly one measure; otherwise a type that names why `measure` is needed. */
@@ -924,13 +1050,26 @@ export function presentKpi(
 		typeof measureOrDisplay === 'string'
 			? measureOrDisplay
 			: soleMeasure(result)
-	const { percent, ...rest } =
+	const { percent, scale, ...rest } =
 		typeof measureOrDisplay === 'object' ? measureOrDisplay : display
-	const value = toKpi(result, measure as never).value ?? 0
+	const raw = toKpi(result, measure as never).value ?? 0
+	const { divisor, meta } = moneyScaling(result, measure, scale)
+	const value = raw / divisor
 
 	return percent
-		? { kind: 'kpi', value: value * 100, unit: 'PERCENTAGE', ...rest }
-		: { kind: 'kpi', value, ...rest }
+		? {
+				kind: 'kpi',
+				value: value * 100,
+				unit: 'PERCENTAGE',
+				...rest,
+				...(meta && { money: meta })
+			}
+		: {
+				kind: 'kpi',
+				value,
+				...rest,
+				...(meta && { money: meta })
+			}
 }
 
 export function presentTimeseries<
@@ -964,8 +1103,11 @@ export function presentTimeseries<
 		otherLabel?: string | undefined
 		/** Wire key for the folded series. Defaults to `'other'`. */
 		otherKey?: string | undefined
+		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+		scale?: MoneyUnit | undefined
 	}
 ): TimeSeriesOutput {
+	const { divisor, meta } = moneyScaling(result, options.measure, options.scale)
 	const shape = toTimeseries(result, {
 		bucket: options.bucket,
 		measure: options.measure,
@@ -1029,7 +1171,7 @@ export function presentTimeseries<
 				points: series.points.map((point) => ({
 					ts: tsOf(point.bucket),
 					bucket: point.bucket,
-					value: point.value ?? 0
+					value: (point.value ?? 0) / divisor
 				})),
 				...(options.chartType && { chartType: options.chartType })
 			}
@@ -1115,6 +1257,7 @@ export function presentTimeseries<
 		kind: 'timeseries',
 		granularity: shape.unit,
 		series: seriesList.map((item) => item.entry),
+		...(meta && { money: meta }),
 		...truncation(result)
 	}
 }
@@ -1158,12 +1301,15 @@ export function presentDistribution<
 			otherLabel?: string | undefined
 			/** Wire key for the folded segment. Defaults to `'other'`. */
 			otherKey?: string | undefined
+			/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+			scale?: MoneyUnit | undefined
 		}
 ): DistributionOutput {
 	const keys = options.keys as Renames | undefined
 	const labels = options.labels as Renames | undefined
 	const measure = options.measure ?? soleMeasure(result)
 	const by = options.by ?? soleDimension(result, measure)
+	const { divisor, meta } = moneyScaling(result, measure, options.scale)
 	let segments = toDistribution(result, {
 		...options,
 		by: by as By,
@@ -1173,7 +1319,7 @@ export function presentDistribution<
 		return {
 			key,
 			label: labels?.[key] ?? segment.label,
-			value: segment.value ?? 0
+			value: (segment.value ?? 0) / divisor
 		}
 	})
 	const { order } = options
@@ -1219,6 +1365,7 @@ export function presentDistribution<
 			percent: total > 0 ? (segment.value / total) * 100 : 0
 		})),
 		...(options.chartType && { chartType: options.chartType }),
+		...(meta && { money: meta }),
 		...truncation(result)
 	}
 }
@@ -1229,24 +1376,43 @@ export function presentLeaderboard<R extends AnyResult>(
 		SoleOrRequired<'measure', MeasureOf<R>> & {
 			/** What each row carries besides its value, from every measure of the row. */
 			meta?: ((values: MeasureValuesOf<R>) => ScalarMeta) | undefined
+			/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+			scale?: MoneyUnit | undefined
 		}
 ): LeaderboardOutput {
 	const measure = options.measure ?? soleMeasure(result)
 	const by = options.by ?? soleDimension(result, measure)
+	const { divisor, meta } = moneyScaling(result, measure, options.scale)
+	const measureDivisors = new Map<string, number>()
+	for (const field of result.fields?.measures ?? []) {
+		const scaling = moneyScaling(result, field.key, options.scale)
+		if (scaling.divisor !== 1) measureDivisors.set(field.key, scaling.divisor)
+	}
 	return {
 		kind: 'leaderboard',
 		items: toLeaderboard(result, {
 			by: by as DimensionOf<R>,
 			measure: measure as MeasureOf<R>
-		}).items.map((item) => ({
-			rank: item.rank,
-			id: String(item.key),
-			label: item.label,
-			value: item.value ?? 0,
-			...(options.meta && {
-				meta: options.meta(item.values as MeasureValuesOf<R>)
-			})
-		})),
+		}).items.map((item) => {
+			let scaledValues = item.values
+			if (options.meta && measureDivisors.size > 0) {
+				scaledValues = { ...item.values }
+				for (const [mKey, mDiv] of measureDivisors) {
+					const rawVal = scaledValues[mKey]
+					if (typeof rawVal === 'number') scaledValues[mKey] = rawVal / mDiv
+				}
+			}
+			return {
+				rank: item.rank,
+				id: String(item.key),
+				label: item.label,
+				value: (item.value ?? 0) / divisor,
+				...(options.meta && {
+					meta: options.meta(scaledValues as MeasureValuesOf<R>)
+				})
+			}
+		}),
+		...(meta && { money: meta }),
 		...truncation(result)
 	}
 }
@@ -1266,10 +1432,15 @@ export function presentPivot<
 		columns: OtherDimension<DimensionOf<R>, NoInfer<Rows>>
 		measure: MeasureOf<R>
 		totals?: boolean | undefined
+		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+		scale?: MoneyUnit | undefined
 	}
 ): PivotOutput {
+	const { divisor, meta } = moneyScaling(result, options.measure, options.scale)
 	const shape = toPivot(result, options)
-	const values = shape.values.map((cells) => cells.map((cell) => cell ?? 0))
+	const values = shape.values.map((cells) =>
+		cells.map((cell) => (cell ?? 0) / divisor)
+	)
 	let totals: PivotOutput['totals']
 	if (options.totals) {
 		const rowTotals = new Array<number>(values.length)
@@ -1304,6 +1475,7 @@ export function presentPivot<
 		columns: shape.columns.map((column) => column.label),
 		values,
 		...(totals && { totals }),
+		...(meta && { money: meta }),
 		...truncation(result)
 	}
 }
@@ -1332,6 +1504,8 @@ export function presentTable<
 					>
 			  >
 			| undefined
+		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+		scale?: MoneyUnit | undefined
 	} = {}
 ): TableOutput<
 	TableRowOf<
@@ -1347,6 +1521,7 @@ export function presentTable<
 	const labels = options.labels as Renames | undefined
 	const [first] = result.rows
 	const fields = result.fields
+	const columnDivisors = new Map<string, number>()
 	const all: TableColumn[] = fields
 		? [
 				...fields.groupBy.map(
@@ -1361,14 +1536,19 @@ export function presentTable<
 									: 'string'
 					})
 				),
-				...fields.measures.map(
-					(field): TableColumn => ({
+				...fields.measures.map((field): TableColumn => {
+					const scaling = moneyScaling(result, field.key, options.scale)
+					if (scaling.divisor !== 1) {
+						columnDivisors.set(field.key, scaling.divisor)
+					}
+					return {
 						key: field.key,
 						label: field.label,
 						type: 'number',
-						nullable: field.valueType !== 'count'
-					})
-				)
+						nullable: field.valueType !== 'count',
+						...(scaling.meta && { money: scaling.meta })
+					}
+				})
 			]
 		: Object.entries(first ?? {}).map(([key, value]) => ({
 				key,
@@ -1402,7 +1582,8 @@ export function presentTable<
 				const { key, type } = column
 				const value = row[key]
 				if (typeof value !== 'object' || value === null) {
-					record[key] = typeof value === 'number' ? value : null
+					const divisor = columnDivisors.get(key) ?? 1
+					record[key] = typeof value === 'number' ? value / divisor : null
 				} else {
 					const { key: groupKey, label } = value as DimensionValue
 					record[key] = type === 'string' ? label : groupKey

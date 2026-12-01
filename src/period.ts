@@ -96,7 +96,7 @@ export function isValidTimezone(timezone: string): boolean {
 	}
 }
 
-function localParts(instant: Date, timezone: string) {
+export function localParts(instant: Date, timezone: string) {
 	let year = 0
 	let month = 1
 	let day = 1
@@ -253,7 +253,8 @@ export class PeriodError extends Error {
 export function resolvePeriod(
 	input: PeriodRange,
 	timezone: string,
-	now: Date
+	now: Date,
+	maxPeriodDays: number = MAX_PERIOD_DAYS
 ): ResolvedPeriod {
 	const today = localDate(now, timezone)
 	const [from, to] = periodDays(input, today)
@@ -262,7 +263,7 @@ export function resolvePeriod(
 		throw new PeriodError(`The period starts (${from}) after it ends (${to}).`)
 	}
 
-	return periodFromDays(from, to, timezone)
+	return periodFromDays(from, to, timezone, maxPeriodDays)
 }
 
 function periodDays(input: PeriodRange, today: IsoDate): [IsoDate, IsoDate] {
@@ -319,18 +320,12 @@ function shiftYears(date: string, years: number): IsoDate {
 	return formatYmd(year, month, Math.min(day, lastDay))
 }
 
-function periodFromDays(
+function periodFromDaysUnchecked(
 	from: IsoDate,
 	to: IsoDate,
 	timezone: string
 ): ResolvedPeriod {
 	const days = daysBetween(from, to) + 1
-	if (days > MAX_PERIOD_DAYS) {
-		throw new PeriodError(
-			`A period may cover at most ${MAX_PERIOD_DAYS} days (two years); ${from} to ${to} is ${days} days.`
-		)
-	}
-
 	return {
 		from,
 		to,
@@ -341,47 +336,135 @@ function periodFromDays(
 	}
 }
 
+function periodFromDays(
+	from: IsoDate,
+	to: IsoDate,
+	timezone: string,
+	maxPeriodDays: number = MAX_PERIOD_DAYS
+): ResolvedPeriod {
+	const days = daysBetween(from, to) + 1
+	if (days > maxPeriodDays) {
+		throw new PeriodError(
+			`A period may cover at most ${maxPeriodDays} days; ${from} to ${to} is ${days} days.`
+		)
+	}
+
+	return periodFromDaysUnchecked(from, to, timezone)
+}
+
 /** The period of equal length that ends the day before `period` starts. */
 export function previousPeriod(period: ResolvedPeriod): ResolvedPeriod {
 	const to = addDays(period.from, -1)
 	const from = addDays(to, -(period.days - 1))
 
-	return periodFromDays(from, to, period.timezone)
+	return periodFromDaysUnchecked(from, to, period.timezone)
+}
+
+/**
+ * The closest non-overlapping earlier period aligned to the same weekdays: shifts back by
+ * `ceil(days / 7) * 7` days (e.g. 1d Tue -> prev Tue, 5d Mon-Fri -> prev Mon-Fri,
+ * 7d/14d/28d -> adjacent previous period, 30d -> 5 weeks earlier).
+ */
+export function sameWeekdaysPeriod(period: ResolvedPeriod): ResolvedPeriod {
+	const shift = Math.ceil(period.days / 7) * 7
+	return periodFromDaysUnchecked(
+		addDays(period.from, -shift),
+		addDays(period.to, -shift),
+		period.timezone
+	)
 }
 
 /** The same calendar dates one year earlier (clamping Feb 29 to Feb 28 in non-leap years). */
 export function previousYearPeriod(period: ResolvedPeriod): ResolvedPeriod {
-	return periodFromDays(
+	return periodFromDaysUnchecked(
 		shiftYears(period.from, -1),
 		shiftYears(period.to, -1),
 		period.timezone
 	)
 }
 
+/** The same weekdays 52 weeks (364 days) earlier. */
+export function previousYearSameWeekdaysPeriod(
+	period: ResolvedPeriod
+): ResolvedPeriod {
+	return periodFromDaysUnchecked(
+		addDays(period.from, -364),
+		addDays(period.to, -364),
+		period.timezone
+	)
+}
+
+/** Resolves the comparison period for any `ComparisonMode`. */
+export function comparisonPeriod(
+	period: ResolvedPeriod,
+	mode:
+		| 'previousPeriod'
+		| 'sameWeekdays'
+		| 'previousYear'
+		| 'previousYearSameWeekdays'
+): ResolvedPeriod {
+	switch (mode) {
+		case 'previousPeriod':
+			return previousPeriod(period)
+		case 'sameWeekdays':
+			return sameWeekdaysPeriod(period)
+		case 'previousYear':
+			return previousYearPeriod(period)
+		case 'previousYearSameWeekdays':
+			return previousYearSameWeekdaysPeriod(period)
+	}
+}
+
 /**
  * The start key of every `unit` bucket that overlaps the days `from` to `to` (inclusive), as
  * the time-bucket dimensions key them: `YYYY-MM-DDTHH:00` for hours, or `YYYY-MM-DD` for the
  * day, ISO week's Monday, month's first day, quarter's first day or year's first day.
+ *
+ * When `unit === 'hour'` and an IANA `timezone` is supplied, emits the exact local hours that
+ * exist in that timezone (skipping non-existent spring-forward hours and deduplicating
+ * repeated fall-back hours, matching SQL `date_trunc('hour', ...)`).
  */
-export function bucketStarts(from: string, to: string, unit: 'hour'): IsoHour[]
 export function bucketStarts(
 	from: string,
 	to: string,
-	unit: 'day' | 'week' | 'month' | 'quarter' | 'year'
+	unit: 'hour',
+	timezone?: string
+): IsoHour[]
+export function bucketStarts(
+	from: string,
+	to: string,
+	unit: 'day' | 'week' | 'month' | 'quarter' | 'year',
+	timezone?: string
 ): IsoDate[]
 export function bucketStarts(
 	from: string,
 	to: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
+	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	timezone?: string
 ): TimeBucketKey[]
 export function bucketStarts(
 	from: string,
 	to: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
+	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	timezone?: string
 ): TimeBucketKey[] {
 	if (from > to) return []
 
 	if (unit === 'hour') {
+		if (timezone && timezone !== 'UTC') {
+			const startMs = startOfLocalDay(from, timezone).getTime()
+			const endMs = startOfLocalDay(addDays(to, 1), timezone).getTime()
+			const starts: IsoHour[] = []
+			let prev: IsoHour | null = null
+			for (let ms = startMs; ms < endMs; ms += 3_600_000) {
+				const key = localHourKey(new Date(ms), timezone)
+				if (key !== prev) {
+					starts.push(key)
+					prev = key
+				}
+			}
+			return starts
+		}
 		const endMs = parseDate(to)
 		const starts: IsoHour[] = []
 		for (let ms = parseDate(from); ms <= endMs; ms += DAY_MS) {
@@ -437,6 +520,113 @@ export function bucketStarts(
 	}
 
 	return starts
+}
+
+/**
+ * Exact count of `unit` buckets overlapping `from..to` without allocating an array.
+ * For `'hour'` in a non-UTC timezone, uses O(1) offset-window checks on normal days and
+ * only steps hours on actual DST transition days.
+ */
+export function bucketCount(
+	from: string,
+	to: string,
+	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	timezone?: string
+): number {
+	if (from > to) return 0
+	if (unit === 'day') return daysBetween(from, to) + 1
+	if (unit === 'week') {
+		const startMs = parseDate(from)
+		const weekday = new Date(startMs).getUTCDay()
+		const iso = weekday === 0 ? 7 : weekday
+		const weekStartMs = startMs - (iso - 1) * DAY_MS
+		const endMs = parseDate(to)
+		return Math.floor((endMs - weekStartMs) / (7 * DAY_MS)) + 1
+	}
+	if (unit === 'month') {
+		const startYear = Number(from.slice(0, 4))
+		const startMonth = Number(from.slice(5, 7))
+		const endYear = Number(to.slice(0, 4))
+		const endMonth = Number(to.slice(5, 7))
+		return (endYear - startYear) * 12 + (endMonth - startMonth) + 1
+	}
+	if (unit === 'quarter') {
+		const startYear = Number(from.slice(0, 4))
+		const startQ = Math.floor((Number(from.slice(5, 7)) - 1) / 3)
+		const endYear = Number(to.slice(0, 4))
+		const endQ = Math.floor((Number(to.slice(5, 7)) - 1) / 3)
+		return (endYear - startYear) * 4 + (endQ - startQ) + 1
+	}
+	if (unit === 'year') {
+		return Number(to.slice(0, 4)) - Number(from.slice(0, 4)) + 1
+	}
+	// unit === 'hour'
+	const days = daysBetween(from, to) + 1
+	if (!timezone || timezone === 'UTC') return days * 24
+	const startMs = startOfLocalDay(from, timezone).getTime()
+	const endMs = startOfLocalDay(addDays(to, 1), timezone).getTime()
+	// Check 6-hour offset windows covering [startMs, endMs): if every window has a constant
+	// offset equal to the first window's offset, zero DST transitions occur in the range.
+	const firstWindow = Math.floor(startMs / OFFSET_WINDOW_MS)
+	const lastWindow = Math.floor((endMs - 1) / OFFSET_WINDOW_MS)
+	const baseOffset = cachedWindowOffset(startMs, timezone)
+	let hasTransition = baseOffset === null
+	if (!hasTransition) {
+		for (let w = firstWindow + 1; w <= lastWindow; w++) {
+			const off = cachedWindowOffset(w * OFFSET_WINDOW_MS, timezone)
+			if (off === null || off !== baseOffset) {
+				hasTransition = true
+				break
+			}
+		}
+	}
+	if (!hasTransition) return days * 24
+	let count = 0
+	let prev: IsoHour | null = null
+	for (let ms = startMs; ms < endMs; ms += 3_600_000) {
+		const key = localHourKey(new Date(ms), timezone)
+		if (key !== prev) {
+			count++
+			prev = key
+		}
+	}
+	return count
+}
+
+/**
+ * True iff `timezone` has whole-hour UTC offsets (zero sub-hour minutes/seconds) throughout
+ * `period`. Rejects half-hour / 45-minute zones such as `Asia/Kolkata` (+05:30) or
+ * `Pacific/Chatham` (+12:45) so UTC hourly rollups never misalign local boundaries.
+ */
+export function hasWholeHourOffsets(
+	timezone: string,
+	period: ResolvedPeriod
+): boolean {
+	if (timezone === 'UTC') return true
+	const isWholeHour = (ms: number) =>
+		offsetAt(new Date(ms), timezone) % 3_600_000 === 0
+	const startMs = period.start.getTime()
+	const endMs = period.end.getTime()
+	if (!isWholeHour(startMs) || !isWholeHour(endMs - 1)) return false
+	const firstWindow = Math.floor(startMs / OFFSET_WINDOW_MS)
+	const lastWindow = Math.floor((endMs - 1) / OFFSET_WINDOW_MS)
+	for (let w = firstWindow; w <= lastWindow; w++) {
+		const winMs = w * OFFSET_WINDOW_MS
+		const off = cachedWindowOffset(winMs, timezone)
+		if (off !== null) {
+			if (off % 3_600_000 !== 0) return false
+		} else {
+			// Transition inside this 6h window: check every hour boundary in the window.
+			for (
+				let t = Math.max(startMs, winMs);
+				t < Math.min(endMs, winMs + OFFSET_WINDOW_MS);
+				t += 3_600_000
+			) {
+				if (!isWholeHour(t)) return false
+			}
+		}
+	}
+	return true
 }
 
 function localHourKey(instant: Date, timezone: string): IsoHour {

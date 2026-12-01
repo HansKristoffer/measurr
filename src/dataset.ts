@@ -1,4 +1,5 @@
 import {
+	type ColumnMapping,
 	type Expr,
 	type ExprNode,
 	type SqlType,
@@ -17,12 +18,40 @@ import {
 	type IsoHour,
 	type PeriodInput
 } from './period.js'
+import type { AnyRollup } from './rollup.js'
 import { didYouMeanSuffix } from './suggest.js'
 
 declare const ratioBrand: unique symbol
 
 /** A share or ratio between 0 and 1. Branded so nobody renders 0.42 as "0.42%". */
 export type Ratio = number & { readonly [ratioBrand]: 'zeroToOne' }
+
+declare const moneyBrand: unique symbol
+
+/** Monetary amount in minor units (e.g. cents/øre). Branded so raw minor units are never formatted as major units. */
+export type MinorUnits = number & { readonly [moneyBrand]: 'minor' }
+
+export type MoneyUnit = 'minor' | 'major'
+export type AggregateFn = Extract<ExprNode, { kind: 'aggregate' }>['fn']
+
+/** Tracks at the type level whether a dataset declares `currencyColumn` without adding a positional generic parameter. */
+export type CurrencyMarker<HasCol extends boolean = boolean> = {
+	readonly __hasCurrencyColumn?: HasCol | undefined
+}
+
+/** Tracks at the type level whether a dataset declares a non-null `tenantColumn`. */
+export type TenantMarker<HasTenant extends boolean = boolean> = {
+	readonly __hasTenantColumn?: HasTenant | undefined
+}
+
+/** Whether dataset `D` declares a non-null `tenantColumn` (`true` by default when unmarked). */
+export type HasTenantColumn<D> = D extends {
+	readonly __hasTenantColumn?: infer H | undefined
+}
+	? [Exclude<H, undefined>] extends [false]
+		? false
+		: true
+	: true
 
 type Described<Access extends string = string> = {
 	label: string
@@ -46,18 +75,25 @@ export type Marked<Access extends string> = {
 /**
  * `count` results are never null. `number` results (sum, avg, median) are null for an empty
  * group. `ratio` results (share, ratio) are a 0-1 `Ratio`, null when the base is zero.
+ * `money` results carry a currency unit (`'minor'` or `'major'`) and enforce single-currency safety.
  */
-export type MeasureResult = 'count' | 'number' | 'ratio'
+export type MeasureResult = 'count' | 'number' | 'ratio' | 'money'
 
 export type AggregateMeasure<
-	R extends 'count' | 'number' = 'count' | 'number'
+	R extends 'count' | 'number' | 'money' = 'count' | 'number' | 'money',
+	Fn extends AggregateFn = AggregateFn,
+	U extends MoneyUnit | undefined = MoneyUnit | undefined
 > = {
 	readonly kind: 'aggregate'
 	readonly result: R
+	readonly fn: Fn
+	readonly moneyUnit: U
 	readonly label: string
 	readonly description: string | undefined
 	readonly access: string | undefined
 	readonly node: Extract<ExprNode, { kind: 'aggregate' }>
+	/** Internal re-aggregation expression substituted when routing a query to a rollup table. */
+	readonly rollupNode?: ExprNode | undefined
 }
 
 export type ShareMeasure = {
@@ -68,6 +104,8 @@ export type ShareMeasure = {
 	readonly access: string | undefined
 	readonly numerator: ExprNode
 	readonly denominator: ExprNode | null
+	/** Internal re-aggregation expression substituted when routing a query to a rollup table. */
+	readonly rollupNode?: ExprNode | undefined
 }
 
 export type RatioMeasure<
@@ -156,11 +194,13 @@ export class FormulaTerm<Refs extends string = never> {
 }
 
 export type FormulaMeasure<
-	R extends 'number' | 'ratio' = 'number' | 'ratio',
-	Refs extends string = string
+	R extends 'number' | 'ratio' | 'money' = 'number' | 'ratio' | 'money',
+	Refs extends string = string,
+	U extends MoneyUnit | undefined = MoneyUnit | undefined
 > = {
 	readonly kind: 'formula'
 	readonly result: R
+	readonly moneyUnit: U
 	readonly label: string
 	readonly description: string | undefined
 	/** A formula also needs the access of every measure it references. */
@@ -176,10 +216,12 @@ export type FormulaMeasure<
  */
 export type ResolvedMeasure<
 	R extends MeasureResult = MeasureResult,
-	U extends string = string
+	U extends string = string,
+	MU extends MoneyUnit | undefined = MoneyUnit | undefined
 > = {
 	readonly kind: 'resolved'
 	readonly result: R
+	readonly moneyUnit: MU
 	readonly label: string
 	readonly description: string | undefined
 	/** A resolved measure also needs the access of the measures it uses. */
@@ -197,24 +239,38 @@ export type AnyMeasure =
 /** The TypeScript type of a measure's value in a result row. */
 export type MeasureValue<M> = M extends { result: 'count' }
 	? number
-	: M extends { result: 'number' }
-		? number | null
-		: Ratio | null
+	: M extends { result: 'money'; moneyUnit: 'minor' }
+		? MinorUnits | null
+		: M extends { result: 'number' | 'money' }
+			? number | null
+			: Ratio | null
 
 type Filtered<Access extends string> = Described<Access> & {
 	where?: Expr<'boolean'> | undefined
 }
 
-function aggregate<R extends 'count' | 'number', Access extends string>(
+type NumericFiltered<Access extends string> = Filtered<Access> & {
+	money?: { readonly unit: MoneyUnit } | undefined
+}
+
+function aggregate<
+	R extends 'count' | 'number' | 'money',
+	Fn extends AggregateFn,
+	U extends MoneyUnit | undefined,
+	Access extends string
+>(
 	result: R,
-	fn: Extract<ExprNode, { kind: 'aggregate' }>['fn'],
+	fn: Fn,
 	arg: Expr<SqlType> | null,
-	options: Filtered<Access>,
+	options: NumericFiltered<Access>,
+	moneyUnit: U,
 	percentile?: number
-): AggregateMeasure<R> & Marked<NoInfer<Access>> {
+): AggregateMeasure<R, Fn, U> & Marked<NoInfer<Access>> {
 	return {
 		kind: 'aggregate',
 		result,
+		fn,
+		moneyUnit,
 		label: options.label,
 		description: options.description,
 		access: options.access,
@@ -226,6 +282,77 @@ function aggregate<R extends 'count' | 'number', Access extends string>(
 			...(percentile !== undefined && { percentile })
 		}
 	}
+}
+
+type NumericAggregateBuilder<Fn extends AggregateFn> = {
+	<Access extends string = never>(
+		expr: Expr<'number'>,
+		options: Filtered<Access> & { money: { readonly unit: 'minor' } }
+	): AggregateMeasure<'money', Fn, 'minor'> & Marked<NoInfer<Access>>
+	<Access extends string = never>(
+		expr: Expr<'number'>,
+		options: Filtered<Access> & { money: { readonly unit: 'major' } }
+	): AggregateMeasure<'money', Fn, 'major'> & Marked<NoInfer<Access>>
+	<Access extends string = never>(
+		expr: Expr<'number'>,
+		options: Filtered<Access> & { money?: undefined }
+	): AggregateMeasure<'number', Fn, undefined> & Marked<NoInfer<Access>>
+}
+
+type PercentileAggregateBuilder<Fn extends AggregateFn> = {
+	<Access extends string = never>(
+		expr: Expr<'number'>,
+		p: number,
+		options: Filtered<Access> & { money: { readonly unit: 'minor' } }
+	): AggregateMeasure<'money', Fn, 'minor'> & Marked<NoInfer<Access>>
+	<Access extends string = never>(
+		expr: Expr<'number'>,
+		p: number,
+		options: Filtered<Access> & { money: { readonly unit: 'major' } }
+	): AggregateMeasure<'money', Fn, 'major'> & Marked<NoInfer<Access>>
+	<Access extends string = never>(
+		expr: Expr<'number'>,
+		p: number,
+		options: Filtered<Access> & { money?: undefined }
+	): AggregateMeasure<'number', Fn, undefined> & Marked<NoInfer<Access>>
+}
+
+function numericAggregate<Fn extends AggregateFn>(
+	fn: Fn
+): NumericAggregateBuilder<Fn> {
+	return ((expr: Expr<'number'>, options: NumericFiltered<string>) =>
+		aggregate(
+			options.money ? 'money' : 'number',
+			fn,
+			expr,
+			options,
+			options.money?.unit
+		)) as NumericAggregateBuilder<Fn>
+}
+
+function percentileAggregate<Fn extends AggregateFn>(
+	fn: Fn,
+	name: string
+): PercentileAggregateBuilder<Fn> {
+	return ((
+		expr: Expr<'number'>,
+		p: number,
+		options: NumericFiltered<string>
+	) => {
+		if (!Number.isFinite(p) || p <= 0 || p >= 1) {
+			throw new Error(
+				`${name} ${options.label}: p must be strictly between 0 and 1 (got ${p})`
+			)
+		}
+		return aggregate(
+			options.money ? 'money' : 'number',
+			fn,
+			expr,
+			options,
+			options.money?.unit,
+			p
+		)
+	}) as PercentileAggregateBuilder<Fn>
 }
 
 type FormulaRef<Base extends string> = {
@@ -249,24 +376,31 @@ export const measure = {
 	/** Number of rows, optionally only those matching `where`. */
 	count<Access extends string = never>(
 		options: Filtered<Access>
-	): AggregateMeasure<'count'> & Marked<NoInfer<Access>> {
-		return aggregate('count', 'count', null, options)
+	): AggregateMeasure<'count', 'count', undefined> & Marked<NoInfer<Access>> {
+		return aggregate('count', 'count', null, options, undefined)
 	},
 
 	/** Number of rows matching `condition`. */
 	countWhere<Access extends string = never>(
 		condition: Expr<'boolean'>,
 		options: Described<Access>
-	): AggregateMeasure<'count'> & Marked<NoInfer<Access>> {
-		return aggregate('count', 'count', null, { ...options, where: condition })
+	): AggregateMeasure<'count', 'count', undefined> & Marked<NoInfer<Access>> {
+		return aggregate(
+			'count',
+			'count',
+			null,
+			{ ...options, where: condition },
+			undefined
+		)
 	},
 
 	/** Number of distinct non-null values of `expr`. */
 	countDistinct<Access extends string = never>(
 		expr: Expr<SqlType>,
 		options: Filtered<Access>
-	): AggregateMeasure<'count'> & Marked<NoInfer<Access>> {
-		return aggregate('count', 'countDistinct', expr, options)
+	): AggregateMeasure<'count', 'countDistinct', undefined> &
+		Marked<NoInfer<Access>> {
+		return aggregate('count', 'countDistinct', expr, options, undefined)
 	},
 
 	/**
@@ -277,76 +411,26 @@ export const measure = {
 	approxCountDistinct<Access extends string = never>(
 		expr: Expr<SqlType>,
 		options: Filtered<Access>
-	): AggregateMeasure<'count'> & Marked<NoInfer<Access>> {
-		return aggregate('count', 'approxCountDistinct', expr, options)
+	): AggregateMeasure<'count', 'approxCountDistinct', undefined> &
+		Marked<NoInfer<Access>> {
+		return aggregate('count', 'approxCountDistinct', expr, options, undefined)
 	},
 
-	sum<Access extends string = never>(
-		expr: Expr<'number'>,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		return aggregate('number', 'sum', expr, options)
-	},
-
-	avg<Access extends string = never>(
-		expr: Expr<'number'>,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		return aggregate('number', 'avg', expr, options)
-	},
-
-	min<Access extends string = never>(
-		expr: Expr<'number'>,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		return aggregate('number', 'min', expr, options)
-	},
-
-	max<Access extends string = never>(
-		expr: Expr<'number'>,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		return aggregate('number', 'max', expr, options)
-	},
-
-	median<Access extends string = never>(
-		expr: Expr<'number'>,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		return aggregate('number', 'median', expr, options)
-	},
+	sum: numericAggregate('sum'),
+	avg: numericAggregate('avg'),
+	min: numericAggregate('min'),
+	max: numericAggregate('max'),
+	median: numericAggregate('median'),
 
 	/** Interpolated percentile `p` strictly between 0 and 1 (e.g. `0.95` for p95). */
-	percentile<Access extends string = never>(
-		expr: Expr<'number'>,
-		p: number,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		if (!Number.isFinite(p) || p <= 0 || p >= 1) {
-			throw new Error(
-				`percentile ${options.label}: p must be strictly between 0 and 1 (got ${p})`
-			)
-		}
-		return aggregate('number', 'percentile', expr, options, p)
-	},
+	percentile: percentileAggregate('percentile', 'percentile'),
 
 	/**
 	 * Approximate percentile `p` strictly between 0 and 1: compiles to `quantileOrNull(p)` /
 	 * `quantileIfOrNull(p)` on ClickHouse, and falls back to `percentile_cont(p)` on Postgres
 	 * and exact linear interpolation on `measurr/rows`.
 	 */
-	approxPercentile<Access extends string = never>(
-		expr: Expr<'number'>,
-		p: number,
-		options: Filtered<Access>
-	): AggregateMeasure<'number'> & Marked<NoInfer<Access>> {
-		if (!Number.isFinite(p) || p <= 0 || p >= 1) {
-			throw new Error(
-				`approxPercentile ${options.label}: p must be strictly between 0 and 1 (got ${p})`
-			)
-		}
-		return aggregate('number', 'approxPercentile', expr, options, p)
-	},
+	approxPercentile: percentileAggregate('approxPercentile', 'approxPercentile'),
 
 	/**
 	 * The share of rows matching `numerator` among rows matching `denominator` (all rows when
@@ -403,20 +487,33 @@ export const measure = {
  */
 function formula<Refs extends string, Access extends string = never>(
 	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
+	options: Described<Access> & { result: 'money'; unit: 'minor' }
+): FormulaMeasure<'money', Refs, 'minor'> & Marked<NoInfer<Access>>
+function formula<Refs extends string, Access extends string = never>(
+	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
+	options: Described<Access> & { result: 'money'; unit: 'major' }
+): FormulaMeasure<'money', Refs, 'major'> & Marked<NoInfer<Access>>
+function formula<Refs extends string, Access extends string = never>(
+	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
 	options: Described<Access> & { result?: 'number' | undefined }
-): FormulaMeasure<'number', Refs> & Marked<NoInfer<Access>>
+): FormulaMeasure<'number', Refs, undefined> & Marked<NoInfer<Access>>
 function formula<Refs extends string, Access extends string = never>(
 	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
 	options: Described<Access> & { result: 'ratio' }
-): FormulaMeasure<'ratio', Refs> & Marked<NoInfer<Access>>
+): FormulaMeasure<'ratio', Refs, undefined> & Marked<NoInfer<Access>>
 function formula(
 	build: (ref: FormulaRef<string>) => FormulaTerm<string>,
-	options: Described & { result?: 'number' | 'ratio' | undefined }
+	options: Described & {
+		result?: 'number' | 'ratio' | 'money' | undefined
+		unit?: MoneyUnit | undefined
+	}
 ): FormulaMeasure {
 	const built = build(formulaRef)
 	return {
 		kind: 'formula',
 		result: options.result ?? 'number',
+		moneyUnit:
+			options.result === 'money' ? (options.unit ?? 'major') : undefined,
 		label: options.label,
 		description: options.description,
 		access: options.access,
@@ -432,25 +529,59 @@ function formula(
  * them. The code goes in `createAnalytics({ resolvers })`. Queries cannot sort by it, since
  * the database limits the rows before the value exists.
  */
-function resolved<R extends MeasureResult, Access extends string = never>(
-	options: Described<Access> & { result: R; uses?: undefined }
-): ResolvedMeasure<R, never> & Marked<NoInfer<Access>>
+function resolved<Access extends string = never>(
+	options: Described<Access> & {
+		result: 'money'
+		unit: 'minor'
+		uses?: undefined
+	}
+): ResolvedMeasure<'money', never, 'minor'> & Marked<NoInfer<Access>>
+function resolved<Access extends string = never>(
+	options: Described<Access> & {
+		result: 'money'
+		unit: 'major'
+		uses?: undefined
+	}
+): ResolvedMeasure<'money', never, 'major'> & Marked<NoInfer<Access>>
+function resolved<const U extends string, Access extends string = never>(
+	options: Described<Access> & {
+		result: 'money'
+		unit: 'minor'
+		uses: readonly U[]
+	}
+): ResolvedMeasure<'money', U, 'minor'> & Marked<NoInfer<Access>>
+function resolved<const U extends string, Access extends string = never>(
+	options: Described<Access> & {
+		result: 'money'
+		unit: 'major'
+		uses: readonly U[]
+	}
+): ResolvedMeasure<'money', U, 'major'> & Marked<NoInfer<Access>>
 function resolved<
-	R extends MeasureResult,
+	R extends 'count' | 'number' | 'ratio',
+	Access extends string = never
+>(
+	options: Described<Access> & { result: R; uses?: undefined }
+): ResolvedMeasure<R, never, undefined> & Marked<NoInfer<Access>>
+function resolved<
+	R extends 'count' | 'number' | 'ratio',
 	const U extends string,
 	Access extends string = never
 >(
 	options: Described<Access> & { result: R; uses: readonly U[] }
-): ResolvedMeasure<R, U> & Marked<NoInfer<Access>>
+): ResolvedMeasure<R, U, undefined> & Marked<NoInfer<Access>>
 function resolved(
 	options: Described & {
 		result: MeasureResult
+		unit?: MoneyUnit | undefined
 		uses?: readonly string[] | undefined
 	}
 ): ResolvedMeasure {
 	return {
 		kind: 'resolved',
 		result: options.result,
+		moneyUnit:
+			options.result === 'money' ? (options.unit ?? 'major') : undefined,
 		label: options.label,
 		description: options.description,
 		access: options.access,
@@ -541,6 +672,8 @@ export type DimensionLookup = {
 	readonly table: TableRef
 	/** Null for a table every tenant shares. */
 	readonly tenantColumn: ExprNode | null
+	/** Optional base-to-lookup column mappings so lookups stay on `table` when `rowScope` is active. */
+	readonly scopeColumns?: readonly ColumnMapping[] | undefined
 }
 
 export type RelationDimension<K = unknown> = DimensionBase<'open', K> & {
@@ -671,7 +804,12 @@ function withAccess<
  * the tenant. `tenantColumn` scopes that table; null when every tenant shares it. The key and
  * the name must be columns of that table.
  */
-type LookupOption = { tenantColumn: Expr<SqlType> | null } | undefined
+type LookupOption =
+	| {
+			tenantColumn: Expr<SqlType> | null
+			scopeColumns?: readonly ColumnMapping[] | undefined
+	  }
+	| undefined
 
 function lookupOf(
 	label: string,
@@ -692,7 +830,20 @@ function lookupOf(
 			`${label}: lookup needs the key, the name and the tenant column to be columns of one table`
 		)
 	}
-	return { table, tenantColumn }
+	if (option.scopeColumns) {
+		for (const [, target] of option.scopeColumns) {
+			if (target.table !== table) {
+				throw new Error(
+					`${label}: lookup scopeColumns target ${target.table.name}.${target.column} must be a column of ${table.name}`
+				)
+			}
+		}
+	}
+	return {
+		table,
+		tenantColumn,
+		...(option.scopeColumns && { scopeColumns: option.scopeColumns })
+	}
 }
 
 type EnumLabelsFor<V, K extends string> = [NonNullable<V>] extends [never]
@@ -955,9 +1106,179 @@ export const dimension = {
 }
 
 // ---------------------------------------------------------------------------------------------
+// Drill-down row columns
+
+export type RowColumn<
+	V = unknown,
+	Access extends string = string,
+	Searchable extends boolean = boolean
+> = {
+	readonly kind: 'column'
+	readonly expr: ExprNode
+	readonly sqlType: SqlType | undefined
+	readonly label: string
+	readonly access: Access | undefined
+	readonly moneyUnit: MoneyUnit | undefined
+	readonly searchable: Searchable
+	readonly rowValuePhantom?: V
+}
+
+// biome-ignore lint/suspicious/noExplicitAny: contravariant phantom variance in records of heterogeneous row columns.
+export type AnyRowColumn = RowColumn<any, string, boolean>
+
+/** Tracks at the type level the drill-down `rows.columns` record without adding a positional generic parameter. */
+export type RowsMarker<
+	RC extends Record<string, AnyRowColumn> = Record<string, AnyRowColumn>
+> = {
+	readonly __rowsColumns?: RC | undefined
+}
+
+export type RowSortSpec<Key extends string = string> = {
+	readonly by: Key
+	readonly direction?: 'asc' | 'desc' | undefined
+	readonly nulls?: 'first' | 'last' | undefined
+}
+
+export type DatasetRows<
+	RC extends Record<string, AnyRowColumn> = Record<string, AnyRowColumn>
+> = {
+	/** Unique tiebreak expression appended to ORDER BY for deterministic offset paging. */
+	readonly key: ExprNode
+	readonly columns: RC
+	readonly defaultSort: readonly RowSortSpec<keyof RC & string>[]
+}
+
+function inferNodeSqlType(node: ExprNode): SqlType | undefined {
+	switch (node.kind) {
+		case 'duration':
+		case 'arithmetic':
+		case 'timePart':
+		case 'aggregate':
+			return 'number'
+		case 'toText':
+		case 'lower':
+		case 'timeBucket':
+			return 'string'
+		case 'compare':
+		case 'logical':
+		case 'not':
+		case 'isNull':
+		case 'in':
+		case 'like':
+		case 'exists':
+		case 'arrayOp':
+			return 'boolean'
+		case 'minutesAgo':
+			return 'timestamp'
+		case 'jsonField':
+			return node.type
+		case 'param':
+			if (typeof node.value === 'number') return 'number'
+			if (typeof node.value === 'string') return 'string'
+			if (typeof node.value === 'boolean') return 'boolean'
+			if (node.value instanceof Date) return 'timestamp'
+			return undefined
+		default:
+			return undefined
+	}
+}
+
+/** Declares one selectable column for drill-down `analytics.rows` queries. */
+export function rowColumn<
+	V extends number | null,
+	Access extends string = never
+>(
+	expr: Expr<'number', V>,
+	options: {
+		label: string
+		access?: Access | undefined
+		money: { readonly unit: 'minor' }
+	}
+): RowColumn<
+	null extends V ? MinorUnits | null : MinorUnits,
+	NoInfer<Access>,
+	false
+>
+export function rowColumn<
+	V extends number | null,
+	Access extends string = never
+>(
+	expr: Expr<'number', V>,
+	options: {
+		label: string
+		access?: Access | undefined
+		money: { readonly unit: 'major' }
+	}
+): RowColumn<V, NoInfer<Access>, false>
+export function rowColumn<
+	V extends string | null,
+	Access extends string = never,
+	const Searchable extends boolean = false
+>(
+	expr: Expr<'string', V>,
+	options: {
+		label: string
+		access?: Access | undefined
+		searchable?: Searchable | undefined
+	}
+): RowColumn<V, NoInfer<Access>, Searchable>
+export function rowColumn<
+	T extends Exclude<SqlType, 'string'>,
+	V,
+	Access extends string = never
+>(
+	expr: Expr<T, V>,
+	options: {
+		label: string
+		access?: Access | undefined
+		type?: T | undefined
+	}
+): RowColumn<V, NoInfer<Access>, false>
+export function rowColumn(
+	expr: Expr<SqlType, unknown>,
+	options: {
+		label: string
+		access?: string | undefined
+		money?: { readonly unit: MoneyUnit } | undefined
+		searchable?: boolean | undefined
+		type?: SqlType | undefined
+	}
+): AnyRowColumn {
+	const inferredType =
+		options.type ??
+		(options.money
+			? 'number'
+			: options.searchable
+				? 'string'
+				: inferNodeSqlType(expr.node))
+	if (
+		options.searchable &&
+		inferredType !== undefined &&
+		inferredType !== 'string'
+	) {
+		throw new Error(
+			`rowColumn "${options.label}": searchable is only valid for string columns`
+		)
+	}
+	return {
+		kind: 'column',
+		expr: expr.node,
+		sqlType: inferredType,
+		label: options.label,
+		access: options.access,
+		moneyUnit: options.money?.unit,
+		searchable: Boolean(options.searchable)
+	}
+}
+
+// ---------------------------------------------------------------------------------------------
 // Datasets
 
-export type TimeField = { readonly column: ExprNode; readonly label: string }
+export type TimeField = {
+	readonly column: ExprNode
+	readonly label: string
+	readonly columnType?: 'timestamp' | 'date' | undefined
+}
 
 export type Dataset<
 	K extends string = string,
@@ -974,6 +1295,8 @@ export type Dataset<
 	readonly source: S
 	/** Null for a dataset without tenants, which only `allTenants` may query. */
 	readonly tenantColumn: ExprNode | null
+	/** Optional ISO 4217 currency code column for per-row multi-currency enforcement. */
+	readonly currencyColumn: ExprNode | null
 	readonly scope: ExprNode | null
 	readonly time: Readonly<Record<T, TimeField>>
 	readonly defaultTime: [T] extends [never]
@@ -985,6 +1308,10 @@ export type Dataset<
 	readonly defaultPeriod: P
 	readonly measures: M
 	readonly dimensions: Dm
+	/** Optional drill-down row configuration for `analytics.rows`. */
+	readonly rows: DatasetRows | null
+	/** Optional declarative rollups attached via `withRollups`. */
+	readonly rollups?: readonly AnyRollup[] | undefined
 }
 
 export type AnyDataset = Dataset<
@@ -1008,24 +1335,60 @@ export type DerivedMeasureHelpers<Base extends string> = {
 	formula: {
 		<Refs extends Base, Access extends string = never>(
 			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result: 'money'; unit: 'minor' }
+		): FormulaMeasure<'money', Refs, 'minor'> & Marked<NoInfer<Access>>
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result: 'money'; unit: 'major' }
+		): FormulaMeasure<'money', Refs, 'major'> & Marked<NoInfer<Access>>
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
 			options: Described<Access> & { result?: 'number' | undefined }
-		): FormulaMeasure<'number', Refs> & Marked<NoInfer<Access>>
+		): FormulaMeasure<'number', Refs, undefined> & Marked<NoInfer<Access>>
 		<Refs extends Base, Access extends string = never>(
 			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
 			options: Described<Access> & { result: 'ratio' }
-		): FormulaMeasure<'ratio', Refs> & Marked<NoInfer<Access>>
+		): FormulaMeasure<'ratio', Refs, undefined> & Marked<NoInfer<Access>>
 	}
 	resolved: {
-		<R extends MeasureResult, Access extends string = never>(
+		<Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'minor'
+				uses?: undefined
+			}
+		): ResolvedMeasure<'money', never, 'minor'> & Marked<NoInfer<Access>>
+		<Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'major'
+				uses?: undefined
+			}
+		): ResolvedMeasure<'money', never, 'major'> & Marked<NoInfer<Access>>
+		<const U extends Base, Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'minor'
+				uses: readonly U[]
+			}
+		): ResolvedMeasure<'money', U, 'minor'> & Marked<NoInfer<Access>>
+		<const U extends Base, Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'major'
+				uses: readonly U[]
+			}
+		): ResolvedMeasure<'money', U, 'major'> & Marked<NoInfer<Access>>
+		<R extends 'count' | 'number' | 'ratio', Access extends string = never>(
 			options: Described<Access> & { result: R; uses?: undefined }
-		): ResolvedMeasure<R, never> & Marked<NoInfer<Access>>
+		): ResolvedMeasure<R, never, undefined> & Marked<NoInfer<Access>>
 		<
-			R extends MeasureResult,
+			R extends 'count' | 'number' | 'ratio',
 			const U extends Base,
 			Access extends string = never
 		>(
 			options: Described<Access> & { result: R; uses: readonly U[] }
-		): ResolvedMeasure<R, U> & Marked<NoInfer<Access>>
+		): ResolvedMeasure<R, U, undefined> & Marked<NoInfer<Access>>
 	}
 }
 
@@ -1118,7 +1481,10 @@ type DatasetDefinitionBase<
 	Dm extends Record<string, AnyDimension>,
 	T extends string,
 	S extends string | undefined = undefined,
-	DM extends Record<string, AnyMeasure> = Record<never, never>
+	DM extends Record<string, AnyMeasure> = Record<never, never>,
+	Cur extends Expr<'string'> | undefined = undefined,
+	RC extends Record<string, AnyRowColumn> = Record<never, never>,
+	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
 > = {
 	key: K
 	label: string
@@ -1132,7 +1498,13 @@ type DatasetDefinitionBase<
 	 * dataset whose rows belong to no tenant (staff work, platform-wide records): only a caller
 	 * whose `tenant(ctx)` is `allTenants` may query it, and everyone else is refused.
 	 */
-	tenantColumn: Expr<SqlType> | null
+	tenantColumn: TenantCol
+	/**
+	 * Optional column holding each row's ISO 4217 currency code. When declared, money measures
+	 * verify single-currency consistency dynamically in SQL (including across grouped rows and
+	 * comparisons) without requiring `createAnalytics({ currency })`.
+	 */
+	currencyColumn?: Cur
 	/** Always applied, for example excluding test rows. */
 	scope?: Expr<'boolean'> | undefined
 	measures: M & CheckMeasures<M>
@@ -1146,6 +1518,17 @@ type DatasetDefinitionBase<
 	dimensions:
 		| (Dm & CheckDimensions<Dm, NoInfer<T>>)
 		| ((helpers: DimensionHelpers<NoInfer<T>>) => Dm)
+	/** Optional drill-down configuration enabling `analytics.rows` on this dataset. */
+	rows?:
+		| {
+				/** Unique tiebreak expression appended to `ORDER BY` for deterministic paging. */
+				key: Expr<SqlType>
+				columns: RC
+				defaultSort?:
+					| readonly RowSortSpec<keyof NoInfer<RC> & string>[]
+					| undefined
+		  }
+		| undefined
 } & CheckDerivedCollision<NoInfer<M>, NoInfer<DM>> &
 	CheckMeasureDimensionCollision<
 		MergeMeasures<NoInfer<M>, NoInfer<DM>>,
@@ -1159,8 +1542,11 @@ export type DatasetDefinition<
 	T extends string,
 	P extends PeriodInput,
 	S extends string | undefined = undefined,
-	DM extends Record<string, AnyMeasure> = Record<never, never>
-> = DatasetDefinitionBase<K, M, Dm, T, S, DM> & {
+	DM extends Record<string, AnyMeasure> = Record<never, never>,
+	Cur extends Expr<'string'> | undefined = undefined,
+	RC extends Record<string, AnyRowColumn> = Record<never, never>,
+	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
+> = DatasetDefinitionBase<K, M, Dm, T, S, DM, Cur, RC, TenantCol> & {
 	time: Record<T, { column: Expr<'timestamp'>; label: string }>
 	/** The time field periods apply to when a query names none; the first one by default. */
 	defaultTime?: NoInfer<T> | undefined
@@ -1177,8 +1563,11 @@ export type TimelessDatasetDefinition<
 	M extends Record<string, AnyMeasure>,
 	Dm extends Record<string, AnyDimension>,
 	S extends string | undefined = undefined,
-	DM extends Record<string, AnyMeasure> = Record<never, never>
-> = DatasetDefinitionBase<K, M, Dm, never, S, DM> & {
+	DM extends Record<string, AnyMeasure> = Record<never, never>,
+	Cur extends Expr<'string'> | undefined = undefined,
+	RC extends Record<string, AnyRowColumn> = Record<never, never>,
+	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
+> = DatasetDefinitionBase<K, M, Dm, never, S, DM, Cur, RC, TenantCol> & {
 	/** `null` for a current-state dataset without a time column (defaults to `{ all: true }`). */
 	time: null
 	defaultTime?: undefined
@@ -1195,10 +1584,16 @@ export function defineDataset<
 	const M extends Record<string, AnyMeasure>,
 	const Dm extends Record<string, AnyDimension>,
 	const S extends string | undefined = undefined,
-	const DM extends Record<string, AnyMeasure> = Record<never, never>
+	const DM extends Record<string, AnyMeasure> = Record<never, never>,
+	const Cur extends Expr<'string'> | undefined = undefined,
+	const RC extends Record<string, AnyRowColumn> = Record<never, never>,
+	const TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
 >(
-	definition: TimelessDatasetDefinition<K, M, Dm, S, DM>
-): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, never, TimelessPeriod, S>
+	definition: TimelessDatasetDefinition<K, M, Dm, S, DM, Cur, RC, TenantCol>
+): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, never, TimelessPeriod, S> &
+	CurrencyMarker<[Exclude<Cur, undefined>] extends [never] ? false : true> &
+	RowsMarker<RC> &
+	TenantMarker<[TenantCol] extends [null] ? false : true>
 export function defineDataset<
 	const K extends string,
 	const M extends Record<string, AnyMeasure>,
@@ -1206,10 +1601,16 @@ export function defineDataset<
 	const T extends string,
 	const P extends PeriodInput = typeof DEFAULT_PERIOD,
 	const S extends string | undefined = undefined,
-	const DM extends Record<string, AnyMeasure> = Record<never, never>
+	const DM extends Record<string, AnyMeasure> = Record<never, never>,
+	const Cur extends Expr<'string'> | undefined = undefined,
+	const RC extends Record<string, AnyRowColumn> = Record<never, never>,
+	const TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
 >(
-	definition: DatasetDefinition<K, M, Dm, T, P, S, DM>
-): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, T, P, S>
+	definition: DatasetDefinition<K, M, Dm, T, P, S, DM, Cur, RC, TenantCol>
+): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, T, P, S> &
+	CurrencyMarker<[Exclude<Cur, undefined>] extends [never] ? false : true> &
+	RowsMarker<RC> &
+	TenantMarker<[TenantCol] extends [null] ? false : true>
 export function defineDataset(
 	definition:
 		| DatasetDefinition<
@@ -1219,14 +1620,18 @@ export function defineDataset(
 				string,
 				PeriodInput,
 				string | undefined,
-				Record<string, AnyMeasure>
+				Record<string, AnyMeasure>,
+				Expr<'string'> | undefined,
+				Record<string, AnyRowColumn>
 		  >
 		| TimelessDatasetDefinition<
 				string,
 				Record<string, AnyMeasure>,
 				Record<string, AnyDimension>,
 				string | undefined,
-				Record<string, AnyMeasure>
+				Record<string, AnyMeasure>,
+				Expr<'string'> | undefined,
+				Record<string, AnyRowColumn>
 		  >
 ): AnyDataset {
 	const isTimeless = definition.time === null
@@ -1304,6 +1709,7 @@ export function defineDataset(
 		from: definition.from.ref,
 		source: definition.source,
 		tenantColumn: definition.tenantColumn?.node ?? null,
+		currencyColumn: definition.currencyColumn?.node ?? null,
 		scope: definition.scope?.node ?? null,
 		time,
 		defaultTime: isTimeless
@@ -1312,7 +1718,14 @@ export function defineDataset(
 		defaultPeriod:
 			definition.defaultPeriod ?? (isTimeless ? { all: true } : DEFAULT_PERIOD),
 		measures,
-		dimensions
+		dimensions,
+		rows: definition.rows
+			? {
+					key: definition.rows.key.node,
+					columns: definition.rows.columns,
+					defaultSort: definition.rows.defaultSort ?? []
+				}
+			: null
 	}
 
 	return validateDataset(dataset)
@@ -1345,6 +1758,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 	}
 
 	if (dataset.tenantColumn) check(dataset.tenantColumn, 'tenantColumn')
+	if (dataset.currencyColumn) check(dataset.currencyColumn, 'currencyColumn')
 	if (dataset.scope) check(dataset.scope, 'scope')
 	for (const [key, field] of Object.entries<TimeField>(dataset.time)) {
 		check(field.column, `time field ${key}`)
@@ -1416,6 +1830,24 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 						`${where} names unknown time field ${entry.time}${didYouMeanSuffix(entry.time, timeKeys)}`
 					)
 				break
+		}
+	}
+
+	if (dataset.rows) {
+		const rowCols = Object.entries(dataset.rows.columns)
+		if (rowCols.length === 0) {
+			fail('rows.columns must declare at least one column')
+		}
+		check(dataset.rows.key, 'rows.key')
+		for (const [colKey, col] of rowCols) {
+			check(col.expr, `rows.columns.${colKey}`)
+		}
+		for (const sortItem of dataset.rows.defaultSort) {
+			if (!(sortItem.by in dataset.rows.columns)) {
+				fail(
+					`rows.defaultSort names unknown column ${sortItem.by}${didYouMeanSuffix(sortItem.by, Object.keys(dataset.rows.columns))}`
+				)
+			}
 		}
 	}
 

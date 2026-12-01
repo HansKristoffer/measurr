@@ -23,7 +23,7 @@ import {
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
 import { type ExprNode, type TableRef, someNode } from './expr.js'
-import type { ResolvedPeriod } from './period.js'
+import { type ResolvedPeriod, addDays, localDate } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
 	GROUPING_PREVIOUS_COUNT,
@@ -34,10 +34,13 @@ import {
 	type Tenant,
 	baseWhere,
 	columnAlias,
+	currencySelectItems,
 	dimensionNodes,
+	groupingSetBitmask,
 	intersectTimeBounds,
 	isOnePass,
 	measureNode,
+	moneyLeafMeasures,
 	onlyWhere,
 	planGroupedComparison,
 	planQuery,
@@ -61,12 +64,15 @@ export type BatchRequest = {
 	timezone: string
 	rowScope: ExprNode | null
 	rowScopeKey: string | null
+	currencyKey: string | null
+	/** Active rollup key, or `null` for the base table; partitions batch coalescing. */
+	rollupKey?: string | null | undefined
 	now: Date
 	filters: readonly NormalizedFilter[]
 	filterKeys: readonly string[]
 	filterNodes: readonly ExprNode[]
 	period: ResolvedPeriod | null
-	/** Non-null only for adjacent `previousPeriod` comparison requests (ungrouped or bounded grouped). */
+	/** Non-null only for adjacent comparison requests (`previous.end === period.start`). */
 	previous: ResolvedPeriod | null
 	grouped: boolean
 	groupBy: readonly string[]
@@ -101,7 +107,14 @@ const andNodes = (items: readonly ExprNode[]): ExprNode =>
 		? items[0]
 		: { kind: 'logical', op: 'and', items: [...items] }
 
-const paramDate = (date: Date): ExprNode => ({ kind: 'param', value: date })
+const timeBoundParam = (
+	field: { readonly columnType?: 'timestamp' | 'date' | undefined },
+	date: Date,
+	timezone: string
+): ExprNode => ({
+	kind: 'param',
+	value: field.columnType === 'date' ? localDate(date, timezone) : date
+})
 
 /** Deterministic JSON string with sorted object keys (cycle-safe for TableRef). */
 function canonicalJson(value: unknown): string {
@@ -161,6 +174,12 @@ function requestJoinSignature(req: BatchRequest): string {
 	}
 	for (const m of req.measures) {
 		nodes.push(measureNode(req.dataset, m))
+	}
+	if (
+		req.dataset.currencyColumn &&
+		moneyLeafMeasures(req.dataset, req.measures).length > 0
+	) {
+		nodes.push(req.dataset.currencyColumn)
 	}
 	const where = [
 		...baseWhere(req.dataset, req.tenant, null, req.rowScope),
@@ -479,9 +498,11 @@ export class BatchPlanner {
 			const req = entry.request
 			const key = canonicalJson({
 				dataset: req.dataset.key,
+				rollup: req.rollupKey ?? null,
 				tenant: req.tenantKey,
 				timezone: req.timezone,
 				rowScope: req.rowScopeKey,
+				currency: req.currencyKey,
 				time: req.query.time
 			})
 			let list = partitions.get(key)
@@ -516,6 +537,10 @@ export class BatchPlanner {
 
 		for (const entry of rawEntries) {
 			const req = entry.request
+			if (req.query.groupingSets !== null) {
+				runSolo(entry)
+				continue
+			}
 			const onePass: string[] = []
 			const multiPass: string[] = []
 			for (const m of req.measures) {
@@ -909,7 +934,7 @@ export class BatchPlanner {
 							kind: 'compare',
 							op: '>=',
 							left: reqTime.column,
-							right: paramDate(req.period.start)
+							right: timeBoundParam(reqTime, req.period.start, req.timezone)
 						}
 					]
 					if (req.period.end.getTime() < leadSpan.endMs) {
@@ -917,7 +942,7 @@ export class BatchPlanner {
 							kind: 'compare',
 							op: '<',
 							left: reqTime.column,
-							right: paramDate(req.period.end)
+							right: timeBoundParam(reqTime, req.period.end, req.timezone)
 						})
 					}
 					const prevNodes: ExprNode[] = [
@@ -926,7 +951,7 @@ export class BatchPlanner {
 							kind: 'compare',
 							op: '<',
 							left: reqTime.column,
-							right: paramDate(req.period.start)
+							right: timeBoundParam(reqTime, req.period.start, req.timezone)
 						}
 					]
 					if (req.previous.start.getTime() > leadSpan.startMs) {
@@ -934,7 +959,7 @@ export class BatchPlanner {
 							kind: 'compare',
 							op: '>=',
 							left: reqTime.column,
-							right: paramDate(req.previous.start)
+							right: timeBoundParam(reqTime, req.previous.start, req.timezone)
 						})
 					}
 					absorbedSlices.push({
@@ -950,7 +975,7 @@ export class BatchPlanner {
 								kind: 'compare',
 								op: '>=',
 								left: reqTime.column,
-								right: paramDate(req.period.start)
+								right: timeBoundParam(reqTime, req.period.start, req.timezone)
 							})
 						}
 						if (reqSpan.endMs < leadSpan.endMs) {
@@ -958,7 +983,7 @@ export class BatchPlanner {
 								kind: 'compare',
 								op: '<',
 								left: reqTime.column,
-								right: paramDate(req.period.end)
+								right: timeBoundParam(reqTime, req.period.end, req.timezone)
 							})
 						}
 					}
@@ -1001,11 +1026,7 @@ export class BatchPlanner {
 					const idxs = dimToSelectIndexes.get(d)
 					if (idxs) indexes.push(...idxs)
 				}
-				const idxSet = new Set(indexes)
-				let gid = 0
-				for (let pos = 0; pos < totalGroupCols; pos++) {
-					if (!idxSet.has(pos)) gid |= 1 << (totalGroupCols - 1 - pos)
-				}
+				const gid = groupingSetBitmask(totalGroupCols, indexes)
 				groupingSets.push(indexes)
 				setKeyToGid.set(key, gid)
 				return gid
@@ -1014,7 +1035,11 @@ export class BatchPlanner {
 			const entryToGid = new Map<PendingEntry, number>()
 			const entrySliceAliases = new Map<
 				PendingEntry,
-				{ curr: Map<string, string>; prev: Map<string, string> }
+				{
+					curr: Map<string, string>
+					prev: Map<string, string>
+					extra: Map<string, string>
+				}
 			>()
 			const baseMeasures = new Set<string>()
 			let hasGroupedCandidate = false
@@ -1042,26 +1067,33 @@ export class BatchPlanner {
 				(key) => baseMeasures.has(key)
 			)
 			const dedupedSlices = new Map<string, string>()
-			const registerSlice = (
-				m: string,
-				sliceWhere: ExprNode,
+			const registerRawSlice = (
+				dedupePrefix: string,
+				node: ExprNode,
 				preferredAlias: string | null
 			): string => {
-				const dedupe = `${m}\u0000${canonicalJson(sliceWhere)}`
+				const dedupe = `${dedupePrefix}\u0000${canonicalJson(node)}`
 				const existing = dedupedSlices.get(dedupe)
 				if (existing) return existing
 				const alias =
 					preferredAlias &&
 					!select.some((item) => item.alias === preferredAlias)
 						? preferredAlias
-						: `s${sliceCounter++}_${m}`
+						: `s${sliceCounter++}_${dedupePrefix}`
 				dedupedSlices.set(dedupe, alias)
-				select.push({
-					alias,
-					node: onlyWhere(measureNode(lead.dataset, m), sliceWhere)
-				})
+				select.push({ alias, node })
 				return alias
 			}
+			const registerSlice = (
+				m: string,
+				sliceWhere: ExprNode,
+				preferredAlias: string | null
+			): string =>
+				registerRawSlice(
+					m,
+					onlyWhere(measureNode(lead.dataset, m), sliceWhere),
+					preferredAlias
+				)
 			let sliceCounter = 0
 
 			if (isCompared && lead.period && timeField) {
@@ -1069,13 +1101,13 @@ export class BatchPlanner {
 					kind: 'compare',
 					op: '>=',
 					left: timeField.column,
-					right: paramDate(lead.period.start)
+					right: timeBoundParam(timeField, lead.period.start, lead.timezone)
 				}
 				const prevBound: ExprNode = {
 					kind: 'compare',
 					op: '<',
 					left: timeField.column,
-					right: paramDate(lead.period.start)
+					right: timeBoundParam(timeField, lead.period.start, lead.timezone)
 				}
 				if (hasGroupedCandidate) {
 					select.push(
@@ -1103,6 +1135,20 @@ export class BatchPlanner {
 					registerSlice(key, currBound, columnAlias.measure(key))
 					registerSlice(key, prevBound, columnAlias.previousMeasure(key))
 				}
+				for (const item of currencySelectItems(
+					lead.dataset,
+					orderedBaseMeasures,
+					{ extraWhere: currBound }
+				)) {
+					registerRawSlice(item.alias, item.node, item.alias)
+				}
+				for (const item of currencySelectItems(
+					lead.dataset,
+					orderedBaseMeasures,
+					{ extraWhere: prevBound, previous: true }
+				)) {
+					registerRawSlice(item.alias, item.node, item.alias)
+				}
 			} else {
 				for (const key of orderedBaseMeasures) {
 					select.push({
@@ -1110,6 +1156,7 @@ export class BatchPlanner {
 						node: measureNode(lead.dataset, key)
 					})
 				}
+				select.push(...currencySelectItems(lead.dataset, orderedBaseMeasures))
 			}
 
 			for (const { entry, currWhere, prevWhere } of absorbedSlices) {
@@ -1117,6 +1164,7 @@ export class BatchPlanner {
 				entryToGid.set(entry, emptyGid)
 				const currMap = new Map<string, string>()
 				const prevMap = new Map<string, string>()
+				const extraMap = new Map<string, string>()
 				for (const m of entry.request.measures) {
 					if (currWhere) {
 						currMap.set(m, registerSlice(m, currWhere, null))
@@ -1125,7 +1173,35 @@ export class BatchPlanner {
 						prevMap.set(m, registerSlice(m, prevWhere, null))
 					}
 				}
-				entrySliceAliases.set(entry, { curr: currMap, prev: prevMap })
+				if (currWhere) {
+					for (const item of currencySelectItems(
+						lead.dataset,
+						entry.request.measures,
+						{ extraWhere: currWhere }
+					)) {
+						extraMap.set(
+							item.alias,
+							registerRawSlice(item.alias, item.node, null)
+						)
+					}
+				}
+				if (prevWhere) {
+					for (const item of currencySelectItems(
+						lead.dataset,
+						entry.request.measures,
+						{ extraWhere: prevWhere, previous: true }
+					)) {
+						extraMap.set(
+							item.alias,
+							registerRawSlice(item.alias, item.node, null)
+						)
+					}
+				}
+				entrySliceAliases.set(entry, {
+					curr: currMap,
+					prev: prevMap,
+					extra: extraMap
+				})
 			}
 
 			if (select.length === totalGroupCols) select.push(ROW_COUNT)
@@ -1146,7 +1222,9 @@ export class BatchPlanner {
 							lead.period && {
 								time: lead.query.time,
 								start: lead.previous ? lead.previous.start : lead.period.start,
-								end: lead.period.end
+								end: lead.period.end,
+								from: lead.previous ? lead.previous.from : lead.period.from,
+								to: lead.period.to
 							},
 							lead.rowScope
 						),
@@ -1184,6 +1262,9 @@ export class BatchPlanner {
 						}
 						for (const [m, alias] of sliceMap.prev) {
 							projected[columnAlias.previousMeasure(m)] = sourceRow[alias]
+						}
+						for (const [targetAlias, srcAlias] of sliceMap.extra) {
+							projected[targetAlias] = sourceRow[srcAlias]
 						}
 						return [projected]
 					}
@@ -1332,7 +1413,12 @@ export class BatchPlanner {
 				? {
 						time: query.time,
 						start: new Date(cluster.span.startMs),
-						end: new Date(cluster.span.endMs)
+						end: new Date(cluster.span.endMs),
+						from: localDate(new Date(cluster.span.startMs), anchor.timezone),
+						to: addDays(
+							localDate(new Date(cluster.span.endMs), anchor.timezone),
+							-1
+						)
 					}
 				: null
 
@@ -1376,26 +1462,35 @@ export class BatchPlanner {
 		const dedupe = new Map<string, string>()
 		let sliceCounter = 0
 
+		const registerRawColumn = (
+			dedupePrefix: string,
+			node: ExprNode,
+			preferredAlias: string | null
+		): string => {
+			const dedupeKey = `${dedupePrefix}\u0000${canonicalJson(node)}`
+			const existing = dedupe.get(dedupeKey)
+			if (existing) return existing
+			const alias =
+				preferredAlias && !select.some((item) => item.alias === preferredAlias)
+					? preferredAlias
+					: `s${sliceCounter++}_${dedupePrefix}`
+			dedupe.set(dedupeKey, alias)
+			select.push({ alias, node })
+			return alias
+		}
+
 		const registerColumn = (
 			measureKey: string,
 			sliceNodes: readonly ExprNode[],
 			preferredAlias: string | null
 		): string => {
 			const sliceCond = sliceNodes.length > 0 ? andNodes(sliceNodes) : null
-			const dedupeKey = `${measureKey}\u0000${sliceCond ? canonicalJson(sliceCond) : ''}`
-			const existing = dedupe.get(dedupeKey)
-			if (existing) return existing
-			const alias =
-				preferredAlias && !select.some((item) => item.alias === preferredAlias)
-					? preferredAlias
-					: `s${sliceCounter++}_${measureKey}`
-			dedupe.set(dedupeKey, alias)
 			const baseNode = measureNode(dataset, measureKey)
-			select.push({
-				alias,
-				node: sliceCond ? onlyWhere(baseNode, sliceCond) : baseNode
-			})
-			return alias
+			return registerRawColumn(
+				measureKey,
+				sliceCond ? onlyWhere(baseNode, sliceCond) : baseNode,
+				preferredAlias
+			)
 		}
 
 		// Check whether all items share identical unsliced scope (classic fast path: definition order!).
@@ -1411,7 +1506,11 @@ export class BatchPlanner {
 
 		const entryMappings = new Map<
 			PendingEntry,
-			{ curr: Map<string, string>; prev: Map<string, string> }
+			{
+				curr: Map<string, string>
+				prev: Map<string, string>
+				extra: Map<string, string>
+			}
 		>()
 
 		if (allExactSame) {
@@ -1431,7 +1530,11 @@ export class BatchPlanner {
 								kind: 'compare',
 								op: '>=',
 								left: timeField.column,
-								right: paramDate(anchor.period.start)
+								right: timeBoundParam(
+									timeField,
+									anchor.period.start,
+									anchor.timezone
+								)
 							}
 						],
 						columnAlias.measure(m)
@@ -1443,13 +1546,46 @@ export class BatchPlanner {
 								kind: 'compare',
 								op: '<',
 								left: timeField.column,
-								right: paramDate(anchor.period.start)
+								right: timeBoundParam(
+									timeField,
+									anchor.period.start,
+									anchor.timezone
+								)
 							}
 						],
 						columnAlias.previousMeasure(m)
 					)
 				} else {
 					registerColumn(m, [], columnAlias.measure(m))
+				}
+			}
+			if (anchor.previous && anchor.period && timeField) {
+				const currBound: ExprNode = {
+					kind: 'compare',
+					op: '>=',
+					left: timeField.column,
+					right: timeBoundParam(timeField, anchor.period.start, anchor.timezone)
+				}
+				const prevBound: ExprNode = {
+					kind: 'compare',
+					op: '<',
+					left: timeField.column,
+					right: timeBoundParam(timeField, anchor.period.start, anchor.timezone)
+				}
+				for (const item of currencySelectItems(dataset, ordered, {
+					extraWhere: currBound
+				})) {
+					registerRawColumn(item.alias, item.node, item.alias)
+				}
+				for (const item of currencySelectItems(dataset, ordered, {
+					extraWhere: prevBound,
+					previous: true
+				})) {
+					registerRawColumn(item.alias, item.node, item.alias)
+				}
+			} else {
+				for (const item of currencySelectItems(dataset, ordered)) {
+					registerRawColumn(item.alias, item.node, item.alias)
 				}
 			}
 		} else {
@@ -1461,46 +1597,47 @@ export class BatchPlanner {
 				}
 				const currMap = new Map<string, string>()
 				const prevMap = new Map<string, string>()
+				const extraMap = new Map<string, string>()
 
 				const orderedReqMeasures = Object.keys(dataset.measures).filter((k) =>
 					req.measures.includes(k)
 				)
-				for (const m of orderedReqMeasures) {
-					if (req.previous && req.period && timeField) {
-						const currSlice: ExprNode[] = [
-							...extraFilters,
-							{
-								kind: 'compare',
-								op: '>=',
-								left: timeField.column,
-								right: paramDate(req.period.start)
-							}
-						]
-						if (req.period.end.getTime() < cluster.span.endMs) {
-							currSlice.push({
-								kind: 'compare',
-								op: '<',
-								left: timeField.column,
-								right: paramDate(req.period.end)
-							})
+				if (req.previous && req.period && timeField) {
+					const currSlice: ExprNode[] = [
+						...extraFilters,
+						{
+							kind: 'compare',
+							op: '>=',
+							left: timeField.column,
+							right: timeBoundParam(timeField, req.period.start, req.timezone)
 						}
-						const prevSlice: ExprNode[] = [
-							...extraFilters,
-							{
-								kind: 'compare',
-								op: '<',
-								left: timeField.column,
-								right: paramDate(req.period.start)
-							}
-						]
-						if (req.previous.start.getTime() > cluster.span.startMs) {
-							prevSlice.push({
-								kind: 'compare',
-								op: '>=',
-								left: timeField.column,
-								right: paramDate(req.previous.start)
-							})
+					]
+					if (req.period.end.getTime() < cluster.span.endMs) {
+						currSlice.push({
+							kind: 'compare',
+							op: '<',
+							left: timeField.column,
+							right: timeBoundParam(timeField, req.period.end, req.timezone)
+						})
+					}
+					const prevSlice: ExprNode[] = [
+						...extraFilters,
+						{
+							kind: 'compare',
+							op: '<',
+							left: timeField.column,
+							right: timeBoundParam(timeField, req.period.start, req.timezone)
 						}
+					]
+					if (req.previous.start.getTime() > cluster.span.startMs) {
+						prevSlice.push({
+							kind: 'compare',
+							op: '>=',
+							left: timeField.column,
+							right: timeBoundParam(timeField, req.previous.start, req.timezone)
+						})
+					}
+					for (const m of orderedReqMeasures) {
 						currMap.set(
 							m,
 							registerColumn(
@@ -1519,26 +1656,56 @@ export class BatchPlanner {
 									: null
 							)
 						)
-					} else {
-						const currSlice: ExprNode[] = [...extraFilters]
-						if (req.period && timeField) {
-							if (req.period.start.getTime() > cluster.span.startMs) {
-								currSlice.push({
-									kind: 'compare',
-									op: '>=',
-									left: timeField.column,
-									right: paramDate(req.period.start)
-								})
-							}
-							if (req.period.end.getTime() < cluster.span.endMs) {
-								currSlice.push({
-									kind: 'compare',
-									op: '<',
-									left: timeField.column,
-									right: paramDate(req.period.end)
-								})
-							}
+					}
+					for (const curItem of currencySelectItems(
+						dataset,
+						orderedReqMeasures,
+						{ extraWhere: andNodes(currSlice) }
+					)) {
+						extraMap.set(
+							curItem.alias,
+							registerRawColumn(
+								curItem.alias,
+								curItem.node,
+								extraFilters.length === 0 ? curItem.alias : null
+							)
+						)
+					}
+					for (const curItem of currencySelectItems(
+						dataset,
+						orderedReqMeasures,
+						{ extraWhere: andNodes(prevSlice), previous: true }
+					)) {
+						extraMap.set(
+							curItem.alias,
+							registerRawColumn(
+								curItem.alias,
+								curItem.node,
+								extraFilters.length === 0 ? curItem.alias : null
+							)
+						)
+					}
+				} else {
+					const currSlice: ExprNode[] = [...extraFilters]
+					if (req.period && timeField) {
+						if (req.period.start.getTime() > cluster.span.startMs) {
+							currSlice.push({
+								kind: 'compare',
+								op: '>=',
+								left: timeField.column,
+								right: timeBoundParam(timeField, req.period.start, req.timezone)
+							})
 						}
+						if (req.period.end.getTime() < cluster.span.endMs) {
+							currSlice.push({
+								kind: 'compare',
+								op: '<',
+								left: timeField.column,
+								right: timeBoundParam(timeField, req.period.end, req.timezone)
+							})
+						}
+					}
+					for (const m of orderedReqMeasures) {
 						currMap.set(
 							m,
 							registerColumn(
@@ -1548,8 +1715,28 @@ export class BatchPlanner {
 							)
 						)
 					}
+					for (const curItem of currencySelectItems(
+						dataset,
+						orderedReqMeasures,
+						{
+							extraWhere: currSlice.length > 0 ? andNodes(currSlice) : null
+						}
+					)) {
+						extraMap.set(
+							curItem.alias,
+							registerRawColumn(
+								curItem.alias,
+								curItem.node,
+								currSlice.length === 0 ? curItem.alias : null
+							)
+						)
+					}
 				}
-				entryMappings.set(item.entry, { curr: currMap, prev: prevMap })
+				entryMappings.set(item.entry, {
+					curr: currMap,
+					prev: prevMap,
+					extra: extraMap
+				})
 			}
 		}
 
@@ -1586,6 +1773,9 @@ export class BatchPlanner {
 				}
 				for (const [m, alias] of mapping.prev) {
 					projected[columnAlias.previousMeasure(m)] = raw[alias]
+				}
+				for (const [targetAlias, srcAlias] of mapping.extra) {
+					projected[targetAlias] = raw[srcAlias]
 				}
 				return [projected]
 			}
@@ -1658,7 +1848,7 @@ function buildComparisonSelect(
 		kind: 'compare',
 		op,
 		left: field.column,
-		right: paramDate(req.period?.start as Date)
+		right: timeBoundParam(field, req.period?.start as Date, req.timezone)
 	})
 	const select: SelectItem[] = []
 	for (const key of measures) {
@@ -1674,6 +1864,15 @@ function buildComparisonSelect(
 			}
 		)
 	}
+	select.push(
+		...currencySelectItems(req.dataset, measures, {
+			extraWhere: boundary('>=')
+		}),
+		...currencySelectItems(req.dataset, measures, {
+			extraWhere: boundary('<'),
+			previous: true
+		})
+	)
 	return select.length > 0 ? select : [ROW_COUNT]
 }
 
@@ -1724,13 +1923,25 @@ export function splitGroupedComparisonRows(
 		groupAliases.add(columnAlias.groupLabel(key))
 	}
 
+	const curMinPrefix = columnAlias.currencyMin('')
+	const curMaxPrefix = columnAlias.currencyMax('')
+	const prevCurMinPrefix = columnAlias.prevCurrencyMin('')
+	const prevCurMaxPrefix = columnAlias.prevCurrencyMax('')
+
 	for (const row of rawRows) {
 		const currCount = dialect.decodeNumber(row[GROUPING_CURRENT_COUNT]) ?? 0
 		const prevCount = dialect.decodeNumber(row[GROUPING_PREVIOUS_COUNT]) ?? 0
 		if (currCount > 0) {
 			const curr: Row = {}
 			for (const [k, v] of Object.entries(row)) {
-				if (groupAliases.has(k) || k.startsWith('m_')) curr[k] = v
+				if (
+					groupAliases.has(k) ||
+					k.startsWith('m_') ||
+					k.startsWith(curMinPrefix) ||
+					k.startsWith(curMaxPrefix)
+				) {
+					curr[k] = v
+				}
 			}
 			currentRows.push(curr)
 		}
@@ -1740,6 +1951,10 @@ export function splitGroupedComparisonRows(
 				if (groupAliases.has(k)) prev[k] = v
 				else if (k.startsWith('p_')) {
 					prev[columnAlias.measure(k.slice(2))] = v
+				} else if (k.startsWith(prevCurMinPrefix)) {
+					prev[columnAlias.currencyMin(k.slice(prevCurMinPrefix.length))] = v
+				} else if (k.startsWith(prevCurMaxPrefix)) {
+					prev[columnAlias.currencyMax(k.slice(prevCurMaxPrefix.length))] = v
 				}
 			}
 			previousRows.push(prev)

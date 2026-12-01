@@ -11,7 +11,13 @@ import {
 	type QueryOptions
 } from './analytics.js'
 import type { AnyDataset } from './dataset.js'
-import type { DatasetQuery, QueryRules, ResultOf } from './query.js'
+import type {
+	DatasetQuery,
+	DefaultQueryCaps,
+	QueryCaps,
+	QueryRules,
+	ResultOf
+} from './query.js'
 import { createTimeoutSignal, streamSettled } from './share.js'
 
 /** Why one query of a batch failed. Errors other than `AnalyticsError` are not described. */
@@ -31,8 +37,12 @@ export type BatchChunk<DS extends readonly AnyDataset[], Q> = {
 		| { key: K; error: BatchError; result?: undefined }
 }[keyof Q & string]
 
-type CheckedQueries<DS extends readonly AnyDataset[], Q> = {
-	[K in keyof Q]: QueryRules<DS[number], Q[K]> & DatasetQuery<DS[number]>
+type CheckedQueries<
+	DS extends readonly AnyDataset[],
+	Q,
+	Caps extends QueryCaps = DefaultQueryCaps
+> = {
+	[K in keyof Q]: QueryRules<DS[number], Q[K], Caps> & DatasetQuery<DS[number]>
 }
 
 /**
@@ -44,9 +54,10 @@ type CheckedQueries<DS extends readonly AnyDataset[], Q> = {
 export async function queryBatch<
 	DS extends readonly AnyDataset[],
 	Ctx,
-	const Q extends CheckedQueries<DS, Q>
+	const Q extends CheckedQueries<DS, Q, Caps>,
+	Caps extends QueryCaps = DefaultQueryCaps
 >(
-	analytics: Analytics<DS, Ctx>,
+	analytics: Analytics<DS, Ctx, Caps>,
 	queries: Q,
 	ctx: Ctx,
 	options?: BatchOptions
@@ -75,9 +86,10 @@ export type BatchOptions = Pick<
 export async function* streamBatch<
 	DS extends readonly AnyDataset[],
 	Ctx,
-	const Q extends CheckedQueries<DS, Q>
+	const Q extends CheckedQueries<DS, Q, Caps>,
+	Caps extends QueryCaps = DefaultQueryCaps
 >(
-	analytics: Analytics<DS, Ctx>,
+	analytics: Analytics<DS, Ctx, Caps>,
 	queries: Q,
 	ctx: Ctx,
 	options: BatchOptions = {}
@@ -129,7 +141,7 @@ function batchError(error: unknown): BatchError {
 
 type HttpBadRequestCode = Exclude<
 	AnalyticsErrorCode,
-	'forbidden' | 'missing_tenant'
+	'forbidden' | 'missing_tenant' | 'missing_row_scope'
 >
 
 /** Correlated error code and details carried on a 400 response. */
@@ -158,7 +170,7 @@ export function toHttpError(error: AnalyticsError): HttpError {
 	if (error.code === 'forbidden') {
 		return { status: 403, code: 'FORBIDDEN', message: error.message }
 	}
-	if (error.code === 'missing_tenant') {
+	if (error.code === 'missing_tenant' || error.code === 'missing_row_scope') {
 		return { status: 401, code: 'UNAUTHORIZED', message: error.message }
 	}
 	return {
