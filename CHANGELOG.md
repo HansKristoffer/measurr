@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.12.0](https://github.com/HansKristoffer/measurr/compare/v0.11.0...v0.12.0) (2026-12-01)
+
+
+### Features
+
+* add measurr/bigquery, with shared scans, partition bounds and cost reporting ([#24](https://github.com/HansKristoffer/measurr/issues/24)) ([12ff492](https://github.com/HansKristoffer/measurr/commit/12ff492666f4d7e319c1ca98802e8599163a5144))
+
 ## [0.11.0](https://github.com/HansKristoffer/measurr/compare/v0.10.0...v0.11.0) (2026-11-29)
 
 
