@@ -220,8 +220,7 @@ export type BigQueryQueryOptions = {
 export type BigQueryJobLike = {
 	readonly id?: string | undefined
 	/** Rows, the next page's query, and the API response (with the bytes processed). */
-	// biome-ignore lint/suspicious/noExplicitAny: the client types rows as any[].
-	getQueryResults(): Promise<[any[], ...unknown[]]>
+	getQueryResults(): Promise<[unknown[], ...unknown[]]>
 	cancel(): Promise<unknown>
 }
 
@@ -365,10 +364,11 @@ function datasetReference(
  * The client wraps `DATE`, `DATETIME`, `TIMESTAMP`, `TIME` and wrapped `INT64` values in
  * objects holding a string `value`; a grouped key or a number needs that string.
  */
-function plainRow(row: Record<string, unknown>): Row {
+function plainRow(row: unknown): Row {
 	const plain: Record<string, unknown> = {}
-	for (const key in row) {
-		const value = row[key]
+	const fields = (row ?? {}) as Record<string, unknown>
+	for (const key in fields) {
+		const value = fields[key]
 		plain[key] =
 			typeof value === 'object' &&
 			value !== null &&
