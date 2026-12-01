@@ -1,5 +1,16 @@
 # Changelog
 
+## [1.0.0](https://github.com/HansKristoffer/measurr/compare/v0.12.0...v1.0.0) (2026-12-01)
+
+
+### ⚠ BREAKING CHANGES
+
+* add fail-closed rowScope, money safety, groupingSets, row drill-down, and declarative rollups ([#26](https://github.com/HansKristoffer/measurr/issues/26))
+
+### Features
+
+* add fail-closed rowScope, money safety, groupingSets, row drill-down, and declarative rollups ([#26](https://github.com/HansKristoffer/measurr/issues/26)) ([057c5ed](https://github.com/HansKristoffer/measurr/commit/057c5edd9d7595349a31dbd411da42f795fec32f))
+
 ## [0.12.0](https://github.com/HansKristoffer/measurr/compare/v0.11.0...v0.12.0) (2026-12-01)
 
 
