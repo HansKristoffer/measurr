@@ -1,6 +1,6 @@
 # measurr
 
-measurr is a small typed semantic layer, published to npm: datasets of measures and dimensions compiled to SQL for Postgres and ClickHouse, or evaluated over rows from an API, with chart shapes and dashboard metrics. The [README](README.md) is the user guide.
+measurr is a small typed semantic layer, published to npm: datasets of measures and dimensions compiled to SQL for Postgres, ClickHouse and BigQuery, or evaluated over rows from an API, with chart shapes and dashboard metrics. The [README](README.md) is the user guide.
 
 ## Consumers & Stability
 
@@ -12,7 +12,7 @@ measurr follows strict semver (`1.0.0+`). A breaking change (runtime or type-onl
 bun run lint && bun test && bun run build && bun run verify:package
 ```
 
-This is what CI runs. The Postgres and ClickHouse tests skip unless their URLs are set, and CI sets them: see [Development](README.md#development) when a change touches a dialect or generated SQL.
+This is what CI runs. The Postgres, ClickHouse and BigQuery tests skip unless their URLs are set, and CI sets them: see [Development](README.md#development) when a change touches a dialect or generated SQL.
 
 ## Releasing
 

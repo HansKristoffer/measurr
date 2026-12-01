@@ -66,7 +66,8 @@ import {
 	shapeRows,
 	sortRawRows,
 	sqlMeasures,
-	withComment
+	withComment,
+	withPartitionBounds
 } from './plan.js'
 import {
 	BatchPlanner,
@@ -115,6 +116,18 @@ export type SourceExecuteOptions = {
 	readonly batch?: object | undefined
 	/** Skip reading cross-request TTL caches (still shares fresh loads within the same batch). */
 	readonly bypassCache?: boolean | undefined
+	/** Call with what the database says about the statement; `onStatement` hears it. */
+	readonly report?: ((stats: StatementStats) => void) | undefined
+}
+
+/** What a source can say about a statement it ran, for `onStatement`. */
+export type StatementStats = {
+	/** Bytes the database read: what a warehouse such as BigQuery bills by. */
+	readonly bytesProcessed?: number | undefined
+	/** Whether the database's own result cache answered (not measurr's `cache`). */
+	readonly cached?: boolean | undefined
+	/** The database's id for the statement, such as a BigQuery job id. */
+	readonly id?: string | undefined
 }
 
 /** A database: a dialect to compile with and a function that runs the compiled SQL. */
@@ -242,6 +255,24 @@ export type AnalyticsQueryEvent<Key extends string = string> = {
 	rows: number
 	/** Whether `cache` answered the query; absent without a cache or when it never got that far. */
 	cache?: 'hit' | 'miss'
+} & (
+	| { outcome: 'success'; error?: undefined }
+	| { outcome: 'error'; error: unknown }
+)
+
+/**
+ * What `onStatement` hears about each statement a source runs: a query's, a batch's shared one
+ * or a label lookup's. A statement shared by several queries is heard once.
+ */
+export type AnalyticsStatementEvent<Key extends string = string> = {
+	dataset: Key
+	/** The source's name in `createAnalytics({ sources })`. */
+	source: string
+	durationMs: number
+	/** Rows returned; 0 on error. */
+	rows: number
+	/** What the source reported, if it reports anything (`bigquerySource` does). */
+	stats?: StatementStats
 } & (
 	| { outcome: 'success'; error?: undefined }
 	| { outcome: 'error'; error: unknown }
@@ -750,6 +781,14 @@ export type AnalyticsOptions<
 	 */
 	onQuery?:
 		| ((event: AnalyticsQueryEvent<DS[number]['key']>, ctx: Ctx) => unknown)
+		| undefined
+	/**
+	 * Called once per statement a source runs, with what the source reported (bytes scanned,
+	 * whether its cache answered): for watching what a warehouse bills. Swallowed like
+	 * `onQuery`.
+	 */
+	onStatement?:
+		| ((event: AnalyticsStatementEvent<DS[number]['key']>) => unknown)
 		| undefined
 	/**
 	 * Where finished results are kept and looked up. What it throws or rejects with is
@@ -1485,26 +1524,67 @@ export function createAnalytics<
 		return batch as unknown as BatchPlanner | undefined
 	}
 
-	/** Runs one statement within the source's concurrency, unless `signal` has aborted. */
+	/** A statement of `dataset` in its source's SQL, with the partition bounds its period implies. */
+	const compileFor = (dataset: AnyDataset, statement: SelectStatement) =>
+		sourceFor(dataset).dialect.compile(withPartitionBounds(dataset, statement))
+
+	const reportStatement = (
+		event: AnalyticsStatementEvent<DS[number]['key']>
+	) => {
+		try {
+			Promise.resolve(options.onStatement?.(event)).catch(() => {})
+		} catch {
+			// Like onQuery: watching a statement must never fail it.
+		}
+	}
+
+	/** Runs one statement of `dataset` within its source's concurrency, unless `signal` has aborted. */
 	const execute = async (
-		source: AnalyticsSource,
-		statement: CompiledStatement,
+		dataset: AnyDataset,
+		statement: SelectStatement,
 		signal: AbortSignal | undefined,
 		tenant?: Tenant,
 		batch?: object,
 		bypassCache?: boolean
 	) => {
+		const source = sourceFor(dataset)
+		const compiled = compileFor(dataset, statement)
 		signal?.throwIfAborted()
 		const release = await limiters.get(source)?.(signal)
+		let stats: StatementStats | undefined
+		const startedAt = performance.now()
+		const heard = (
+			outcome: { rows: number } & (
+				| { outcome: 'success' }
+				| { outcome: 'error'; error: unknown }
+			)
+		) => {
+			if (!options.onStatement) return
+			reportStatement({
+				dataset: dataset.key,
+				source: sourceNameOf.get(dataset.key) ?? 'default',
+				durationMs: Math.round(performance.now() - startedAt),
+				...(stats && { stats }),
+				...outcome
+			})
+		}
 		try {
 			signal?.throwIfAborted()
 			const execOptions: SourceExecuteOptions = {
 				...(signal !== undefined && { signal }),
 				...(tenant !== undefined && { tenant }),
 				...(batch !== undefined && { batch }),
-				...(bypassCache && { bypassCache: true })
+				...(bypassCache && { bypassCache: true }),
+				report: (reported) => {
+					stats = reported
+				}
 			}
-			return await source.execute(statement, execOptions)
+			const rows = await source.execute(compiled, execOptions)
+			heard({ outcome: 'success', rows: rows.length })
+			return rows
+		} catch (error) {
+			heard({ outcome: 'error', error, rows: 0 })
+			throw error
 		} finally {
 			release?.()
 		}
@@ -1970,15 +2050,7 @@ export function createAnalytics<
 		const runWithSignal = (
 			statement: SelectStatement,
 			sig: AbortSignal | undefined
-		) =>
-			execute(
-				source,
-				dialect.compile(statement),
-				sig,
-				tenant,
-				executionBatch,
-				bypassCache
-			)
+		) => execute(dataset, statement, sig, tenant, executionBatch, bypassCache)
 		const run = (statement: SelectStatement) =>
 			runWithSignal(
 				withComment(statement, commentTags, dataset.key, [metric]),
@@ -1993,6 +2065,7 @@ export function createAnalytics<
 						open,
 						tenant,
 						now,
+						timezone,
 						rowScope,
 						rowScopeKey,
 						runWithSignal,
@@ -2735,7 +2808,10 @@ export function createAnalytics<
 		].filter((slot): slot is PlannedSlot => slot !== null)
 
 		return slots.map((slot) =>
-			dialect.compile(withComment(slot.alone(), commentTags, dataset.key, []))
+			compileFor(
+				dataset,
+				withComment(slot.alone(), commentTags, dataset.key, [])
+			)
 		)
 	}
 
@@ -2793,7 +2869,7 @@ export function createAnalytics<
 				_sig: AbortSignal | undefined
 			): Promise<readonly Row[]> => {
 				captured.push({
-					...dialect.compile(statement),
+					...compileFor(effectiveDataset, statement),
 					source: sourceName,
 					dataset: dataset.key,
 					...(rollupKey !== null && { rollup: rollupKey })
@@ -2955,15 +3031,10 @@ export function createAnalytics<
 			const statement = planLookup(dataset, dimensionKey, tenant, null, now(), {
 				search: listOptions.search,
 				limit,
-				rowScope: scope.node
+				rowScope: scope.node,
+				timezone: await timezoneOf(ctx)
 			})
-			const rows = await execute(
-				source,
-				source.dialect.compile(statement),
-				signal,
-				tenant,
-				{}
-			)
+			const rows = await execute(dataset, statement, signal, tenant, {})
 			return rows.map((row) => ({
 				key: decodeKey(row.key, source.dialect),
 				label: String(row.label ?? row.key)
@@ -3337,7 +3408,7 @@ export function createAnalytics<
 			const runWithSignal = (
 				statement: SelectStatement,
 				sig: AbortSignal | undefined
-			) => execute(source, dialect.compile(statement), sig, tenant, {})
+			) => execute(dataset, statement, sig, tenant, {})
 			const open = openFilters(dataset, query)
 			const resolvedValues =
 				open.length > 0
@@ -3346,6 +3417,7 @@ export function createAnalytics<
 							open,
 							tenant,
 							at,
+							timezone,
 							rowScope,
 							rowScopeKey,
 							runWithSignal,
@@ -4222,7 +4294,7 @@ function compileEverything(dataset: AnyDataset, dialect: Dialect): string {
 	const base = normalizeQuery(dataset, { dataset: dataset.key, measures })
 	const texts: string[] = []
 	const compile = (statement: SelectStatement) => {
-		texts.push(dialect.compile(statement).text)
+		texts.push(dialect.compile(withPartitionBounds(dataset, statement)).text)
 	}
 
 	try {
@@ -4343,6 +4415,7 @@ async function resolveOpenValues(
 	open: readonly OpenFilter[],
 	tenant: Tenant,
 	now: Date,
+	timezone: string,
 	rowScope: ExprNode | null,
 	rowScopeKey: string | null,
 	runWithSignal: (
@@ -4376,7 +4449,8 @@ async function resolveOpenValues(
 			if (cached) ttlCache.store.delete(key)
 		}
 		const statement = planLookup(dataset, dimensionKey, tenant, wanted, now, {
-			rowScope
+			rowScope,
+			timezone
 		})
 		const rows = batch
 			? await batch.lookup(

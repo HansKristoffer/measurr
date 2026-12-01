@@ -19,6 +19,7 @@ export {
 	type AnalyticsResult,
 	type AnalyticsResultFor,
 	type AnalyticsSource,
+	type AnalyticsStatementEvent,
 	type CacheEntry,
 	type CellPredicate,
 	type CurrencyScope,
@@ -49,7 +50,8 @@ export {
 	type RowsOptions,
 	type RowsQueryInput,
 	type RowsResult,
-	type SourceExecuteOptions
+	type SourceExecuteOptions,
+	type StatementStats
 } from './analytics.js'
 export {
 	CompileError,

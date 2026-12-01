@@ -109,11 +109,21 @@ export type SqlRenderer = {
 	/** Whether to use `LIMIT n BY "__gid"` for `perGroupingSetLimit` instead of a window subquery. */
 	readonly limitByGroupingMask?: boolean | undefined
 	quote(identifier: string): string
-	/** Registers a parameter and returns its placeholder. `index` is 1-based. */
+	/**
+	 * Registers a parameter and returns its placeholder and the value bound to it. `index` is
+	 * 1-based. Return `{ literal }` instead to write the value into the SQL; it takes no
+	 * parameter, so the next one gets this index.
+	 */
 	param(
 		value: ParamValue,
 		index: number
-	): { placeholder: string; value: unknown }
+	): { placeholder: string; value: unknown } | { literal: string }
+	/**
+	 * The `GROUPING` bitmask over a `GROUPING SETS` statement's grouped expressions, the first
+	 * one the highest bit. `GROUPING(a, b)` when absent; a database whose `GROUPING` takes one
+	 * argument writes `GROUPING(a) * 2 + GROUPING(b)`.
+	 */
+	groupingMask?(exprs: readonly string[]): string
 	aggregate(
 		fn: AggregateFn,
 		arg: string | null,
@@ -248,12 +258,13 @@ class RenderContext {
 			}
 			if (allGroupIndexes.length > 0) {
 				hasGroupingMask = true
-				const maskArgs = allGroupIndexes
-					.map((index) => renderedExprs[index])
-					.join(', ')
-				select.unshift(
-					`GROUPING(${maskArgs}) AS ${r.quote(GROUPING_MASK_ALIAS)}`
+				const grouped = allGroupIndexes.map(
+					(index) => renderedExprs[index] as string
 				)
+				const mask = r.groupingMask
+					? r.groupingMask(grouped)
+					: `GROUPING(${grouped.join(', ')})`
+				select.unshift(`${mask} AS ${r.quote(GROUPING_MASK_ALIAS)}`)
 			}
 			const setsSql = statement.groupingSets
 				.map((set) =>
@@ -453,12 +464,12 @@ class RenderContext {
 		const existing = this.paramPlaceholders.get(dedupeKey)
 		if (existing !== undefined) return existing
 
-		const index = this.values.length + 1
-		const { placeholder, value: bound } = this.renderer.param(value, index)
-		this.values.push(bound)
-		this.paramPlaceholders.set(dedupeKey, placeholder)
+		const rendered = this.renderer.param(value, this.values.length + 1)
+		if ('literal' in rendered) return rendered.literal
+		this.values.push(rendered.value)
+		this.paramPlaceholders.set(dedupeKey, rendered.placeholder)
 
-		return placeholder
+		return rendered.placeholder
 	}
 
 	private columnContext(node: ExprNode): string {

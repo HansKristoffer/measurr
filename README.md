@@ -8,7 +8,8 @@ returns shaped, typed rows.
 - No SQL text in definitions: datasets are built from typed expression builders, so a
   renamed column, `avg` over a string or `between` on an enum fails typecheck.
 - Database-neutral definitions: dialects plug in through the `Dialect` interface. Postgres
-  (`measurr/postgres`) and ClickHouse (`measurr/clickhouse`) ship today, and `measurr/rows`
+  (`measurr/postgres`), ClickHouse (`measurr/clickhouse`) and BigQuery (`measurr/bigquery`)
+  ship today, and `measurr/rows`
   runs the same datasets over rows from an API or from memory.
 - Tenant-scoped by construction: the engine adds the tenant filter to every statement and
   refuses to run without a tenant. A caller can be scoped to one tenant or a list of them;
@@ -185,6 +186,17 @@ keys, or null when the input named no known dataset, so free text from a model n
 label. `metric` is the metric the registry ran the query for.
 `cache` is `'hit'` or `'miss'` when a cache is configured. What the hook throws or rejects with is
 swallowed; it cannot fail a query.
+
+`onStatement(event)` hears every statement a source runs, once: a query's, the one a batch
+shares between several queries, a label lookup's. `{ dataset, source, durationMs, rows,
+outcome, stats?, error? }`, where `stats` is what the source reported through the `report`
+callback `execute` receives: `{ bytesProcessed?, cached?, id? }`. `bigquerySource` reports the
+bytes a job processed, whether BigQuery's cache answered and the job id, so this is where a
+dashboard's warehouse cost shows. It is swallowed like `onQuery`.
+
+```ts
+onStatement: (event) => metrics.record('bytes', event.stats?.bytesProcessed ?? 0, { dataset: event.dataset })
+```
 
 Each measure in `listDatasets` has a `valueType`: `count` (a whole number, never null),
 `ratio` (0-1, from `share` and `ratio`) or `number` (sums, averages, medians), so a UI knows
@@ -809,7 +821,7 @@ before any statement runs; a narrower scope is never ignored. `listDatasets(ctx)
 
 | Concept | What it is |
 | --- | --- |
-| Dataset | One fact table: tenant column (or `null`), optional scope, time fields (or `null`), default period, measures, dimensions, source. |
+| Dataset | One fact table: tenant column (or `null`), optional scope, time fields (or `null`, each with an optional partition column), default period, lookup period, measures, dimensions, source. |
 | Measure | `count`, `countWhere`, `countDistinct`, `sum`, `avg`, `median`, `share` (one condition over another), `ratio` (one measure over another, after aggregation) or `resolved` (computed by the app after the query runs). Optionally restricted with `access`. |
 | Dimension | `enum`, `computed` (closed value sets), `relation` (to-one), `manyToMany`, `number`, `timeBucket` (day, ISO week, month), `timePart` (ISO weekday, hour). Optionally restricted with `access`. |
 | Query | `dataset`, 1-4 `measures`, 0-2 `groupBy`, `filters`, `period`, `time`, `compareToPrevious`, `sort` (by an asked measure or grouped dimension), `limit` (1-100 or `maxLimit`, default 20), and for app code `totals`. |
@@ -829,6 +841,13 @@ The lookup reads the fact table of the tenant by default, every row it ever had.
 dimension a `lookup` to read the names from their own table instead; the key and the name must
 be columns of it, and `tenantColumn` scopes it (null for a table every tenant shares). The
 valid values are then every entry of that table, not only those with rows.
+
+Without a `lookup` table, `lookupPeriod` on the dataset bounds what the lookup reads:
+`lookupPeriod: { last: { days: 90 } }` resolves the names seen in the last 90 days, on the
+default time field, in the tenant's timezone. It applies to a filter by name, the valid values
+an unknown value lists, and `listValues`. A warehouse billed by bytes (BigQuery) needs one of
+the two: otherwise every name in a filter is a full scan, and a table that requires a
+partition filter refuses it.
 
 ```ts
 team: dimension.relation({
@@ -873,6 +892,25 @@ query that names a range, or names no period on a dataset whose default is a ran
 `{ from, to, timezone }`, so `result.period.from` needs no narrowing. A query typed only as
 `AnalyticsQuery` (parsed from the schema) gets the `ResultPeriod` union; narrow it with
 `'all' in result.period`.
+
+A table partitioned by a `DATE` column other than its time column (a BigQuery table
+partitioned by `event_date`) names that column as the time field's `partitionDate`, typed as a
+`YYYY-MM-DD` string:
+
+```ts
+time: {
+	occurred: {
+		column: event.col('occurredAt'),
+		label: 'Occurred',
+		partitionDate: event.col('eventDate')
+	}
+}
+```
+
+Every bound a statement puts on the time column (a period, a comparison's span, a batch's span,
+a `lookupPeriod`) then bounds `partitionDate` too, a day wider on each side, so it holds
+whatever timezone the partition's days are in. The time column's own bounds keep the result
+exact; the partition bounds let the database skip partitions.
 
 A query that names no period (or sends null) gets the dataset's `defaultPeriod`, the last 30
 days unless the dataset says otherwise. A dataset that describes current state (units,
@@ -1124,6 +1162,48 @@ by a many-to-many dimension (mark it `groupOnly`); `createAnalytics` fails at st
 does. Time columns are `DateTime` or `DateTime64`, which hold instants. Tested against
 ClickHouse 24.
 
+**`measurr/bigquery`** `bigquerySource(bigquery, options?)` runs datasets on BigQuery with a
+client from `@google-cloud/bigquery` (measurr does not depend on it). Each statement is one
+query job; when a query is aborted (a closed stream, `timeoutMs`), the job is cancelled, so
+BigQuery stops scanning.
+
+```ts
+import { BigQuery } from '@google-cloud/bigquery'
+import { bigquerySource } from 'measurr/bigquery'
+
+const warehouse = bigquerySource(new BigQuery(), {
+	defaultDataset: 'analytics', // unqualified tables; or table('orders', { schema: 'my-project.analytics' })
+	location: 'EU',
+	maximumBytesBilled: 10e9 // fail a query instead of billing a full scan
+})
+```
+
+Options: `defaultDataset` (a dataset id or `{ projectId, datasetId }`), `location`,
+`maximumBytesBilled`, `jobTimeoutMs` (30000 by default, `null` to skip) and job `labels`. A
+getter (`() => bigquery`) reads the client on each query. Each job reports the bytes it
+processed, whether BigQuery's cache answered and its id to `onStatement`.
+
+BigQuery bills by bytes scanned, so:
+- set `maximumBytesBilled`;
+- partition the fact tables by their time column, or name the partition column as the time
+  field's `partitionDate`, so the period prunes them;
+- give relation dimensions a `lookup` table, or the dataset a `lookupPeriod`, so a filter by
+  name does not scan the whole table;
+- run a dashboard's queries as one `batch`: they share one `GROUPING SETS` scan.
+
+`bigqueryDialect()` is the dialect alone, for an `execute` of your own: named `@pN`
+parameters (`toQueryParams(statement)` gives the client's `{ params, types }`), backquoted
+identifiers, `COUNTIF` and `IF(...)` inside aggregates, `SAFE_DIVIDE`, `JSON_VALUE`,
+`IN UNNEST` for array columns, and buckets with `DATETIME(ts, timezone)`. Time columns are
+`TIMESTAMP`; a `DATETIME` column needs a view that converts it. BigQuery's `GROUPING` takes
+one column, so the grouping bitmask a shared scan reads is `GROUPING(a) * 2 + GROUPING(b)`.
+A null value is written as `NULL`, not as a parameter. BigQuery has no exact percentile
+aggregate, so `median` and
+`percentile` sort each group's values into an array and interpolate like Postgres;
+`approxPercentile` uses `APPROX_QUANTILES` and suits large groups. Tested against the
+[BigQuery emulator](https://github.com/goccy/bigquery-emulator), which runs BigQuery's own
+SQL analyzer.
+
 **`measurr/postgres`** `postgresDialect({ timestamps })`: `$n` parameters (untyped,
 so Postgres infers them from the column, which keeps enum columns working), double-quoted
 identifiers, `FILTER (WHERE ...)`, `count(DISTINCT ...)`, `percentile_cont`, correlated
@@ -1367,28 +1447,32 @@ await assertMetricContract({ registry: metrics, ctx: seededOwner })
   definition needs something they cannot say, add a builder and render it in every dialect.
 - **A dialect** implements `Dialect` (`name`, `compile`, `decodeNumber`). Most dialects only
   provide a `SqlRenderer` (quoting, parameters, aggregates, division, time buckets and parts)
-  and call `renderStatement`. It is done when the snapshot tests and the
+  and call `renderStatement`. `param` may return `{ literal }` to write a value into the SQL
+  instead of binding it, and `groupingMask` writes the `GROUPING SETS` bitmask for a database
+  whose `GROUPING` takes one argument. It is done when the snapshot tests and the
   contract kit pass on it.
 
 ## Stable API
 
-measurr follows strict semver (`1.0.0+`). Public exports across all nine package entrypoints
-(`measurr`, `measurr/postgres`, `measurr/clickhouse`, `measurr/prisma`, `measurr/shapes`,
-`measurr/handler`, `measurr/metrics`, `measurr/rows`, and `measurr/testing`) are locked by
-`src/api-surface.test.ts`, including:
+measurr follows strict semver (`1.0.0+`). Public exports across all ten package entrypoints
+(`measurr`, `measurr/postgres`, `measurr/clickhouse`, `measurr/bigquery`, `measurr/prisma`,
+`measurr/shapes`, `measurr/handler`, `measurr/metrics`, `measurr/rows`, and `measurr/testing`)
+are locked by `src/api-surface.test.ts`, including:
 
 - Core engine: `createAnalytics` (with `authorize`, `authorizeField`, `rowScope` / `allRows`,
   `currency` / `mixedCurrency` / `minorUnits`, `cache`, `resolvers`, `maxLimit`, `maxMeasures`,
-  `maxGroupBy`, `maxPeriodDays`, `maxRowsPageSize`, `maxRowsOffset`, `concurrency`, `onQuery`),
-  `analytics.query`, `analytics.rows`, `explain`, `explainBatch`, `explainRows`, `querySchema`,
-  `querySchemaFor`, `resultSchema`, `listDatasets`, `listValues`, `period`, `scope`, `timezone`,
-  `rowScope`, `currency`, `batch`, `defineQuery` / `queryDefiner`.
-- Definitions & rollups: `defineDataset`, `measure.*`, `dimension.*`, `rowColumn`, `defineRollup`,
-  `withRollups`, `table` / `Table`, typed expression builders (including `mapColumn`), `hierarchySets`,
-  `crossGroupingSets`, `allTenants`, `allRows`, `mixedCurrency`, `MinorUnits`, `Ratio`.
+  `maxGroupBy`, `maxPeriodDays`, `maxRowsPageSize`, `maxRowsOffset`, `concurrency`, `onQuery`,
+  `onStatement` / `StatementStats`), `analytics.query`, `analytics.rows`, `explain`,
+  `explainBatch`, `explainRows`, `querySchema`, `querySchemaFor`, `resultSchema`, `listDatasets`,
+  `listValues`, `period`, `scope`, `timezone`, `rowScope`, `currency`, `batch`, `defineQuery` /
+  `queryDefiner`.
+- Definitions & rollups: `defineDataset` (with `partitionDate` and `lookupPeriod`), `measure.*`,
+  `dimension.*`, `rowColumn`, `defineRollup`, `withRollups`, `table` / `Table`, typed expression
+  builders (including `mapColumn`), `hierarchySets`, `crossGroupingSets`, `allTenants`, `allRows`,
+  `mixedCurrency`, `MinorUnits`, `Ratio`.
 - Dialects, sources & handlers: `postgresDialect`, `clickhouseDialect` / `toQueryParams`,
-  `prismaSource` / `assertPrismaSchema` / `prismaTables`, `rowSource` / `memorySource`,
-  `queryBatch`, `streamBatch`, `toHttpError`.
+  `bigqueryDialect` / `bigquerySource`, `prismaSource` / `assertPrismaSchema` / `prismaTables`,
+  `rowSource` / `memorySource`, `queryBatch`, `streamBatch`, `toHttpError`.
 - Shapes, metrics & testing: `to*` / `present*` / `formatMoney` / `minorUnitsOf` / `pickRenderer`,
   `createMetricRegistry` / `metricDefiner` / `MetricOutputSchema`, `checkDatasetContract` /
   `assertDatasetContract`, `checkRollupParity` / `assertRollupParity`, `checkMetricContract` /
@@ -1411,14 +1495,15 @@ npm install measurr zod
 bun install
 bun run lint   # types and Biome
 bun test
-# With a throwaway Postgres and ClickHouse (the integration tests create and drop their own tables):
-ANALYTICS_TEST_DATABASE_URL=postgres://... ANALYTICS_TEST_CLICKHOUSE_URL=http://user:password@localhost:8123 bun test
+# With a throwaway Postgres, ClickHouse and BigQuery emulator (the integration tests create and drop their own tables):
+docker run -d -p 9050:9050 ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
+ANALYTICS_TEST_DATABASE_URL=postgres://... ANALYTICS_TEST_CLICKHOUSE_URL=http://user:password@localhost:8123 ANALYTICS_TEST_BIGQUERY_URL=http://localhost:9050 bun test
 bun run build && bun run verify:package
 ```
 
 The integration test reads `ANALYTICS_TEST_DATABASE_URL`, not `DATABASE_URL`, because Bun
-loads `.env` files and that name may point at a real database. CI runs them against Postgres 17
-and ClickHouse 24.
+loads `.env` files and that name may point at a real database. CI runs them against Postgres 17,
+ClickHouse 24 and the BigQuery emulator 0.8.1.
 
 Releases are automated with Release Please; see [docs/releasing.md](docs/releasing.md).
 

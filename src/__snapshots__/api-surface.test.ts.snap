@@ -1,6 +1,6 @@
 // Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
-exports[`public API surface lock exports match snapshot across all 9 package entrypoints 1`] = `
+exports[`public API surface lock exports match snapshot across all 10 package entrypoints 1`] = `
 {
   ".": [
     "AnalyticsError",
@@ -61,6 +61,11 @@ exports[`public API surface lock exports match snapshot across all 9 package ent
     "table",
     "toText",
     "withRollups",
+  ],
+  "./bigquery": [
+    "bigqueryDialect",
+    "bigquerySource",
+    "toQueryParams",
   ],
   "./clickhouse": [
     "clickhouseDialect",
