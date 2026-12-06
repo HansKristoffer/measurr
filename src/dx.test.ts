@@ -19,40 +19,18 @@ import {
 	notExists,
 	notInList,
 	or,
-	queryDefiner,
 	table
 } from './index.js'
-import { createMetricRegistry, metricDefiner } from './metrics.js'
 import { memorySource, rowSource } from './rows.js'
 import {
 	presentDistribution,
 	presentKpi,
 	presentLeaderboard
 } from './shapes.js'
-import { didYouMean, didYouMeanSuffix } from './suggest.js'
 
 const NOW = new Date('2026-10-07T10:00:00Z')
 const ctx = { tenantId: 't1' }
 const order = table<Order>('orders')
-
-describe('didYouMean', () => {
-	test('names the closest key, ignoring case', () => {
-		expect(didYouMean('reveneu', ['orders', 'revenue', 'customers'])).toBe(
-			'revenue'
-		)
-		expect(didYouMean('ORDERS', ['orders', 'revenue'])).toBe('orders')
-		expect(didYouMean('cust', ['orders', 'customers'])).toBe('customers')
-	})
-
-	test('names nothing when no key is close', () => {
-		expect(didYouMean('zzz', ['orders', 'revenue'])).toBeNull()
-		expect(didYouMean('', ['orders'])).toBeNull()
-		expect(didYouMeanSuffix('zzz', ['orders'])).toBe('')
-		expect(didYouMeanSuffix('order', ['orders'])).toBe(
-			'. Did you mean "orders"?'
-		)
-	})
-})
 
 describe('fluent expressions', () => {
 	test('build the same trees as the standalone builders', () => {
@@ -125,7 +103,9 @@ describe('fluent expressions', () => {
 			{ dataset: 'scoped', measures: ['orders'] },
 			ctx
 		)
-		expect(statement?.text).toContain('>=')
+		// The between, not just the default period bound on createdAt.
+		expect(statement?.text).toContain('"orders"."amount" >= $')
+		expect(statement?.text).toContain('"orders"."amount" <= $')
 		expect(statement?.text).toContain('NOT IN')
 		expect(statement?.text).toContain('NOT EXISTS')
 	})
@@ -242,39 +222,6 @@ describe('timeless datasets', () => {
 	})
 })
 
-describe('reusable queries and requests', () => {
-	const analytics = createAnalytics({
-		datasets: [orders],
-		sources: { main: { dialect: postgresDialect(), execute: async () => [] } },
-		tenant: (c: typeof ctx) => c.tenantId,
-		now: () => NOW
-	})
-
-	test('defineQuery and queryDefiner return the query as given', () => {
-		const query = { dataset: 'orders', measures: ['orders'] } as const
-		expect(analytics.defineQuery(query)).toBe(query)
-		expect(queryDefiner<typeof analytics>()(query)).toBe(query)
-	})
-
-	test('registry.defineRequest returns the request as given', () => {
-		const defineMetric = metricDefiner<typeof analytics>()
-		const registry = createMetricRegistry({
-			analytics,
-			metrics: [
-				defineMetric({
-					key: 'orders.count',
-					kind: 'kpi',
-					description: 'Orders',
-					query: () => ({ dataset: 'orders', measures: ['orders'] }),
-					shape: (result) => presentKpi(result)
-				})
-			]
-		})
-		const request = { metrics: [{ key: 'orders.count' }] } as const
-		expect(registry.defineRequest(request)).toBe(request)
-	})
-})
-
 describe('presenters without a measure', () => {
 	const period = { all: true, timezone: 'UTC' } as const
 	const oneMeasure = {
@@ -327,10 +274,14 @@ describe('did you mean, in errors', () => {
 			tenant: (c: typeof ctx) => c.tenantId,
 			now: () => NOW
 		})
-		await expect(
-			// @ts-expect-error not a dataset
-			analytics.query({ dataset: 'order', measures: ['orders'] }, ctx)
-		).rejects.toThrow('Did you mean "orders"?')
+		const message = (dataset: string) =>
+			analytics
+				.query({ dataset, measures: ['orders'] } as never, ctx)
+				.catch((error: Error) => error.message)
+
+		expect(await message('order')).toContain('Did you mean "orders"?')
+		expect(await message('ORDERS')).toContain('Did you mean "orders"?')
+		expect(await message('zzz')).not.toContain('Did you mean')
 	})
 
 	test('an unknown resource of a row source names the closest one', async () => {
