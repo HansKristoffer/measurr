@@ -1506,6 +1506,32 @@ describe('integrations', () => {
 			apiSource.invalidate({ resource: 'users', tenant: 't1' })
 			apiSource.clear()
 
+			// An async client factory types the client, with or without a schema.
+			rowSource({
+				client: async ({ tenant }) => makeApi(String(tenant)),
+				cache: ({ client }) => client.cache,
+				resources: { users: ({ client }) => client.listUsers() },
+				tables: {
+					orders: async ({ client, resource }) => {
+						expectTypeOf(client).toEqualTypeOf<FakeApi>()
+						expectTypeOf(await resource('users')).toEqualTypeOf<ApiUser[]>()
+						// @ts-expect-error not a method of the client
+						client.listUserz
+						return []
+					}
+				}
+			})
+			rowSource({
+				schema: { regions: regionsRef },
+				client: async ({ tenant }) => makeApi(String(tenant)),
+				tables: {
+					regions: ({ client }) => {
+						expectTypeOf(client).toEqualTypeOf<FakeApi>()
+						return []
+					}
+				}
+			})
+
 			const badRangeConfig: TableLoaderConfig<'orders', Order> = {
 				// @ts-expect-error invalid rangeColumn
 				rangeColumn: 'nonExistent',
@@ -1527,6 +1553,18 @@ describe('integrations', () => {
 				(body) => body.items
 			)
 			expectTypeOf(unwrappedItems).toEqualTypeOf<Order[]>()
+			const response = {} as ApiResponseLike<ApiUser[]>
+			const result = {} as SafeResultLike<ApiUser[], Error>
+			expectTypeOf(await unwrap(response)).toEqualTypeOf<ApiUser[]>()
+			expectTypeOf(await unwrap(Promise.resolve(result))).toEqualTypeOf<
+				ApiUser[]
+			>()
+			expectTypeOf(await unwrap({ data: 1 })).toEqualTypeOf<number>()
+			expectTypeOf(
+				await unwrap(staticApi.listUsers(), (users) => users[0]?.team)
+			).toEqualTypeOf<'a' | 'b' | undefined>()
+			// @ts-expect-error not a response or a result
+			await unwrap([1])
 			const collected = await collectPages([] as ApiResponseLike<ApiUser[]>[])
 			expectTypeOf(collected).toEqualTypeOf<ApiUser[]>()
 		})

@@ -23,6 +23,7 @@ import {
 	withRollups
 } from './index.js'
 import { createMetricRegistry, metricDefiner } from './metrics.js'
+import { rowSource } from './rows.js'
 import { formatMoney, presentKpi, presentTimeseries } from './shapes.js'
 
 const analytics = createAnalytics({
@@ -202,7 +203,13 @@ async function exerciseNewApis(
 		metrics: [hourlyMetric]
 	})
 
-	return { gs, cross, kpi, drill, formatted, registry }
+	// An async client factory types the client without a schema.
+	const api = rowSource({
+		client: async () => ({ listUsers: async () => [{ id: 'u1' }] }),
+		tables: { users: ({ client }) => client.listUsers() }
+	})
+
+	return { gs, cross, kpi, drill, formatted, registry, api }
 }
 
 describe('consumer tsconfig compatibility', () => {
