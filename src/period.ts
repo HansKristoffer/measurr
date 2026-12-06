@@ -423,7 +423,10 @@ export function bucketStarts(
 	unit: TimeBucketUnit,
 	timezone?: string
 ): TimeBucketKey[] {
-	if (from > to) return []
+	// The loop below steps string keys, so it needs canonical `YYYY-MM-DD` bounds to end.
+	if (from > to || addDays(from, 0) !== from || addDays(to, 0) !== to) {
+		return []
+	}
 	if (unit === 'hour' && timezone && timezone !== 'UTC') {
 		return [...localHours(from, to, timezone)]
 	}

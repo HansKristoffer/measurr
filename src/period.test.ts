@@ -153,6 +153,8 @@ describe('periods', () => {
 			'2026-02-01'
 		])
 		expect(bucketStarts('2026-05-10', '2026-05-01', 'day')).toEqual([])
+		// A hand-built result's period may not be zero-padded; it has no buckets, and no hang.
+		expect(bucketStarts('2026-1-5', '2026-2-1', 'month')).toEqual([])
 	})
 
 	test('quarter and year presets', () => {
