@@ -4,6 +4,7 @@
  */
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { SQL } from 'bun'
+import type { CompiledStatement } from './compile.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
 	type Maintenance,
@@ -2783,5 +2784,348 @@ describe('multi-endpoint API rowSource and hanzio/api-wrapper interop', () => {
 			},
 			allCreated: 2
 		})
+	})
+})
+
+describe('row source caching', () => {
+	const period = { from: '2026-10-01', to: '2026-10-07' } as const
+
+	/** The statements a query runs, captured once to replay against a source with chosen batches. */
+	async function statementsOf(
+		query: Parameters<ReturnType<typeof analyticsOn>['query']>[0],
+		ctx: { tenantId: string } = tenantA
+	): Promise<CompiledStatement[]> {
+		const compiled: CompiledStatement[] = []
+		const inner = memorySource(tables)
+		const capture: AnalyticsSource = {
+			dialect: inner.dialect,
+			execute: (statement, options) => {
+				compiled.push(statement)
+				return inner.execute(statement, options)
+			}
+		}
+		await analyticsOn(capture).query(query, ctx)
+		return compiled
+	}
+
+	async function maintenanceStatementsOf(
+		query: Parameters<ReturnType<typeof maintenanceAnalytics>['query']>[0]
+	): Promise<CompiledStatement[]> {
+		const compiled: CompiledStatement[] = []
+		const inner = memorySource(tables)
+		await maintenanceAnalytics({
+			dialect: inner.dialect,
+			execute: (statement, options) => {
+				compiled.push(statement)
+				return inner.execute(statement, options)
+			}
+		}).query(query, {})
+		return compiled
+	}
+	const maintenanceAnalytics = (source: AnalyticsSource) =>
+		createAnalytics({
+			datasets: [maintenance],
+			sources: { main: source },
+			tenant: () => allTenants,
+			now: () => NOW
+		})
+
+	/** Runs every statement on `source`, one after another, in `batch`. */
+	async function replay(
+		source: AnalyticsSource,
+		statements: readonly CompiledStatement[],
+		batch: object = {}
+	): Promise<(readonly Record<string, unknown>[])[]> {
+		const results: (readonly Record<string, unknown>[])[] = []
+		for (const statement of statements) {
+			results.push(await source.execute(statement, { batch, tenant: 'A' }))
+		}
+		return results
+	}
+
+	/** A loader result that waits until `open()` is called. */
+	function gate() {
+		let open = () => {}
+		const opened = new Promise<void>((resolve) => {
+			open = resolve
+		})
+		return { opened, open }
+	}
+
+	/** Only the columns asked for, as an API with field selection returns them. */
+	const project = (rows: readonly object[], columns: readonly string[]) =>
+		rows.map((row) =>
+			Object.fromEntries(
+				columns.map((col) => [col, (row as Record<string, unknown>)[col]])
+			)
+		)
+
+	const counts = () => new Map<string, number>()
+	const bump = (calls: Map<string, number>, key: string) =>
+		calls.set(key, (calls.get(key) ?? 0) + 1)
+
+	test('a batch reuses the rows it loaded; another batch loads them again', async () => {
+		let calls = 0
+		const source = rowSource({
+			load: ({ table }) => {
+				calls++
+				return tables[table as keyof Tables]
+			}
+		})
+		const statements = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			period
+		})
+		const batch = {}
+		await replay(source, statements, batch)
+		await replay(source, statements, batch)
+		expect(calls).toBe(statements.length)
+		await replay(source, statements, {})
+		expect(calls).toBe(2 * statements.length)
+	})
+
+	test('a batch reuses a resource that tables loaded one after another', async () => {
+		let refCalls = 0
+		const source = rowSource({
+			resources: {
+				ref: () => {
+					refCalls++
+					return [1]
+				}
+			},
+			tables: {
+				orders: async ({ resource }) => {
+					await resource('ref')
+					return tables.orders
+				},
+				regions: async ({ resource }) => {
+					await resource('ref')
+					return tables.regions
+				}
+			}
+		})
+		const statements = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			groupBy: ['region'],
+			period
+		})
+		await replay(source, statements)
+		expect(refCalls).toBe(1)
+		await replay(source, statements)
+		expect(refCalls).toBe(2)
+	})
+
+	test('rows cached without a column the next statement reads are loaded again', async () => {
+		const calls: (readonly string[])[] = []
+		const source = rowSource({
+			ttlMs: 60_000,
+			load: ({ table, columns }) => {
+				calls.push(columns)
+				return project(tables[table as keyof Tables], columns)
+			}
+		})
+		const [countOnly] = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			period
+		})
+		const [revenue] = await statementsOf({
+			dataset: 'orders',
+			measures: ['revenue'],
+			period
+		})
+		const batch = {}
+		await replay(source, [countOnly as CompiledStatement], batch)
+		const [rows] = await replay(source, [revenue as CompiledStatement], batch)
+		const [expected] = await replay(memorySource(tables), [
+			revenue as CompiledStatement
+		])
+		expect(calls).toHaveLength(2)
+		expect(calls[1]).toContain('amount')
+		expect(rows).toEqual(expected as readonly Record<string, unknown>[])
+	})
+
+	test('a filtered load shares an unfiltered load in flight', async () => {
+		let calls = 0
+		const { opened, open } = gate()
+		const source = rowSource({
+			load: async ({ table }) => {
+				calls++
+				await opened
+				return tables[table as keyof Tables]
+			}
+		})
+		const [byKind] = await maintenanceStatementsOf({
+			dataset: 'maintenance',
+			measures: ['cases'],
+			groupBy: ['kind'],
+			period: { all: true }
+		})
+		const [repairs] = await maintenanceStatementsOf({
+			dataset: 'maintenance',
+			measures: ['cases'],
+			filters: [{ dimension: 'kind', op: 'in', values: ['REPAIR'] }],
+			period: { all: true }
+		})
+		const running = Promise.all([
+			source.execute(byKind as CompiledStatement, { batch: {} }),
+			source.execute(repairs as CompiledStatement, { batch: {} })
+		])
+		open()
+		const [, repairRows] = await running
+		expect(calls).toBe(1)
+		expect(repairRows).toEqual(
+			await memorySource(tables).execute(repairs as CompiledStatement)
+		)
+	})
+
+	test('a load in flight with fewer columns does not answer a statement that reads more', async () => {
+		const calls: (readonly string[])[] = []
+		const { opened, open } = gate()
+		const source = rowSource({
+			load: async ({ table, columns }) => {
+				calls.push(columns)
+				await opened
+				return project(tables[table as keyof Tables], columns)
+			}
+		})
+		const [countOnly] = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			period
+		})
+		const [revenue] = await statementsOf({
+			dataset: 'orders',
+			measures: ['revenue'],
+			period
+		})
+		const running = Promise.all([
+			source.execute(countOnly as CompiledStatement, {
+				batch: {},
+				tenant: 'A'
+			}),
+			source.execute(revenue as CompiledStatement, { batch: {}, tenant: 'A' })
+		])
+		open()
+		const [, revenueRows] = await running
+		expect(calls).toHaveLength(2)
+		expect(revenueRows).toEqual(
+			await memorySource(tables).execute(revenue as CompiledStatement)
+		)
+	})
+
+	test('a range load in flight answers a narrower range asked later', async () => {
+		let calls = 0
+		const { opened, open } = gate()
+		const source = rowSource({
+			tables: {
+				orders: {
+					rangeColumn: 'createdAt',
+					load: async () => {
+						calls++
+						await opened
+						return tables.orders
+					}
+				}
+			}
+		})
+		const [wide] = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			period: { from: '2026-09-01', to: '2026-10-07' }
+		})
+		const [narrow] = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			period
+		})
+		const wideRun = source.execute(wide as CompiledStatement, {
+			batch: {},
+			tenant: 'A'
+		})
+		await Bun.sleep(1)
+		expect(calls).toBe(1)
+		const narrowRun = source.execute(narrow as CompiledStatement, {
+			batch: {},
+			tenant: 'A'
+		})
+		await Bun.sleep(1)
+		open()
+		const [, narrowRows] = await Promise.all([wideRun, narrowRun])
+		expect(calls).toBe(1)
+		expect(narrowRows).toEqual(
+			await memorySource(tables).execute(narrow as CompiledStatement)
+		)
+	})
+
+	test('the statements of one query for its top groups and the previous period load one range', async () => {
+		const ranges: unknown[] = []
+		const source = rowSource({
+			tables: {
+				orders: {
+					rangeColumn: 'createdAt',
+					load: ({ filter }) => {
+						ranges.push(filter.range('createdAt'))
+						return tables.orders
+					}
+				},
+				regions: () => tables.regions
+			}
+		})
+		const result = await analyticsOn(source).query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['region'],
+				period,
+				compareToPrevious: true,
+				limit: 2
+			},
+			tenantA
+		)
+		expect(ranges).toHaveLength(1)
+		const expected = await analyticsOn(memorySource(tables)).query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['region'],
+				period,
+				compareToPrevious: true,
+				limit: 2
+			},
+			tenantA
+		)
+		expect(result.rows).toEqual(expected.rows)
+	})
+
+	test('invalidating a table drops it from every batch, and only that table', async () => {
+		const calls = counts()
+		const source = rowSource({
+			load: ({ table }) => {
+				bump(calls, table)
+				return tables[table as keyof Tables]
+			}
+		})
+		const statements = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			groupBy: ['region'],
+			period
+		})
+		const batch = {}
+		await replay(source, statements, batch)
+		source.invalidate({ table: 'regions' })
+		await replay(source, statements, batch)
+		expect(calls).toEqual(
+			new Map([
+				['orders', 1],
+				['regions', 2]
+			])
+		)
+		source.invalidate({ table: 'orders', tenant: 'B' })
+		await replay(source, statements, batch)
+		expect(calls.get('orders')).toBe(1)
 	})
 })
