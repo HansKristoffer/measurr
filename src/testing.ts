@@ -28,7 +28,7 @@ import {
 } from './period.js'
 import { type Tenant, type TenantId, allTenants } from './plan.js'
 import { MAX_MEASURES } from './query.js'
-import { isPeriodAlignedToGrain } from './rollup.js'
+import { grainNests, isPeriodAlignedToGrain } from './rollup.js'
 
 export type ContractCheck = {
 	name: string
@@ -572,14 +572,6 @@ export async function checkRollupParity(
 		}
 
 		// 3. Grouped by a compatible timeBucket dimension if declared.
-		const grainRank = {
-			hour: 1,
-			day: 2,
-			week: 3,
-			month: 4,
-			quarter: 5,
-			year: 6
-		}
 		for (const [dimKey, dim] of Object.entries<AnyDimension>(
 			dataset.dimensions
 		)) {
@@ -587,7 +579,7 @@ export async function checkRollupParity(
 				dim.kind === 'timeBucket' &&
 				dim.groupable &&
 				dim.time === rollup.time.field &&
-				grainRank[rollup.time.grain] <= grainRank[dim.unit]
+				grainNests(rollup.time.grain, dim.unit)
 			) {
 				await check(`rollup ${rollup.key}: timeBucket ${dimKey}`, () =>
 					runPair(

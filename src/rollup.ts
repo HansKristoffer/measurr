@@ -42,13 +42,27 @@ import type { DatasetTimeKey } from './query.js'
 
 export type RollupTimeGrain = 'hour' | 'day' | 'week' | 'month'
 
-const GRAIN_RANK: Record<TimeBucketUnit, number> = {
-	hour: 1,
-	day: 2,
-	week: 3,
-	month: 4,
-	quarter: 5,
-	year: 6
+/** Finest first; ranks eligible rollups coarsest-first. */
+const GRAINS: readonly RollupTimeGrain[] = ['hour', 'day', 'week', 'month']
+
+/**
+ * True when every `unit` bucket is a whole number of `grain` buckets, so a rollup at `grain`
+ * can serve it. Weeks do not nest in months, quarters or years.
+ */
+export function grainNests(
+	grain: RollupTimeGrain,
+	unit: TimeBucketUnit
+): boolean {
+	switch (grain) {
+		case 'hour':
+			return true
+		case 'day':
+			return unit !== 'hour'
+		case 'week':
+			return unit === 'week'
+		case 'month':
+			return unit === 'month' || unit === 'quarter' || unit === 'year'
+	}
 }
 
 /**
@@ -636,7 +650,6 @@ export async function selectRollup(
 
 		// Rule 4c & 6: All grouped/filtered dimensions covered & aligned.
 		let dimsOk = true
-		const rollupGrainRank = GRAIN_RANK[rollup.time.grain]
 		for (const dimKey of usedDimKeys) {
 			const dim = dataset.dimensions[dimKey]
 			if (!dim || dimensionHasMinutesAgoOrExists(dim)) {
@@ -646,7 +659,7 @@ export async function selectRollup(
 			if (dim.kind === 'timeBucket') {
 				if (
 					dim.time !== rollup.time.field ||
-					rollupGrainRank > GRAIN_RANK[dim.unit]
+					!grainNests(rollup.time.grain, dim.unit)
 				) {
 					dimsOk = false
 					break
@@ -660,7 +673,7 @@ export async function selectRollup(
 					dimsOk = false
 					break
 				}
-				if (dim.part === 'isodow' && rollupGrainRank > GRAIN_RANK.day) {
+				if (dim.part === 'isodow' && !grainNests(rollup.time.grain, 'day')) {
 					dimsOk = false
 					break
 				}
@@ -822,7 +835,7 @@ export async function selectRollup(
 			return b.rollup.priority - a.rollup.priority
 		}
 		const grainDiff =
-			GRAIN_RANK[b.rollup.time.grain] - GRAIN_RANK[a.rollup.time.grain]
+			GRAINS.indexOf(b.rollup.time.grain) - GRAINS.indexOf(a.rollup.time.grain)
 		if (grainDiff !== 0) return grainDiff
 		const dimDiff =
 			Object.keys(a.rollup.dimensions).length -

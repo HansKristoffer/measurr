@@ -594,6 +594,73 @@ describe('declarative rollups', () => {
 		expect(prioRouted.at(-1)).toBe('monthly')
 	})
 
+	test('a week rollup serves weeks but never months, which weeks do not nest in', async () => {
+		type WeeklyRow = { tenantId: string; bucketWeek: Date; eventCount: number }
+		const rWeekly = table<WeeklyRow>('events_weekly')
+		const weeklyRollup = defineRollup(baseEvents, {
+			key: 'weekly',
+			from: rWeekly,
+			tenantColumn: rWeekly.col('tenantId'),
+			time: {
+				field: 'created',
+				grain: 'week',
+				column: rWeekly.col('bucketWeek'),
+				timezone: 'UTC'
+			},
+			preScoped: true,
+			dimensions: {},
+			measures: { count: rWeekly.col('eventCount') }
+		})
+		// The week of Mon 2025-01-27 holds one event in January and one in February.
+		const events: EventRow[] = [
+			{
+				...(seedEvents[0] as EventRow),
+				createdAt: new Date('2025-01-28T10:00:00Z')
+			},
+			{
+				...(seedEvents[1] as EventRow),
+				createdAt: new Date('2025-02-01T10:00:00Z')
+			}
+		]
+		const weeks: WeeklyRow[] = [
+			{
+				tenantId: 't1',
+				bucketWeek: new Date('2025-01-27T00:00:00Z'),
+				eventCount: 2
+			}
+		]
+		const routed: (string | undefined)[] = []
+		const analytics = createAnalytics({
+			datasets: [withRollups(baseEvents, [weeklyRollup])],
+			sources: {
+				db: rowSource({
+					tables: { events: () => events, events_weekly: () => weeks }
+				})
+			},
+			tenant: (ctx: Ctx) => ctx.tenant,
+			timezone: () => 'UTC',
+			onQuery: (e) => routed.push(e.rollup)
+		})
+		const period = { from: '2025-01-27', to: '2025-02-09' } as const
+
+		const byWeek = await analytics.query(
+			{ dataset: 'events', measures: ['count'], groupBy: ['week'], period },
+			{ tenant: 't1' }
+		)
+		expect(routed.at(-1)).toBe('weekly')
+		expect(byWeek.totals.count).toBe(2)
+
+		const byMonth = await analytics.query(
+			{ dataset: 'events', measures: ['count'], groupBy: ['month'], period },
+			{ tenant: 't1' }
+		)
+		expect(routed.at(-1)).toBeUndefined()
+		expect(byMonth.rows.map((row) => [row.month.key, row.count])).toEqual([
+			['2025-01-01', 1],
+			['2025-02-01', 1]
+		])
+	})
+
 	test('enforces timezone soundness: whole-hour offsets, half-hour rejection, and per-tenant date timezone', async () => {
 		const routed: (string | undefined)[] = []
 		const analytics = createAnalytics({
