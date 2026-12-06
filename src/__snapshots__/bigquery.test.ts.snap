@@ -36,3 +36,17 @@ FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\
 WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p2) AND (\`statuses\`.\`createdAt\` < @p3) AND (\`units\`.\`placementType\` IN (@p4))
 -- values: ["A","2026-09-07T22:00:00.000Z","2026-10-07T22:00:00.000Z","OFFICE"]"
 `;
+
+exports[`bigquery compiler a limit on grouping sets caps each set with row_number() over its mask 1`] = `
+"SELECT \`_lim\`.\`__gid\`, \`_lim\`.\`g_placement\`, \`_lim\`.\`g_day\`, \`_lim\`.\`m_sprays\`
+FROM (
+SELECT \`_gs\`.*, row_number() OVER (PARTITION BY \`_gs\`.\`__gid\` ORDER BY \`_gs\`.\`m_sprays\` DESC, \`_gs\`.\`g_placement\` ASC, \`_gs\`.\`g_day\` ASC) AS \`__rn\`
+FROM (
+SELECT (GROUPING(\`units\`.\`placementType\`) * 2 + GROUPING(CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING))) AS \`__gid\`, \`units\`.\`placementType\` AS \`g_placement\`, CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING) AS \`g_day\`, SUM(\`statuses\`.\`sprays\`) AS \`m_sprays\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p2) AND (\`statuses\`.\`createdAt\` < @p3)
+GROUP BY GROUPING SETS ((\`units\`.\`placementType\`, CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING)), (\`units\`.\`placementType\`), ())
+) AS \`_gs\`
+) AS \`_lim\`
+WHERE \`_lim\`.\`__rn\` <= 3"
+`;

@@ -30,6 +30,7 @@ import {
 	dimension,
 	duration,
 	eq,
+	hierarchySets,
 	measure,
 	table
 } from './index.js'
@@ -211,6 +212,22 @@ describe('bigquery compiler', () => {
 			"SELECT (GROUPING(CAST(DATE_TRUNC(DATE(`statuses`.`createdAt`, 'UTC'), ISOWEEK) AS STRING)) * 2 + GROUPING(`units`.`placementType`)) AS `__gid`"
 		)
 		expect(texts[0]).toContain('GROUP BY GROUPING SETS (')
+	})
+
+	test('a limit on grouping sets caps each set with row_number() over its mask', async () => {
+		const [statement] = await analytics.explain(
+			{
+				dataset: 'sprays',
+				measures: ['sprays'],
+				groupBy: ['placement', 'day'],
+				groupingSets: hierarchySets(['placement', 'day']),
+				limit: 2,
+				sort: { by: 'sprays', direction: 'desc' }
+			},
+			ctx
+		)
+
+		expect(statement?.text).toMatchSnapshot()
 	})
 
 	test('text matching, durations, percentiles and buckets', async () => {
@@ -595,6 +612,36 @@ describe.skipIf(!url)('bigquery integration', () => {
 					expect(compared.previous.totals).toEqual(previous.totals)
 				}
 			}
+		},
+		SLOW
+	)
+
+	test(
+		'a limit on grouping sets caps each set',
+		async () => {
+			const result = await analytics.query(
+				{
+					dataset: 'sprays',
+					measures: ['sprays'],
+					groupBy: ['placement', 'day'],
+					groupingSets: hierarchySets(['placement', 'day']),
+					limit: 1,
+					sort: { by: 'sprays', direction: 'desc' },
+					period: { from: '2026-09-20', to: '2026-10-07' }
+				},
+				tenantA
+			)
+
+			expect(
+				result.groupingSets.map((set) => ({
+					groupBy: set.groupBy,
+					rows: set.rows.map((row) => row.sprays)
+				}))
+			).toEqual([
+				{ groupBy: ['placement', 'day'], rows: [10] },
+				{ groupBy: ['placement'], rows: [15] },
+				{ groupBy: [], rows: [25] }
+			])
 		},
 		SLOW
 	)
