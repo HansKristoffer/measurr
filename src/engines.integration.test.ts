@@ -20,13 +20,7 @@ import { bigquerySource } from './dialects/bigquery.js'
 import { clickhouseDialect, toQueryParams } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
 import { BATCHES, type Engine as BatchEngine } from './fixtures/batches.js'
-import {
-	baseLedger,
-	hourlyRollup,
-	ledger,
-	ledgerTables,
-	monthlyRollup
-} from './fixtures/ledger.js'
+import { ledger, ledgerTables } from './fixtures/ledger.js'
 import { orderMetrics } from './fixtures/metrics.js'
 import {
 	NOW,
@@ -46,8 +40,7 @@ import {
 	allTenants,
 	createAnalytics,
 	hierarchySets,
-	mixedCurrency,
-	withRollups
+	mixedCurrency
 } from './index.js'
 import { createMetricRegistry } from './metrics.js'
 import { memorySource } from './rows.js'
@@ -116,13 +109,6 @@ type Engine = {
 	 * catalog panics after a few hundred (each result is a table).
 	 */
 	lean?: true
-	/**
-	 * Sorts NULL keys where Postgres and memory do not (see DIVERGENCES), so its rows are
-	 * compared in any order.
-	 */
-	nullsSortApart?: true
-	/** Cannot read the daily rollup's DATE column (see DIVERGENCES), so the ledger goes without it. */
-	noDateRollup?: true
 	connect(): Promise<{ source: AnalyticsSource; close(): Promise<void> }>
 }
 
@@ -207,7 +193,6 @@ const clickhouse = (): Engine => {
 		name: 'clickhouse',
 		enabled: Boolean(url),
 		correlated: false,
-		nullsSortApart: true,
 		async connect() {
 			const endpoint = new URL(url ?? 'http://localhost:8123')
 			const authorization = `Basic ${btoa(`${decodeURIComponent(endpoint.username)}:${decodeURIComponent(endpoint.password)}`)}`
@@ -279,8 +264,6 @@ const bigquery = (): Engine => {
 		enabled: Boolean(url),
 		correlated: true,
 		lean: true,
-		nullsSortApart: true,
-		noDateRollup: true,
 		async connect() {
 			const client = new BigQuery({ projectId: 'test', apiEndpoint: url ?? '' })
 			const run = (query: string) =>
@@ -349,12 +332,6 @@ const SLOW = 300_000
 type Ctx = { tenantId: string | readonly string[] | typeof allTenants }
 const tenantA: Ctx = { tenantId: 'A' }
 
-/** The ledger with every rollup, or without the date one an engine cannot read. */
-const ledgerOn = (engine: Engine) =>
-	(engine.noDateRollup
-		? withRollups(baseLedger, [hourlyRollup, monthlyRollup])
-		: ledger) as typeof ledger
-
 const analyticsOver = (
 	source: AnalyticsSource,
 	engine: Engine,
@@ -365,7 +342,7 @@ const analyticsOver = (
 			engine.correlated ? orders : portableOrders,
 			orderBook,
 			sprays,
-			ledgerOn(engine)
+			ledger
 		],
 		sources: { main: source },
 		tenant: (ctx: Ctx) => ctx.tenantId,
@@ -403,23 +380,6 @@ const outcome = (run: () => Promise<unknown>) =>
 			details: error.details
 		})
 	)
-
-/** A result with its rows in a fixed order, wherever they are in it. */
-const unordered = (value: unknown): unknown => {
-	if (Array.isArray(value)) return value.map(unordered)
-	if (typeof value !== 'object' || value === null || value instanceof Date)
-		return value
-	return Object.fromEntries(
-		Object.entries(value).map(([key, inner]) => [
-			key,
-			key === 'rows' && Array.isArray(inner)
-				? inner
-						.map(unordered)
-						.sort((a, b) => JSON.stringify(a).localeCompare(JSON.stringify(b)))
-				: unordered(inner)
-		])
-	)
-}
 
 /** The seeded orders a query for tenant A counts, in JavaScript. */
 const ordersOfA = (from: Date, to = new Date(NOW.getTime() + 86_400_000)) =>
@@ -542,24 +502,16 @@ const ORDER_VARIANTS = [
 		period: { from: '2026-01-01', to: '2026-01-31' }
 	}
 ]
-/**
- * Where an engine answers differently from memory: bugs to fix. Each is a todo test on the
- * engines listed (`bun test --todo` runs it) and a plain comparison everywhere else.
- */
-const DIVERGENCES: {
-	engines: string[]
+/** Queries where an engine once answered differently from memory. */
+const REGRESSIONS: {
 	expected: string
 	query: object
 	timezone?: string
 	ctx?: Ctx
-	/** Runs on the full ledger even where the engine goes without its date rollup. */
-	withDateRollup?: true
 }[] = [
 	{
-		engines: ['bigquery'],
 		expected: 'rows tied on the sorted measure order an empty group last',
-		// No NULLS FIRST/LAST in ORDER BY: BigQuery sorts NULL first ascending, Postgres and
-		// memory last, so the dimension tiebreak puts the empty group elsewhere.
+		// BigQuery sorts NULL first ascending unless ORDER BY says NULLS LAST.
 		query: {
 			dataset: 'orders',
 			measures: ['orders', 'revenue'],
@@ -569,24 +521,20 @@ const DIVERGENCES: {
 		timezone: 'Pacific/Auckland'
 	},
 	{
-		engines: ['bigquery'],
 		expected: 'a month bucket reads a DATE rollup column',
-		// The BigQuery dialect wraps the daily rollup's DATE column in DATE(column, 'UTC'), which
-		// BigQuery has no signature for, so the query fails.
+		// BigQuery has no DATE(date_column, timezone), which a daily rollup's column once got.
 		query: {
 			dataset: 'ledger',
 			measures: ['count', 'paidShare'],
 			groupBy: ['region', 'month'],
 			period: { from: '2025-01-01', to: '2025-02-28' }
 		},
-		ctx: { tenantId: 't1' },
-		withDateRollup: true
+		ctx: { tenantId: 't1' }
 	},
 	{
-		engines: ['clickhouse', 'bigquery'],
 		expected:
 			'a descending sort by a nullable dimension puts its empty group first',
-		// ClickHouse and BigQuery sort NULL last descending; Postgres and memory first.
+		// ClickHouse and BigQuery sort NULL last descending unless ORDER BY says NULLS FIRST.
 		query: {
 			dataset: 'orders',
 			measures: ['averageRating'],
@@ -676,11 +624,8 @@ for (const engine of ENGINES) {
 				run(onEngine),
 				run(inMemory)
 			])
-			const order = engine.nullsSortApart
-				? unordered
-				: (value: unknown) => value
-			expect(order(fromEngine), `${JSON.stringify(query)} ${timezone}`).toEqual(
-				order(fromMemory)
+			expect(fromEngine, `${JSON.stringify(query)} ${timezone}`).toEqual(
+				fromMemory
 			)
 			return fromEngine as { rows?: unknown[]; failed?: string }
 		}
@@ -799,11 +744,7 @@ for (const engine of ENGINES) {
 					])
 					const counts = (result: Counted) => {
 						const { rows, totals } = result
-						return rounded(
-							engine.nullsSortApart
-								? unordered({ rows, totals })
-								: { rows, totals }
-						)
+						return rounded({ rows, totals })
 					}
 					expect(counts(compared)).toEqual(counts(current))
 					expect(counts(compared.previous)).toEqual(counts(previous))
@@ -812,15 +753,12 @@ for (const engine of ENGINES) {
 			SLOW
 		)
 
-		for (const divergence of DIVERGENCES) {
-			const { engines, expected, query, timezone, ctx = tenantA } = divergence
-			;(engines.includes(engine.name) ? test.todo : test)(
+		for (const { expected, query, timezone, ctx = tenantA } of REGRESSIONS) {
+			test(
 				expected,
 				async () => {
-					const { noDateRollup: _, ...withDate } = engine
-					const full = divergence.withDateRollup ? withDate : engine
 					const rows = (on: AnalyticsSource) =>
-						analyticsOver(on, full, timezone)
+						analyticsOver(on, engine, timezone)
 							.query(query as never, ctx)
 							.then((r) => rounded((r as { rows: unknown }).rows))
 					expect(await rows(source)).toEqual(await rows(memorySource(TABLES)))
@@ -906,7 +844,7 @@ for (const engine of ENGINES) {
 			async () => {
 				for (const tenant of grid(['t1', 't3'])) {
 					const parity = await assertRollupParity({
-						dataset: ledgerOn(engine),
+						dataset: ledger,
 						source,
 						tenant,
 						timezone: 'UTC',
@@ -1061,7 +999,7 @@ for (const engine of ENGINES) {
 					{ dataset: orderBook, period: { all: true } },
 					{ dataset: sales },
 					{
-						dataset: ledgerOn(engine),
+						dataset: ledger,
 						tenant: 't1',
 						currency: mixedCurrency,
 						period: { from: '2025-01-01', to: '2025-02-28' }

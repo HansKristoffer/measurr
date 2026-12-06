@@ -241,7 +241,19 @@ class RenderContext {
 			}
 			return item
 		}
-		const direction = (dir: 'asc' | 'desc') => (dir === 'asc' ? 'ASC' : 'DESC')
+		// Explicit NULLS everywhere, at Postgres' defaults (last ascending, first descending):
+		// ClickHouse and BigQuery default otherwise, and rows sorted in JavaScript (merged scans,
+		// the row source) follow Postgres.
+		const orderTerm = ({
+			index,
+			direction,
+			nulls = direction === 'asc' ? 'last' : 'first'
+		}: {
+			index: number
+			direction: 'asc' | 'desc'
+			nulls?: 'first' | 'last' | undefined
+		}) =>
+			`${r.quote(itemAt(index, 'ORDER BY').alias)} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
 		const joins = collectJoins(
 			[...select.map((item) => item.node), ...where],
 			statement.from,
@@ -292,10 +304,7 @@ class RenderContext {
 		const perSet = masked ? statement.perGroupingSetLimit : undefined
 		if (perSet) {
 			const cap = Math.trunc(perSet.limit)
-			const order = perSet.orderBy.map(
-				({ index, direction: dir }) =>
-					`${r.quote(itemAt(index, 'ORDER BY').alias)} ${direction(dir)}`
-			)
+			const order = perSet.orderBy.map(orderTerm)
 			if (r.limitByGroupingMask) {
 				lines.push(
 					`ORDER BY ${[`${gid} ASC`, ...order].join(', ')}`,
@@ -324,14 +333,7 @@ class RenderContext {
 			}
 		} else {
 			if (statement.orderBy.length > 0) {
-				const refs = statement.orderBy.map(
-					({ index, direction: dir, nulls }) => {
-						const item = itemAt(index, 'ORDER BY')
-						const nullsSql = nulls ? ` NULLS ${nulls.toUpperCase()}` : ''
-						return `${r.quote(item.alias)} ${direction(dir)}${nullsSql}`
-					}
-				)
-				lines.push(`ORDER BY ${refs.join(', ')}`)
+				lines.push(`ORDER BY ${statement.orderBy.map(orderTerm).join(', ')}`)
 			}
 			if (statement.limit !== null) {
 				lines.push(`LIMIT ${Math.trunc(statement.limit)}`)

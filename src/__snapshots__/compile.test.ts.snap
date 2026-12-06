@@ -12,7 +12,7 @@ exports[`the statements each dialect compiles postgres: groupedAndFiltered 1`] =
 FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
 WHERE ("units"."organizationId" = $1) AND ("statuses"."createdAt" >= $2) AND ("statuses"."createdAt" < $3) AND (("units"."unitId" NOT IN ($4)) OR ("units"."unitId" IS NULL)) AND (("statuses"."batteryLevel" >= $5) AND ("statuses"."batteryLevel" <= $6))
 GROUP BY 1, 2
-ORDER BY "g_week" ASC, "g_placement" ASC
+ORDER BY "g_week" ASC NULLS LAST, "g_placement" ASC NULLS LAST
 LIMIT 21
 -- values: ["tenant-1","2026-08-31 22:00:00.000","2026-09-30 22:00:00.000","u9",10,90]
 
@@ -25,7 +25,7 @@ WHERE ("units"."organizationId" = $1) AND ("statuses"."createdAt" >= $2) AND ("s
 exports[`the statements each dialect compiles postgres: cappedGroupingSets 1`] = `
 "SELECT "_lim"."__gid", "_lim"."g_placement", "_lim"."g_day", "_lim"."m_sprays"
 FROM (
-SELECT "_gs".*, row_number() OVER (PARTITION BY "_gs"."__gid" ORDER BY "_gs"."m_sprays" DESC, "_gs"."g_placement" ASC, "_gs"."g_day" ASC) AS "__rn"
+SELECT "_gs".*, row_number() OVER (PARTITION BY "_gs"."__gid" ORDER BY "_gs"."m_sprays" DESC NULLS FIRST, "_gs"."g_placement" ASC NULLS LAST, "_gs"."g_day" ASC NULLS LAST) AS "__rn"
 FROM (
 SELECT GROUPING("units"."placementType", to_char(date_trunc('day', (("statuses"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD')) AS "__gid", "units"."placementType" AS "g_placement", to_char(date_trunc('day', (("statuses"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD') AS "g_day", sum("statuses"."sprays") AS "m_sprays"
 FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
@@ -50,7 +50,7 @@ exports[`the statements each dialect compiles clickhouse: groupedAndFiltered 1`]
 FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
 WHERE (\`units\`.\`organizationId\` = {p1:String}) AND (\`statuses\`.\`createdAt\` >= {p2:DateTime64(3, 'UTC')}) AND (\`statuses\`.\`createdAt\` < {p3:DateTime64(3, 'UTC')}) AND ((\`units\`.\`unitId\` NOT IN ({p4:String})) OR (\`units\`.\`unitId\` IS NULL)) AND ((\`statuses\`.\`batteryLevel\` >= {p5:Int64}) AND (\`statuses\`.\`batteryLevel\` <= {p6:Int64}))
 GROUP BY 1, 2
-ORDER BY \`g_week\` ASC, \`g_placement\` ASC
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_placement\` ASC NULLS LAST
 LIMIT 21
 SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
 -- values: ["tenant-1","2026-08-31 22:00:00.000","2026-09-30 22:00:00.000","u9",10,90]
@@ -67,7 +67,7 @@ exports[`the statements each dialect compiles clickhouse: cappedGroupingSets 1`]
 FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
 WHERE (\`units\`.\`organizationId\` = {p1:String}) AND (\`statuses\`.\`createdAt\` >= {p2:DateTime64(3, 'UTC')}) AND (\`statuses\`.\`createdAt\` < {p3:DateTime64(3, 'UTC')})
 GROUP BY GROUPING SETS ((\`units\`.\`placementType\`, toString(toDate(toTimeZone(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen')))), (\`units\`.\`placementType\`), ())
-ORDER BY \`__gid\` ASC, \`m_sprays\` DESC, \`g_placement\` ASC, \`g_day\` ASC
+ORDER BY \`__gid\` ASC, \`m_sprays\` DESC NULLS FIRST, \`g_placement\` ASC NULLS LAST, \`g_day\` ASC NULLS LAST
 LIMIT 3 BY \`__gid\`
 SETTINGS join_use_nulls = 1, enable_positional_arguments = 1, force_grouping_standard_compatibility = 1
 -- values: ["tenant-1","2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
@@ -85,7 +85,7 @@ exports[`the statements each dialect compiles bigquery: groupedAndFiltered 1`] =
 FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
 WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p2) AND (\`statuses\`.\`createdAt\` < @p3) AND ((\`units\`.\`unitId\` NOT IN (@p4)) OR (\`units\`.\`unitId\` IS NULL)) AND ((\`statuses\`.\`batteryLevel\` >= @p5) AND (\`statuses\`.\`batteryLevel\` <= @p6))
 GROUP BY 1, 2
-ORDER BY \`g_week\` ASC, \`g_placement\` ASC
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_placement\` ASC NULLS LAST
 LIMIT 21
 -- values: ["tenant-1","2026-08-31T22:00:00.000Z","2026-09-30T22:00:00.000Z","u9",10,90]
 
@@ -98,7 +98,7 @@ WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p
 exports[`the statements each dialect compiles bigquery: cappedGroupingSets 1`] = `
 "SELECT \`_lim\`.\`__gid\`, \`_lim\`.\`g_placement\`, \`_lim\`.\`g_day\`, \`_lim\`.\`m_sprays\`
 FROM (
-SELECT \`_gs\`.*, row_number() OVER (PARTITION BY \`_gs\`.\`__gid\` ORDER BY \`_gs\`.\`m_sprays\` DESC, \`_gs\`.\`g_placement\` ASC, \`_gs\`.\`g_day\` ASC) AS \`__rn\`
+SELECT \`_gs\`.*, row_number() OVER (PARTITION BY \`_gs\`.\`__gid\` ORDER BY \`_gs\`.\`m_sprays\` DESC NULLS FIRST, \`_gs\`.\`g_placement\` ASC NULLS LAST, \`_gs\`.\`g_day\` ASC NULLS LAST) AS \`__rn\`
 FROM (
 SELECT (GROUPING(\`units\`.\`placementType\`) * 2 + GROUPING(CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING))) AS \`__gid\`, \`units\`.\`placementType\` AS \`g_placement\`, CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING) AS \`g_day\`, SUM(\`statuses\`.\`sprays\`) AS \`m_sprays\`
 FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
@@ -122,7 +122,7 @@ exports[`postgres compiler a many-to-many filter is a correlated subquery; its t
 FROM "orders" AS "orders" LEFT JOIN "order_tags" AS "order_tags" ON ("order_tags"."orderId" = "orders"."id") LEFT JOIN "tags" AS "tags" ON ("tags"."id" = "order_tags"."tagId")
 WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."createdAt" >= $3) AND ("orders"."createdAt" < $4) AND (EXISTS (SELECT 1 FROM "order_tags" AS "order_tags" LEFT JOIN "tags" AS "tags" ON ("tags"."id" = "order_tags"."tagId") WHERE (("order_tags"."orderId" = "orders"."id") AND ("tags"."id" IN ($5)))))
 GROUP BY 1, 2
-ORDER BY "m_orders" DESC, "g_tag" ASC
+ORDER BY "m_orders" DESC NULLS FIRST, "g_tag" ASC NULLS LAST
 LIMIT 21
 -- values: ["tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","tag-complaint"]
 
@@ -137,7 +137,7 @@ exports[`postgres compiler a tenant list scopes every statement 1`] = `
 FROM "orders" AS "orders" INNER JOIN "regions" AS "regions" ON ("regions"."id" = "orders"."regionId")
 WHERE ("orders"."tenantId" IN ($1, $2)) AND ("orders"."isTest" = $3) AND ("orders"."createdAt" >= $4) AND ("orders"."createdAt" < $5) AND (("orders"."status" NOT IN ($6)) OR ("orders"."status" IS NULL)) AND ("regions"."id" IS NOT NULL)
 GROUP BY 1, 2, 3
-ORDER BY "m_customers" DESC, "g_status" ASC, "g_region" ASC
+ORDER BY "m_customers" DESC NULLS FIRST, "g_status" ASC NULLS LAST, "g_region" ASC NULLS LAST
 LIMIT 11
 -- values: ["tenant-1","tenant-2",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","OPEN"]
 
@@ -152,7 +152,7 @@ exports[`postgres compiler a dataset without a tenant column has no tenant predi
 FROM "maintenance" AS "maintenance"
 WHERE ("maintenance"."createdAt" >= $1) AND ("maintenance"."createdAt" < $2) AND ("maintenance"."technician" IS NOT NULL)
 GROUP BY 1
-ORDER BY "m_cases" DESC, "g_kind" ASC
+ORDER BY "m_cases" DESC NULLS FIRST, "g_kind" ASC NULLS LAST
 LIMIT 21
 -- values: ["2026-09-08T00:00:00.000Z","2026-10-08T00:00:00.000Z"]"
 `;
