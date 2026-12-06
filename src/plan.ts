@@ -12,6 +12,7 @@ import type {
 	TimeField
 } from './dataset.js'
 import {
+	AGGREGATES,
 	type ExprNode,
 	type ParamValue,
 	type TableRef,
@@ -334,11 +335,7 @@ export function isOnePass(
 			node.kind === 'exists' ||
 			(!allowMultiPass &&
 				node.kind === 'aggregate' &&
-				(node.fn === 'countDistinct' ||
-					node.fn === 'approxCountDistinct' ||
-					node.fn === 'median' ||
-					node.fn === 'percentile' ||
-					node.fn === 'approxPercentile'))
+				!AGGREGATES[node.fn].onePass)
 	)
 	byMeasure.set(cacheKey, onePass)
 	return onePass
@@ -433,12 +430,7 @@ function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
 	const entry = measureOf(dataset, key)
 	switch (entry.kind) {
 		case 'aggregate':
-			return (
-				entry.node.fn === 'count' ||
-				entry.node.fn === 'sum' ||
-				entry.node.fn === 'min' ||
-				entry.node.fn === 'max'
-			)
+			return AGGREGATES[entry.node.fn].additive
 		case 'ratio':
 			return (
 				isRollupAdditive(dataset, entry.numerator) &&

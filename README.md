@@ -1442,6 +1442,11 @@ await assertMetricContract({ registry: metrics, ctx: seededOwner })
   everyone who may query the dataset unless `access` restricts it. The contract kit covers it
   without a new test.
 - **A dataset** is one `defineDataset` call added to `createAnalytics({ datasets })`.
+- **An aggregate** (a new `measure.*` kind) is one entry in `AGGREGATES` in `src/expr.ts`,
+  which says whether it can share a statement (`onePass`) and whether rollups and grouped
+  totals can combine it (`additive`), plus its `measure` builder in `src/dataset.ts`. The type
+  checker then points at each dialect and the in-memory evaluator in `src/rows.ts`; add it to
+  the fixtures so the engine comparison tests cover it.
 - **A computed value** is written with the expression builders (`caseWhen`, `exists`,
   `coalesce`, `toText`, `minutesAgo`, comparisons, `and`/`or`/`not`), never SQL. When a
   definition needs something they cannot say, add a builder and render it in every dialect.

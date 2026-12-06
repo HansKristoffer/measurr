@@ -12,6 +12,7 @@ import type {
 import {
 	type ColumnMapping,
 	type ColumnNode,
+	AGGREGATES,
 	Expr,
 	type ExprNode,
 	type SqlType,
@@ -324,7 +325,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 		}
 		if (baseMeasure.kind === 'aggregate') {
 			const fn = baseMeasure.node.fn
-			if (fn === 'count' || fn === 'sum' || fn === 'min' || fn === 'max') {
+			if (AGGREGATES[fn].additive) {
 				if (!(mapping instanceof Expr)) {
 					throw new Error(
 						`Rollup ${spec.key} on ${dataset.key}: measure "${mKey}" (${fn}) must map to an Expr`

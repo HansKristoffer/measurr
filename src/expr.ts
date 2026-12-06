@@ -23,17 +23,28 @@ export const TIME_BUCKET_UNITS = [
 export type TimeBucketUnit = (typeof TIME_BUCKET_UNITS)[number]
 export type TimePartName = 'isodow' | 'hour'
 export type DurationUnit = 'seconds' | 'minutes' | 'hours' | 'days'
-export type AggregateFn =
-	| 'count'
-	| 'countDistinct'
-	| 'approxCountDistinct'
-	| 'sum'
-	| 'avg'
-	| 'min'
-	| 'max'
-	| 'median'
-	| 'percentile'
-	| 'approxPercentile'
+/**
+ * Every aggregate and how plans may treat it. `onePass`: the database reads it in one pass over
+ * the rows, so it can share a statement with measures filtered differently (multi-pass ones,
+ * like a distinct count or a median, cost as much shared as alone). `additive`: the same
+ * aggregate over partial results (groups, rollup rows) gives the whole's value.
+ */
+export const AGGREGATES = {
+	count: { onePass: true, additive: true },
+	countDistinct: { onePass: false, additive: false },
+	approxCountDistinct: { onePass: false, additive: false },
+	sum: { onePass: true, additive: true },
+	avg: { onePass: true, additive: false },
+	min: { onePass: true, additive: true },
+	max: { onePass: true, additive: true },
+	median: { onePass: false, additive: false },
+	percentile: { onePass: false, additive: false },
+	approxPercentile: { onePass: false, additive: false }
+} as const satisfies Record<
+	string,
+	{ readonly onePass: boolean; readonly additive: boolean }
+>
+export type AggregateFn = keyof typeof AGGREGATES
 
 /**
  * A table occurrence. A joined table points at the table it hangs off and carries its own

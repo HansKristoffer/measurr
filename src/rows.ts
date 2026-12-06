@@ -3235,8 +3235,8 @@ function compileAggregate(
 	}
 
 	// Linear interpolation matching Postgres `percentile_cont(p)` and ClickHouse `quantileExactInclusive(p)`.
-	const p =
-		fn === 'percentile' || fn === 'approxPercentile' ? (percentile ?? 0.5) : 0.5
+	fn satisfies 'median' | 'percentile' | 'approxPercentile'
+	const p = fn === 'median' ? 0.5 : (percentile ?? 0.5)
 	return (group) => {
 		const numbers = numbersOf(group).sort((a, b) => a - b)
 		if (numbers.length === 0) return null
