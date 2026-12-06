@@ -153,3 +153,25 @@ export function createTimeoutSignal(
 		dispose: () => clearTimeout(timer)
 	}
 }
+
+/**
+ * The signal a streaming run hands its statements: the caller's, its timeout and the run's own,
+ * so a consumer that stops reading stops them too. Call `dispose()` in a `finally` block.
+ */
+export function createRunSignal(
+	signal: AbortSignal | undefined,
+	timeoutMs: number | undefined
+): { signal: AbortSignal; dispose: () => void } {
+	signal?.throwIfAborted()
+	const bounded = createTimeoutSignal(signal, timeoutMs)
+	const controller = new AbortController()
+	return {
+		signal: bounded.signal
+			? AbortSignal.any([bounded.signal, controller.signal])
+			: controller.signal,
+		dispose: () => {
+			controller.abort()
+			bounded.dispose()
+		}
+	}
+}
