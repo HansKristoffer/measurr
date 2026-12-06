@@ -18,7 +18,7 @@ import {
 	sha256,
 	stableJson
 } from './analytics.js'
-import type { AnyDataset } from './dataset.js'
+import { type AnyDataset, MONEY_UNITS } from './dataset.js'
 import type { TimeBucketUnit } from './expr.js'
 import {
 	type IsoDate,
@@ -1520,7 +1520,7 @@ const scalarMeta = z.record(
 const moneyMetaSchema = z.object({
 	currency: z.string().nullable(),
 	minorUnits: z.number().int().min(0).nullable(),
-	unit: z.enum(['minor', 'major'])
+	unit: z.enum(MONEY_UNITS)
 })
 
 const kpiSchema = z.object({
