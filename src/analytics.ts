@@ -1331,25 +1331,37 @@ type ResolvedCurrencyScope =
 			readonly raw: CurrencyScope
 	  }
 
-/** A parsed, authorized query with everything the hooks decide resolved. */
-type Prepared = {
+/** A parsed, authorized call on one dataset, with everything the hooks decide resolved. */
+type Scoped = {
 	dataset: AnyDataset
-	/** Materialized rollup dataset when routed to a rollup, otherwise identical to `dataset`. */
-	effectiveDataset: AnyDataset
 	query: NormalizedQuery
 	tenant: Tenant
 	timezone: string
 	/** Null for all time. */
 	period: ResolvedPeriod | null
-	previous: ResolvedPeriod | null
 	rowScope: ExprNode | null
-	/** Row scope rewritten onto `effectiveDataset` when routed to a rollup. */
-	effectiveRowScope: ExprNode | null
 	rowScopeKey: string | null
 	currencyScope: ResolvedCurrencyScope | null
+	now: Date
+}
+
+/** A prepared query. */
+type Prepared = Scoped & {
+	/** Materialized rollup dataset when routed to a rollup, otherwise identical to `dataset`. */
+	effectiveDataset: AnyDataset
+	previous: ResolvedPeriod | null
+	/** Row scope rewritten onto `effectiveDataset` when routed to a rollup. */
+	effectiveRowScope: ExprNode | null
 	currencyScopeKey: string | null
 	rollupKey: string | null
-	now: Date
+}
+
+/** A prepared rows call: its page, as `planRows` takes it. */
+type PreparedRows = Scoped & {
+	plan: PlanRowsOptions
+	page: number
+	includeTotal: boolean
+	hasMoneyColumn: boolean
 }
 
 export function createAnalytics<
@@ -1686,6 +1698,31 @@ export function createAnalytics<
 		return tenant
 	}
 
+	/** `compute()`, asked once per context and key within `batch`. */
+	const once = <T>(
+		batch: BatchPlanner | undefined,
+		ctx: Ctx,
+		key: string,
+		compute: () => Promise<T>
+	): Promise<T> => (batch ? batch.memo(ctx, key, compute) : compute())
+
+	/** What the hooks decide for a call on `dataset`: timezone, row scope and currency. */
+	const resolveHooks = (
+		dataset: AnyDataset,
+		ctx: Ctx,
+		batch: BatchPlanner | undefined,
+		withCurrency: boolean
+	) =>
+		Promise.all([
+			once(batch, ctx, 'tz', () => timezoneOf(ctx)),
+			once(batch, ctx, `scope:${dataset.key}`, () =>
+				resolveRowScope(dataset, ctx)
+			),
+			withCurrency
+				? once(batch, ctx, 'currency', () => resolveCurrencyScope(ctx))
+				: null
+		])
+
 	/** The caller's tenant scope, if it may query `dataset` at all. */
 	const tenantFor = (dataset: AnyDataset, ctx: Ctx): Tenant => {
 		const tenant = scopeOf(ctx)
@@ -1713,11 +1750,9 @@ export function createAnalytics<
 	) => {
 		const authorize = options.authorize
 		if (authorize) {
-			const ok = batch
-				? await batch.memo(ctx, `auth:${dataset.key}`, async () =>
-						Boolean(await authorize(dataset, ctx))
-					)
-				: await authorize(dataset, ctx)
+			const ok = await once(batch, ctx, `auth:${dataset.key}`, async () =>
+				Boolean(await authorize(dataset, ctx))
+			)
 			if (!ok) {
 				throw new AnalyticsError(
 					'forbidden',
@@ -1728,21 +1763,17 @@ export function createAnalytics<
 
 		const marked = fieldsOf(restrictedOf.get(dataset.key) ?? [])
 		if (marked.length === 0) return
-		const refused = batch
-			? (
-					await Promise.all(
-						marked.map(async (field) => {
-							const denied = await batch.memo(
-								ctx,
-								`field:${dataset.key}:${field.kind}:${field.key}`,
-								async () =>
-									(await deniedFields(dataset, ctx, [field])).length > 0
-							)
-							return denied ? field : null
-						})
-					)
-				).filter((field): field is RestrictedField => field !== null)
-			: await deniedFields(dataset, ctx, marked)
+		const denied = await Promise.all(
+			marked.map((field) =>
+				once(
+					batch,
+					ctx,
+					`field:${dataset.key}:${field.kind}:${field.key}`,
+					async () => (await deniedFields(dataset, ctx, [field])).length > 0
+				)
+			)
+		)
+		const refused = marked.filter((_, index) => denied[index])
 		if (refused.length > 0) {
 			const names = refused.map((field) => `${field.kind} ${field.key}`)
 			throw new AnalyticsError(
@@ -1930,17 +1961,7 @@ export function createAnalytics<
 		const tenant = tenantFor(dataset, ctx)
 
 		const [timezone, { where, cacheKey: rowScopeKey }, currencyScope] =
-			await Promise.all([
-				batch ? batch.memo(ctx, 'tz', () => timezoneOf(ctx)) : timezoneOf(ctx),
-				batch
-					? batch.memo(ctx, `scope:${dataset.key}`, () =>
-							resolveRowScope(dataset, ctx)
-						)
-					: resolveRowScope(dataset, ctx),
-				batch
-					? batch.memo(ctx, 'currency', () => resolveCurrencyScope(ctx))
-					: resolveCurrencyScope(ctx)
-			])
+			await resolveHooks(dataset, ctx, batch, true)
 		const rowScope = where?.node ?? null
 		const query = normalizeQuery(dataset, parsedQuery)
 		const moneyLeaves = moneyLeafMeasures(dataset, query.measures)
@@ -2025,7 +2046,7 @@ export function createAnalytics<
 		bypassCache: boolean
 	): Promise<ShapedResult> => {
 		const { dataset, effectiveDataset, query, tenant, timezone } = prepared
-		const { period, previous, now } = prepared
+		const { period, previous } = prepared
 		const { dialect } = sourceFor(dataset).source
 		const executionBatch: object = batch ?? {}
 		const runOn =
@@ -2043,20 +2064,12 @@ export function createAnalytics<
 		const open = openFilters(dataset, query)
 		const resolvedValues =
 			open.length > 0
-				? await resolveOpenValues(
-						dataset,
-						open,
-						tenant,
-						now,
-						timezone,
-						prepared.rowScope,
-						prepared.rowScopeKey,
-						runOn(dataset),
+				? await resolveOpenValues(prepared, open, runOn(dataset), {
 						signal,
 						batch,
 						dialect,
-						bypassCache ? undefined : lookupCache
-					)
+						ttlCache: bypassCache ? undefined : lookupCache
+					})
 				: new Map<string, (string | number)[]>()
 		const filters = resolvedFilters(query, resolvedValues)
 		const plan = planPrepared(
@@ -2680,22 +2693,6 @@ export function createAnalytics<
 		}
 	}
 
-	type PreparedRows = {
-		dataset: AnyDataset
-		query: NormalizedQuery
-		tenant: Tenant
-		timezone: string
-		period: ResolvedPeriod | null
-		rowScope: ExprNode | null
-		rowScopeKey: string | null
-		currencyScope: ResolvedCurrencyScope | null
-		now: Date
-		plan: PlanRowsOptions
-		page: number
-		includeTotal: boolean
-		hasMoneyColumn: boolean
-	}
-
 	const prepareRows = async (
 		input: unknown,
 		ctx: Ctx,
@@ -2898,11 +2895,12 @@ export function createAnalytics<
 		const hasMoneyColumn = columns.some(
 			(k) => rowsConfig.columns[k]?.moneyUnit !== undefined
 		)
-		const [timezone, scope, currencyScope] = await Promise.all([
-			timezoneOf(ctx),
-			resolveRowScope(dataset, ctx),
-			hasMoneyColumn ? resolveCurrencyScope(ctx) : Promise.resolve(null)
-		])
+		const [timezone, scope, currencyScope] = await resolveHooks(
+			dataset,
+			ctx,
+			undefined,
+			hasMoneyColumn
+		)
 		const query = normalizeQuery(dataset, parsedQuery)
 		const at = now()
 		const period = resolveIn(query.period, timezone, at)
@@ -2995,20 +2993,12 @@ export function createAnalytics<
 			const open = openFilters(dataset, query)
 			const resolvedValues =
 				open.length > 0
-					? await resolveOpenValues(
-							dataset,
-							open,
-							tenant,
-							prepared.now,
-							timezone,
-							prepared.rowScope,
-							prepared.rowScopeKey,
-							run,
+					? await resolveOpenValues(prepared, open, run, {
 							signal,
-							undefined,
+							batch: undefined,
 							dialect,
-							lookupCache
-						)
+							ttlCache: lookupCache
+						})
 					: new Map<string, (string | number)[]>()
 			const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
 			const statements = rowsStatements(prepared, resolvedValues)
@@ -4066,22 +4056,21 @@ type LookupTtlConfig = {
  * the valid values listed, so a model can fix its query in one retry.
  */
 async function resolveOpenValues(
-	dataset: AnyDataset,
+	scoped: Scoped,
 	open: readonly OpenFilter[],
-	tenant: Tenant,
-	now: Date,
-	timezone: string,
-	rowScope: ExprNode | null,
-	rowScopeKey: string | null,
 	runWithSignal: (
 		statement: SelectStatement,
 		signal: AbortSignal | undefined
 	) => Promise<readonly Row[]>,
-	signal: AbortSignal | undefined,
-	batch: BatchPlanner | undefined,
-	dialect: Dialect,
-	ttlCache?: LookupTtlConfig
+	runtime: {
+		signal: AbortSignal | undefined
+		batch: BatchPlanner | undefined
+		dialect: Dialect
+		ttlCache: LookupTtlConfig | undefined
+	}
 ): Promise<Map<string, (string | number)[]>> {
+	const { dataset, tenant, now, timezone, rowScope, rowScopeKey } = scoped
+	const { signal, batch, dialect, ttlCache } = runtime
 	const tenantKey = scopeKey(tenant)
 	const nowMs = now.getTime()
 	const runLookup = async (
