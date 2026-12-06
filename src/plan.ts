@@ -548,7 +548,7 @@ type DimensionNodes = {
 	virtualJoin: JoinClause | null
 }
 
-export function dimensionNodes(
+function dimensionNodes(
 	dataset: AnyDataset,
 	key: string,
 	timezone: string
@@ -937,7 +937,7 @@ export function moneyLeafMeasures(
  * (respecting each measure's own `where` plus optional `extraWhere`). Catches mixed currencies
  * and NULL/empty currency rows in one pass without extra SQL statements.
  */
-export function currencySelectItems(
+function currencySelectItems(
 	dataset: AnyDataset,
 	keys: readonly string[],
 	options?: {
@@ -1570,7 +1570,7 @@ export function planComparison(
 }
 
 /** A measure's expression with every aggregate in it counting only rows that match `condition`. */
-export function onlyWhere(node: ExprNode, condition: ExprNode): ExprNode {
+function onlyWhere(node: ExprNode, condition: ExprNode): ExprNode {
 	switch (node.kind) {
 		case 'aggregate':
 			return {
@@ -2156,8 +2156,8 @@ const WEEKDAYS = [
 	'Sunday'
 ]
 
-export type ShapedValue = { key: string | number | null; label: string }
-export type ShapedRow = Record<string, ShapedValue | number | null>
+type ShapedValue = { key: string | number | null; label: string }
+type ShapedRow = Record<string, ShapedValue | number | null>
 
 function decodeKey(
 	dimension: AnyDimension,
@@ -2302,61 +2302,27 @@ export function shapeRows(
 	const truncated = query.groupBy.length > 0 && rawRows.length > query.limit
 	const kept = truncated ? rawRows.slice(0, query.limit) : rawRows
 
-	// Pre-resolve dimension/measure metadata and aliases once instead of per row.
+	// Resolve dimensions and aliases once instead of per row.
 	const groups = query.groupBy.map((key) => ({
 		key,
 		dimension: dimensionOf(dataset, key),
 		keyAlias: columnAlias.groupKey(key),
 		labelAlias: columnAlias.groupLabel(key)
 	}))
-	const measures: {
-		key: string
-		alias: string
-		isCount: boolean
-		derived: boolean
-	}[] = []
-	for (const key of query.measures) {
-		const entry = measureOf(dataset, key)
-		if (entry.kind === 'resolved') continue
-		measures.push({
-			key,
-			alias: columnAlias.measure(key),
-			isCount: entry.result === 'count',
-			derived: entry.kind === 'ratio' || entry.kind === 'formula'
-		})
-	}
-
-	const rows = new Array<ShapedRow>(kept.length)
-	const hasDerived = measures.some((spec) => spec.derived)
-	for (let i = 0; i < kept.length; i++) {
-		const raw = kept[i] as Record<string, unknown>
+	const rows = kept.map((raw): ShapedRow => {
 		const row: ShapedRow = {}
-		for (let g = 0; g < groups.length; g++) {
-			const spec = groups[g]
-			if (!spec) continue
-			const value = decodeKey(spec.dimension, raw[spec.keyAlias], dialect)
-			row[spec.key] = {
+		for (const { key, dimension, keyAlias, labelAlias } of groups) {
+			const value = decodeKey(dimension, raw[keyAlias], dialect)
+			row[key] = {
 				key: value,
-				label: labelOf(spec.dimension, value, raw[spec.labelAlias])
+				label: labelOf(dimension, value, raw[labelAlias])
 			}
 		}
-		if (hasDerived) {
-			const memo = new Map<string, number | null>()
-			for (let m = 0; m < measures.length; m++) {
-				const spec = measures[m]
-				if (!spec) continue
-				row[spec.key] = evalMeasureValue(dataset, spec.key, raw, dialect, memo)
-			}
-		} else {
-			for (let m = 0; m < measures.length; m++) {
-				const spec = measures[m]
-				if (!spec) continue
-				const value = dialect.decodeNumber(raw[spec.alias])
-				row[spec.key] = spec.isCount ? (value ?? 0) : value
-			}
-		}
-		rows[i] = row
-	}
+		return Object.assign(
+			row,
+			shapeMeasures(dataset, query.measures, raw, dialect)
+		)
+	})
 
 	return { rows, kept, truncated }
 }

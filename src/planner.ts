@@ -148,8 +148,10 @@ function spanOf(req: BatchRequest): Span {
 			endMs: Number.POSITIVE_INFINITY
 		}
 	}
-	const start = req.previous ?? req.period
-	return { startMs: start.start.getTime(), endMs: req.period.end.getTime() }
+	return {
+		startMs: (req.previous ?? req.period).start.getTime(),
+		endMs: req.period.end.getTime()
+	}
 }
 
 type Slice = {
@@ -236,6 +238,7 @@ function sortedFilterKey(filterKeys: readonly string[]): string {
 function hasExistsNode(nodes: readonly ExprNode[]): boolean {
 	return nodes.some((node) => someNode(node, (n) => n.kind === 'exists'))
 }
+
 /** Runs `statement` for a group of callers with shared abort & isolated retry on error. */
 function runShared(
 	entries: readonly PendingEntry[],
@@ -906,40 +909,48 @@ export class BatchPlanner {
 				width(b.span) - width(a.span) || a.filterSet.size - b.filterSet.size
 		)
 
+		// The filters `cluster` would keep in WHERE with `info` in it, or null if it cannot join.
+		const joinedFilters = (
+			cluster: UngroupedCluster,
+			info: (typeof infos)[number]
+		): Set<string> | null => {
+			if (cluster.joinSig !== info.joinSig) return null
+			if (
+				info.span.startMs < cluster.span.startMs ||
+				info.span.endMs > cluster.span.endMs
+			) {
+				return null
+			}
+			const sameSpan =
+				info.span.startMs === cluster.span.startMs &&
+				info.span.endMs === cluster.span.endMs
+			const common = new Set(
+				[...cluster.commonKeys].filter((key) => info.filterSet.has(key))
+			)
+			// A narrower span joins only with every common filter, so the wider scan never
+			// widens to unfiltered rows.
+			if (!sameSpan && common.size < cluster.commonKeys.size) return null
+			// A filter left out of WHERE moves into FILTER (WHERE ...), where `exists` is costly.
+			const members = [...cluster.entries, info.entry]
+			return members.some((member) =>
+				hasExistsNode(extraFilters(member.request, common))
+			)
+				? null
+				: common
+		}
+
 		const clusters: UngroupedCluster[] = []
 		for (const info of infos) {
-			const cluster = clusters.find((cluster) => {
-				if (cluster.joinSig !== info.joinSig) return false
-				if (
-					info.span.startMs < cluster.span.startMs ||
-					info.span.endMs > cluster.span.endMs
-				) {
-					return false
-				}
-				const sameSpan =
-					info.span.startMs === cluster.span.startMs &&
-					info.span.endMs === cluster.span.endMs
-				const common = new Set(
-					[...cluster.commonKeys].filter((key) => info.filterSet.has(key))
-				)
-				// A narrower span joins only with every common filter, so the wider scan never
-				// widens to unfiltered rows.
-				if (!sameSpan && common.size < cluster.commonKeys.size) return false
-				// A filter left out of WHERE moves into FILTER (WHERE ...), where `exists` is costly.
-				const members = [...cluster.entries, info.entry]
-				if (
-					members.some((member) =>
-						hasExistsNode(extraFilters(member.request, common))
-					)
-				) {
-					return false
-				}
+			let placed = false
+			for (const cluster of clusters) {
+				const common = joinedFilters(cluster, info)
+				if (!common) continue
 				cluster.commonKeys = common
-				return true
-			})
-			if (cluster) {
 				cluster.entries.push(info.entry)
-			} else {
+				placed = true
+				break
+			}
+			if (!placed) {
 				clusters.push({
 					span: info.span,
 					joinSig: info.joinSig,
