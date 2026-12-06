@@ -11,7 +11,11 @@
  *   table, schema and column referenced by your datasets exists in Prisma's datamodel.
  */
 import type { AnalyticsSource, Row } from './analytics.js'
-import type { AnyDataset, AnyDimension, AnyMeasure } from './dataset.js'
+import {
+	type AnyDataset,
+	type TimeField,
+	datasetExpressions
+} from './dataset.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
 	type ColumnKey,
@@ -556,6 +560,33 @@ export function prismaTables<Models extends Record<string, object>>(
 		return handle
 	}
 
+	/** The relation field `relationField` of the model `parent` was built from, pointing to `targetModelName`. */
+	const relationOf = (
+		parent: TableRef,
+		relationField: string,
+		targetModelName: string,
+		isRelation: (field: NormalizedField) => boolean,
+		notARelation: (parentModelName: string) => string
+	) => {
+		const parentModelName = tableModels.get(parent)
+		if (!parentModelName) {
+			throw new Error(
+				`Parent table "${parent.name}" was not created by prismaTables().table()`
+			)
+		}
+		const parentModel = getModel(parentModelName)
+		const field = parentModel.fields.get(relationField)
+		if (!field || !isRelation(field)) {
+			throw new Error(notARelation(parentModelName))
+		}
+		if (field.type !== targetModelName) {
+			throw new Error(
+				`Relation ${parentModelName}.${relationField} points to "${field.type}", not "${targetModelName}"`
+			)
+		}
+		return { parentModelName, parentModel, field }
+	}
+
 	const performJoin = <
 		JoinType extends 'left' | 'inner',
 		ParentRow,
@@ -569,24 +600,14 @@ export function prismaTables<Models extends Record<string, object>>(
 	): JoinType extends 'left'
 		? Table<NullableRow<Models[TargetName]>>
 		: Table<Models[TargetName]> => {
-		const parentModelName = tableModels.get(parent.ref)
-		if (!parentModelName) {
-			throw new Error(
-				`Parent table "${parent.ref.name}" was not created by prismaTables().table()`
-			)
-		}
-		const parentModel = getModel(parentModelName)
-		const field = parentModel.fields.get(relationField)
-		if (field?.kind !== 'object') {
-			throw new Error(
-				`Prisma model "${parentModelName}" has no relation field "${relationField}"`
-			)
-		}
-		if (field.type !== targetModelName) {
-			throw new Error(
-				`Relation ${parentModelName}.${relationField} points to "${field.type}", not "${targetModelName}"`
-			)
-		}
+		const { parentModelName, parentModel, field } = relationOf(
+			parent.ref,
+			relationField,
+			targetModelName,
+			(candidate) => candidate.kind === 'object',
+			(model) =>
+				`Prisma model "${model}" has no relation field "${relationField}"`
+		)
 		const targetModel = getModel(targetModelName)
 		const pairs: [string, string][] = []
 
@@ -675,25 +696,15 @@ export function prismaTables<Models extends Record<string, object>>(
 			targetModelName: TargetName,
 			options?: { alias?: string | undefined }
 		): PrismaManyToManyLink<Models[TargetName]> => {
-			const parentModelName = tableModels.get(parent.ref)
-			if (!parentModelName) {
-				throw new Error(
-					`Parent table "${parent.ref.name}" was not created by prismaTables().table()`
-				)
-			}
-			const parentModel = getModel(parentModelName)
 			const targetModel = getModel(targetModelName)
-			const field = parentModel.fields.get(relationField)
-			if (!field || !mayBeImplicitManyToMany(field, schema.slim)) {
-				throw new Error(
-					`${parentModelName}.${relationField} is not an implicit many-to-many relation`
-				)
-			}
-			if (field.type !== targetModelName) {
-				throw new Error(
-					`Relation ${parentModelName}.${relationField} points to "${field.type}", not "${targetModelName}"`
-				)
-			}
+			const { parentModelName, parentModel, field } = relationOf(
+				parent.ref,
+				relationField,
+				targetModelName,
+				(candidate) => mayBeImplicitManyToMany(candidate, schema.slim),
+				(model) =>
+					`${model}.${relationField} is not an implicit many-to-many relation`
+			)
 			if (!parentModel.idField || !targetModel.idField) {
 				throw new Error(
 					`Implicit many-to-many requires @id fields on both "${parentModelName}" and "${targetModelName}"`
@@ -784,45 +795,7 @@ function collectDatasetNodes(dataset: AnyDataset): {
 	}
 
 	recordTable(dataset.from)
-	if (dataset.tenantColumn) nodes.push(dataset.tenantColumn)
-	if (dataset.scope) nodes.push(dataset.scope)
-	for (const tf of Object.values(dataset.time)) nodes.push(tf.column)
-
-	for (const entry of Object.values<AnyMeasure>(dataset.measures)) {
-		if (entry.kind === 'aggregate') nodes.push(entry.node)
-		else if (entry.kind === 'share') {
-			nodes.push(entry.numerator)
-			if (entry.denominator) nodes.push(entry.denominator)
-		}
-	}
-
-	for (const entry of Object.values<AnyDimension>(dataset.dimensions)) {
-		switch (entry.kind) {
-			case 'enum':
-			case 'computed':
-			case 'number':
-				nodes.push(entry.expr)
-				break
-			case 'relation':
-				nodes.push(entry.key, entry.name)
-				if (entry.lookup) {
-					recordTable(entry.lookup.table)
-					if (entry.lookup.tenantColumn) nodes.push(entry.lookup.tenantColumn)
-				}
-				break
-			case 'manyToMany':
-				recordTable(entry.table)
-				nodes.push(entry.on, entry.key, entry.name)
-				if (entry.lookup) {
-					recordTable(entry.lookup.table)
-					if (entry.lookup.tenantColumn) nodes.push(entry.lookup.tenantColumn)
-				}
-				break
-			case 'timeBucket':
-			case 'timePart':
-				break
-		}
-	}
+	for (const { node } of datasetExpressions(dataset)) nodes.push(node)
 
 	// Recursively walk every expression to find columns, joined tables, and EXISTS subqueries.
 	const seenNodes = new Set<ExprNode>()
@@ -877,6 +850,10 @@ export function assertPrismaSchema(
 	for (const dataset of datasets) {
 		const { tables, nodes } = collectDatasetNodes(dataset)
 		const missingTables = new Set<TableRef>()
+		// A partition column holds days, so it has no zone to lose.
+		const partitionDates = new Set(
+			Object.values<TimeField>(dataset.time).map((field) => field.partitionDate)
+		)
 
 		for (const ref of tables) {
 			const key = tableKey(schema, ref)
@@ -898,6 +875,7 @@ export function assertPrismaSchema(
 		}
 
 		for (const node of nodes) {
+			const checkTimestamptz = checkNativeTypes && !partitionDates.has(node)
 			walk(node, (inner) => {
 				if (inner.kind !== 'column') return
 				if (missingTables.has(inner.table)) return
@@ -926,7 +904,7 @@ export function assertPrismaSchema(
 					return
 				}
 				if (
-					checkNativeTypes &&
+					checkTimestamptz &&
 					!schema.slim &&
 					field.type === 'DateTime' &&
 					field.nativeTypeName !== 'Timestamptz'

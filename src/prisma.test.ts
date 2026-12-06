@@ -10,7 +10,9 @@ import {
 	defineDataset,
 	dimension,
 	eq,
+	mapColumn,
 	measure,
+	rowColumn,
 	table
 } from './index.js'
 import { resolvePeriod } from './period.js'
@@ -656,6 +658,136 @@ describe('prismaTables and assertPrismaSchema', () => {
 		expect(() =>
 			assertPrismaSchema([validDs], PRISMA_DMMF, { timestamps: 'timestamptz' })
 		).toThrow(/without @db\.Timestamptz/)
+	})
+})
+
+describe('assertPrismaSchema reads every column of a dataset', () => {
+	type Drifted = {
+		id: string
+		organizationId: string
+		venueId: string
+		createdAt: Date
+		currency: string
+		day: string
+	}
+	const drifted = table<Drifted>('bookings', {
+		schema: 'app',
+		columns: {
+			organizationId: 'organization_id',
+			venueId: 'venue_id',
+			createdAt: 'created_at'
+		}
+	})
+	const venue = drifted.leftJoin(
+		table<{ id: string; organizationId: string; name: string; region: string }>(
+			'venues',
+			{ schema: 'app', columns: { organizationId: 'organization_id' } }
+		),
+		(v) => eq(v.col('id'), drifted.col('venueId'))
+	)
+
+	test('the currency, partition, lookup and drill-down columns too', () => {
+		const dataset = defineDataset({
+			key: 'drifted',
+			label: 'Drifted',
+			description: 'Drifted',
+			from: drifted,
+			tenantColumn: drifted.col('organizationId'),
+			currencyColumn: drifted.col('currency'),
+			time: {
+				created: {
+					column: drifted.col('createdAt'),
+					label: 'Created',
+					partitionDate: drifted.col('day')
+				}
+			},
+			measures: { n: measure.count({ label: 'N' }) },
+			dimensions: {
+				venue: dimension.relation({
+					label: 'Venue',
+					key: venue.col('id'),
+					name: venue.col('name'),
+					lookup: {
+						tenantColumn: venue.col('organizationId'),
+						scopeColumns: [
+							mapColumn(drifted.col('venueId'), venue.col('region'))
+						]
+					}
+				})
+			},
+			rows: {
+				key: drifted.col('id'),
+				columns: {
+					currency: rowColumn(drifted.col('currency'), { label: 'C' })
+				}
+			}
+		})
+
+		let message = ''
+		try {
+			assertPrismaSchema([dataset], PRISMA_DMMF)
+		} catch (error) {
+			message = String(error)
+		}
+		expect(message).toContain('(3 issues)')
+		for (const column of [
+			'bookings.currency',
+			'bookings.day',
+			'venues.region'
+		]) {
+			expect(message).toContain(`column "${column}" does not exist`)
+		}
+	})
+
+	test("a partition date column is not held to timestamps: 'timestamptz'", () => {
+		const field = (name: string, nativeType: string) => ({
+			name,
+			kind: 'scalar',
+			type: 'DateTime',
+			isList: false,
+			nativeType: [nativeType, []] as const
+		})
+		const metadata = {
+			dmmf: {
+				datamodel: {
+					models: [
+						{
+							name: 'Booking',
+							dbName: 'bookings',
+							schema: 'app',
+							fields: [
+								{ name: 'id', kind: 'scalar', type: 'String', isId: true },
+								field('createdAt', 'Timestamptz'),
+								field('day', 'Date')
+							]
+						}
+					]
+				}
+			}
+		}
+		const bookings = table<{ id: string; createdAt: Date; day: string }>(
+			'bookings',
+			{ schema: 'app' }
+		)
+		const dataset = defineDataset({
+			key: 'partitioned',
+			label: 'Partitioned',
+			description: 'Partitioned',
+			from: bookings,
+			tenantColumn: null,
+			time: {
+				created: {
+					column: bookings.col('createdAt'),
+					label: 'Created',
+					partitionDate: bookings.col('day')
+				}
+			},
+			measures: { n: measure.count({ label: 'N' }) },
+			dimensions: {}
+		})
+		expect(() =>
+			assertPrismaSchema([dataset], metadata, { timestamps: 'timestamptz' })
+		).not.toThrow()
 	})
 })
 
