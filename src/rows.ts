@@ -1092,7 +1092,6 @@ type RangeCacheEntry = CacheMeta &
 
 type InFlightRangeEntry = RangeInterval & {
 	readonly key: string
-	readonly bucketKey: string
 	readonly start: (signal: AbortSignal | undefined) => Promise<readonly Row[]>
 	readonly resourceDeps: Set<string>
 }
@@ -1817,13 +1816,10 @@ export function rowSource(
 
 	const flushPendingRanges = (): void => {
 		rangeFlushScheduled = false
-		const buckets = [...pendingRanges.entries()]
+		const buckets = [...pendingRanges.values()]
 		pendingRanges.clear()
 
-		for (let b = 0; b < buckets.length; b++) {
-			const pair = buckets[b]
-			if (!pair) continue
-			const [pendingKey, bucket] = pair
+		for (const bucket of buckets) {
 			const activeCallers: PendingRangeCaller[] = []
 			for (let i = 0; i < bucket.callers.length; i++) {
 				const caller = bucket.callers[i]
@@ -2012,7 +2008,6 @@ export function rowSource(
 				const flightEntry: InFlightRangeEntry = {
 					...group.interval,
 					key: flightKey,
-					bucketKey: flightBucketKey,
 					start,
 					resourceDeps
 				}
@@ -2040,7 +2035,6 @@ export function rowSource(
 					)
 				}
 			}
-			void pendingKey
 		}
 	}
 
@@ -3193,7 +3187,6 @@ function applyJoin(
 		rows.map((row): Scope => [row]),
 		new Map([[join.table, 0]]),
 		slots,
-		joinSlot,
 		join.on,
 		context
 	)
@@ -3283,7 +3276,6 @@ async function prepareExists(
 		innerScopes,
 		innerSlots,
 		combinedSlots,
-		baseSlot,
 		exists.where,
 		context
 	)
@@ -3324,7 +3316,6 @@ function buildMatchPlan(
 	inner: readonly Scope[],
 	innerSlots: ReadonlyMap<TableRef, number>,
 	combinedSlots: ReadonlyMap<TableRef, number>,
-	_baseSlot: number,
 	condition: ExprNode,
 	context: Context
 ): MatchPlan {
@@ -3530,12 +3521,7 @@ function aggregate(
 			if (where && !isTrue(evalNode(where, scope, context))) continue
 			const raw = evalNode(arg, scope, context)
 			if (raw === null) continue
-			const num =
-				typeof raw === 'number'
-					? Number.isNaN(raw)
-						? null
-						: raw
-					: decodeNumber(raw)
+			const num = decodeNumber(raw)
 			if (num === null) continue
 			sum += num
 			count++
@@ -3563,12 +3549,7 @@ function aggregate(
 					bestStr = str
 				continue
 			}
-			const num =
-				typeof raw === 'number'
-					? Number.isNaN(raw)
-						? null
-						: raw
-					: decodeNumber(raw)
+			const num = decodeNumber(raw)
 			if (num === null) {
 				if (typeof raw === 'string') {
 					isString = true
@@ -3595,12 +3576,7 @@ function aggregate(
 		if (where && !isTrue(evalNode(where, scope, context))) continue
 		const raw = evalNode(arg, scope, context)
 		if (raw === null) continue
-		const num =
-			typeof raw === 'number'
-				? Number.isNaN(raw)
-					? null
-					: raw
-				: decodeNumber(raw)
+		const num = decodeNumber(raw)
 		if (num !== null) numbers.push(num)
 	}
 	if (numbers.length === 0) return null
@@ -3621,19 +3597,9 @@ function arithmetic(
 	left: unknown,
 	right: unknown
 ): number | null {
-	const a =
-		typeof left === 'number'
-			? Number.isNaN(left)
-				? null
-				: left
-			: decodeNumber(left)
+	const a = decodeNumber(left)
 	if (a === null) return null
-	const b =
-		typeof right === 'number'
-			? Number.isNaN(right)
-				? null
-				: right
-			: decodeNumber(right)
+	const b = decodeNumber(right)
 	if (b === null) return null
 	switch (op) {
 		case '+':
