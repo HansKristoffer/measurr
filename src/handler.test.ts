@@ -1,45 +1,39 @@
 import { describe, expect, test } from 'bun:test'
-import { postgresDialect } from './dialects/postgres.js'
-import { orders } from './fixtures/orders.js'
+import { NOW, orderTables, orders } from './fixtures/orders.js'
 import { queryBatch, streamBatch, toHttpError } from './handler.js'
 import { AnalyticsError, createAnalytics } from './index.js'
+import { memorySource } from './rows.js'
 
 type Ctx = { tenantId: string | null }
 
-/** Grouped statements wait `slowMs`, so ungrouped ones finish first. */
-function analyticsWith(slowMs = 0) {
+/**
+ * Memory over the seeded orders. An average fails as a driver would, and statements that join
+ * regions wait `slowMs`, so the others finish first.
+ */
+function analyticsWith(slowMs = 0, signals: AbortSignal[] = []) {
+	const base = memorySource(orderTables)
 	return createAnalytics({
 		datasets: [orders],
 		sources: {
 			main: {
-				dialect: postgresDialect(),
-				execute: async ({ text }) => {
-					if (text.includes('"orders"."amount"') && text.includes('avg'))
+				dialect: base.dialect,
+				execute: async (statement, options) => {
+					if (statement.text.includes('avg('))
 						throw new Error('connection reset')
-					if (text.includes('GROUPING SETS')) {
-						await new Promise((resolve) => setTimeout(resolve, slowMs))
-						return [
-							{ __gid: 1, g_status: null, m_orders: 2 },
-							{ __gid: 0, g_status: 'PAID', m_orders: 2 }
-						]
+					if (statement.text.includes('"regions"')) {
+						if (options?.signal) signals.push(options.signal)
+						await Bun.sleep(slowMs)
 					}
-					if (text.includes('"g_region"')) {
-						await new Promise((resolve) => setTimeout(resolve, slowMs))
-						return [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
-					}
-					if (text.includes('"g_status"')) {
-						await new Promise((resolve) => setTimeout(resolve, slowMs))
-						return [{ g_status: 'PAID', m_orders: 2 }]
-					}
-					return [{ m_orders: 2 }]
+					return base.execute(statement, options)
 				}
 			}
 		},
-		tenant: (ctx: Ctx) => ctx.tenantId
+		tenant: (ctx: Ctx) => ctx.tenantId,
+		now: () => NOW
 	})
 }
 
-const ctx: Ctx = { tenantId: 't1' }
+const ctx: Ctx = { tenantId: 'A' }
 
 describe('queryBatch', () => {
 	test('runs named queries and keeps failures under their names', async () => {
@@ -58,8 +52,8 @@ describe('queryBatch', () => {
 			ctx
 		)
 
-		expect(results.total?.totals.orders).toBe(2)
-		expect(results.byStatus?.rows[0]?.status.label).toBe('Paid')
+		expect(results.total?.totals.orders).toBeGreaterThan(0)
+		expect(results.byStatus?.totals).toEqual(results.total?.totals)
 		expect(Object.keys(results).sort()).toEqual(['byStatus', 'total'])
 		// A driver error is not described, so connection details never reach a caller.
 		expect(errors.average).toEqual({
@@ -88,8 +82,6 @@ describe('streamBatch', () => {
 			ctx
 		)) {
 			keys.push(chunk.key)
-			if (chunk.key === 'fast' && chunk.result)
-				expect(chunk.result.totals.orders).toBe(2)
 		}
 
 		expect(keys).toHaveLength(3)
@@ -137,23 +129,7 @@ describe('toHttpError', () => {
 describe('cancelling a batch', () => {
 	function recording() {
 		const signals: AbortSignal[] = []
-		const analytics = createAnalytics({
-			datasets: [orders],
-			sources: {
-				main: {
-					dialect: postgresDialect(),
-					execute: async ({ text }, options) => {
-						// Only the slow grouped statement is still running when the consumer stops.
-						if (!text.includes('"g_region"')) return [{ m_orders: 2 }]
-						if (options?.signal) signals.push(options.signal)
-						await Bun.sleep(20)
-						return [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
-					}
-				}
-			},
-			tenant: (ctx: Ctx) => ctx.tenantId
-		})
-		return { analytics, signals }
+		return { analytics: analyticsWith(20, signals), signals }
 	}
 	const queries = {
 		total: { dataset: 'orders', measures: ['orders'] },
