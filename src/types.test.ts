@@ -1553,6 +1553,18 @@ describe('integrations', () => {
 				(body) => body.items
 			)
 			expectTypeOf(unwrappedItems).toEqualTypeOf<Order[]>()
+			const response = {} as ApiResponseLike<ApiUser[]>
+			const result = {} as SafeResultLike<ApiUser[], Error>
+			expectTypeOf(await unwrap(response)).toEqualTypeOf<ApiUser[]>()
+			expectTypeOf(await unwrap(Promise.resolve(result))).toEqualTypeOf<
+				ApiUser[]
+			>()
+			expectTypeOf(await unwrap({ data: 1 })).toEqualTypeOf<number>()
+			expectTypeOf(
+				await unwrap(staticApi.listUsers(), (users) => users[0]?.team)
+			).toEqualTypeOf<'a' | 'b' | undefined>()
+			// @ts-expect-error not a response or a result
+			await unwrap([1])
 			const collected = await collectPages([] as ApiResponseLike<ApiUser[]>[])
 			expectTypeOf(collected).toEqualTypeOf<ApiUser[]>()
 		})

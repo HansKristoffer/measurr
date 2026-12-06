@@ -123,6 +123,17 @@ function unwrapTableRows(value: unknown, tableName: string): readonly Row[] {
 	)
 }
 
+type Wrapped = SafeResultLike<unknown> | { readonly data: unknown }
+
+/** The payload of `V`: of a `Result` (and of the response inside it) or of any `{ data }`. */
+type Unwrapped<V> = [V] extends [SafeResultLike<infer D>]
+	? D extends ApiResponseLike<infer Inner>
+		? Inner
+		: D
+	: [V] extends [{ readonly data: infer D }]
+		? D
+		: never
+
 /**
  * Unwraps a response from `hanzio/api-wrapper` (`ApiWrapperResponse<T>` or a `Result` from
  * `api.safe.*`) and optionally projects its payload. A failed `Result` throws its original
@@ -133,30 +144,12 @@ function unwrapTableRows(value: unknown, tableName: string): readonly Row[] {
  * const orders = await unwrap(api.safe.listOrders({ signal }), (body) => body.items)
  * ```
  */
-export function unwrap<T>(
-	input:
-		| Promise<SafeResultLike<ApiResponseLike<T>>>
-		| SafeResultLike<ApiResponseLike<T>>
-): Promise<T>
-export function unwrap<T, R>(
-	input:
-		| Promise<SafeResultLike<ApiResponseLike<T>>>
-		| SafeResultLike<ApiResponseLike<T>>,
-	select: (data: T) => R
-): Promise<R>
-export function unwrap<T>(
-	input: Promise<SafeResultLike<T>> | SafeResultLike<T>
-): Promise<T>
-export function unwrap<T, R>(
-	input: Promise<SafeResultLike<T>> | SafeResultLike<T>,
-	select: (data: T) => R
-): Promise<R>
-export function unwrap<T>(
-	input: Promise<{ readonly data: T }> | { readonly data: T }
-): Promise<T>
-export function unwrap<T, R>(
-	input: Promise<{ readonly data: T }> | { readonly data: T },
-	select: (data: T) => R
+export function unwrap<V extends Wrapped>(
+	input: V | Promise<V>
+): Promise<Unwrapped<V>>
+export function unwrap<V extends Wrapped, R>(
+	input: V | Promise<V>,
+	select: (data: Unwrapped<V>) => R
 ): Promise<R>
 export async function unwrap(
 	input: unknown,
@@ -368,14 +361,12 @@ export type ResourceEntry<Client = undefined> =
 	| ResourceFn<Client>
 	| ResourceConfig<Client>
 
-type UnwrapResourceValue<V> =
-	Awaited<V> extends SafeResultLike<infer D>
-		? D extends ApiResponseLike<infer Inner>
-			? Inner
-			: D
-		: Awaited<V> extends ApiResponseLike<infer Inner>
-			? Inner
-			: Awaited<V>
+/** A resource's value as `unwrapValue` gives it: a plain `{ data }` needs an `httpStatus`. */
+type UnwrapResourceValue<V> = [Awaited<V>] extends [
+	SafeResultLike<unknown> | ApiResponseLike<unknown>
+]
+	? Unwrapped<Awaited<V>>
+	: Awaited<V>
 
 type ResourcesInput<Resources extends Record<string, unknown>, Client> = {
 	readonly [K in keyof Resources]: Resources[K] &
