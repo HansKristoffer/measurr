@@ -32,6 +32,7 @@ import {
 	type TimeBucketUnit,
 	type TimePartName,
 	forEachChild,
+	hasExists,
 	someNode,
 	walk
 } from './expr.js'
@@ -2717,7 +2718,7 @@ function compileExpr(
 function rejectUnsupported(statement: SelectStatement): void {
 	const seen = new Set<TableRef>()
 	const check = (on: ExprNode, table: TableRef) => {
-		if (someNode(on, (node) => node.kind === 'exists')) {
+		if (hasExists(on)) {
 			throw new CompileError(
 				`A row source cannot run exists() inside the join condition of ${table.name}`
 			)

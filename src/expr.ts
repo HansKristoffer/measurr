@@ -467,40 +467,37 @@ export class JsonColumn<O extends Record<string, unknown>> {
 		private readonly segments: readonly string[] = []
 	) {}
 
-	/** Extracts a string field (`col->>'key'` on Postgres, `JSONExtract(..., 'Nullable(String)')` on ClickHouse). */
-	string<const P extends JsonKeyFor<O, string>>(
-		key: P
-	): Expr<'string', JsonScalarResult<O, P, string>> {
+	private field<T extends 'string' | 'number' | 'boolean', V>(
+		key: string,
+		type: T
+	): Expr<T, V> {
 		return new Expr({
 			kind: 'jsonField',
 			item: this.column,
 			path: [...this.segments, key],
-			type: 'string'
+			type
 		})
+	}
+
+	/** Extracts a string field (`col->>'key'` on Postgres, `JSONExtract(..., 'Nullable(String)')` on ClickHouse). */
+	string<const P extends JsonKeyFor<O, string>>(
+		key: P
+	): Expr<'string', JsonScalarResult<O, P, string>> {
+		return this.field(key, 'string')
 	}
 
 	/** Extracts a numeric field (`(col->>'key')::double precision` on Postgres, `JSONExtract(..., 'Nullable(Float64)')` on ClickHouse). */
 	number<const P extends JsonKeyFor<O, number>>(
 		key: P
 	): Expr<'number', JsonScalarResult<O, P, number>> {
-		return new Expr({
-			kind: 'jsonField',
-			item: this.column,
-			path: [...this.segments, key],
-			type: 'number'
-		})
+		return this.field(key, 'number')
 	}
 
 	/** Extracts a boolean field (`(col->>'key')::boolean` on Postgres, `JSONExtract(..., 'Nullable(Bool)')` on ClickHouse). */
 	boolean<const P extends JsonKeyFor<O, boolean>>(
 		key: P
 	): Expr<'boolean', JsonScalarResult<O, P, boolean>> {
-		return new Expr({
-			kind: 'jsonField',
-			item: this.column,
-			path: [...this.segments, key],
-			type: 'boolean'
-		})
+		return this.field(key, 'boolean')
 	}
 
 	/** Descends into a nested JSON object (`col->'a'->'b'->>'c'`). */
@@ -616,11 +613,7 @@ export class Table<Row> {
 		on: (joined: Table<Other>) => Expr<'boolean'>
 	): Table<Other> {
 		const ref: { -readonly [K in keyof TableRef]: TableRef[K] } = {
-			name: other.ref.name,
-			...(other.ref.schema !== undefined && { schema: other.ref.schema }),
-			...(other.ref.final && { final: true }),
-			alias: other.ref.alias,
-			join: undefined
+			...other.ref
 		}
 		const joined = new Table<Other>(ref, other.columnMap, other.naming)
 		ref.join = { type, parent: this.ref, on: on(joined).node }
@@ -871,13 +864,7 @@ export function notExists<Row>(
 		| Expr<'boolean', unknown>
 		| ((sub: Table<Row>) => Expr<'boolean', unknown>)
 ): Expr<'boolean', boolean> {
-	const resolved = typeof where === 'function' ? where(from) : where
-	return new Expr({
-		kind: 'exists',
-		table: from.ref,
-		where: resolved.node,
-		negated: true
-	})
+	return not(exists(from, where)) as Expr<'boolean', boolean>
 }
 
 /** Null only when every item can be null; a plain fallback value is never null. */
@@ -915,12 +902,7 @@ export function inList<T extends SqlType, V extends ParamValue>(
 	item: Expr<T, V>,
 	values: readonly NonNullable<NoInfer<V>>[]
 ): Expr<'boolean'> {
-	return new Expr({
-		kind: 'in',
-		item: item.node,
-		values: values.map((value) => toNode(value)),
-		negated: false
-	})
+	return list(item, values, false)
 }
 
 /** Matches when `item` is not in a fixed list of values (`NOT IN`). */
@@ -928,11 +910,19 @@ export function notInList<T extends SqlType, V extends ParamValue>(
 	item: Expr<T, V>,
 	values: readonly NonNullable<NoInfer<V>>[]
 ): Expr<'boolean'> {
+	return list(item, values, true)
+}
+
+function list(
+	item: Expr<SqlType, unknown>,
+	values: readonly ParamValue[],
+	negated: boolean
+): Expr<'boolean'> {
 	return new Expr({
 		kind: 'in',
 		item: item.node,
 		values: values.map((value) => toNode(value)),
-		negated: true
+		negated
 	})
 }
 
@@ -950,7 +940,8 @@ export function lower<V extends string | null>(
 	return new Expr({ kind: 'lower', item: item.node })
 }
 
-function escapeLike(text: string): string {
+/** Escapes `\`, `%` and `_` so `text` matches itself inside a `LIKE` pattern. */
+export function escapeLike(text: string): string {
 	return text.replace(/[\\%_]/g, '\\$&')
 }
 
@@ -1135,73 +1126,10 @@ export function forEachChild(
 	}
 }
 
-/** The nodes directly below `node`, including an `exists` subquery's condition. */
-export function directChildren(node: ExprNode): readonly ExprNode[] {
-	const children: ExprNode[] = []
-	forEachChild(node, (child) => children.push(child))
-	return children
-}
-
-/** Visits every node in a tree, depth first, with zero intermediate allocations. */
+/** Visits every node in a tree, depth first. */
 export function walk(node: ExprNode, visit: (node: ExprNode) => void): void {
 	visit(node)
-	switch (node.kind) {
-		case 'compare':
-		case 'arithmetic':
-			walk(node.left, visit)
-			walk(node.right, visit)
-			return
-		case 'duration':
-			walk(node.end, visit)
-			walk(node.start, visit)
-			return
-		case 'logical':
-		case 'coalesce':
-			for (let i = 0; i < node.items.length; i++) {
-				const item = node.items[i]
-				if (item) walk(item, visit)
-			}
-			return
-		case 'not':
-		case 'isNull':
-		case 'lower':
-		case 'toText':
-		case 'like':
-		case 'jsonField':
-		case 'timeBucket':
-		case 'timePart':
-			walk(node.item, visit)
-			return
-		case 'in':
-		case 'arrayOp':
-			walk(node.item, visit)
-			for (let i = 0; i < node.values.length; i++) {
-				const value = node.values[i]
-				if (value) walk(value, visit)
-			}
-			return
-		case 'case':
-			for (let i = 0; i < node.branches.length; i++) {
-				const branch = node.branches[i]
-				if (branch) {
-					walk(branch.when, visit)
-					walk(branch.result, visit)
-				}
-			}
-			if (node.otherwise) walk(node.otherwise, visit)
-			return
-		case 'aggregate':
-			if (node.arg) walk(node.arg, visit)
-			if (node.where) walk(node.where, visit)
-			return
-		case 'exists':
-			walk(node.where, visit)
-			return
-		case 'column':
-		case 'param':
-		case 'minutesAgo':
-			return
-	}
+	forEachChild(node, (child) => walk(child, visit))
 }
 
 /** A plain column node. */
@@ -1244,10 +1172,7 @@ export function buildColumnMap(
 }
 
 /** Transforms every node in an `ExprNode` tree bottom-up, returning a new tree. */
-export function mapNode(
-	node: ExprNode,
-	fn: (node: ExprNode) => ExprNode
-): ExprNode {
+function mapNode(node: ExprNode, fn: (node: ExprNode) => ExprNode): ExprNode {
 	let mapped: ExprNode
 	switch (node.kind) {
 		case 'compare':
@@ -1360,58 +1285,17 @@ export function someNode(
 	predicate: (node: ExprNode) => boolean
 ): boolean {
 	if (predicate(node)) return true
-	switch (node.kind) {
-		case 'compare':
-		case 'arithmetic':
-			return someNode(node.left, predicate) || someNode(node.right, predicate)
-		case 'duration':
-			return someNode(node.end, predicate) || someNode(node.start, predicate)
-		case 'logical':
-		case 'coalesce':
-			for (let i = 0; i < node.items.length; i++) {
-				const item = node.items[i]
-				if (item && someNode(item, predicate)) return true
-			}
-			return false
-		case 'not':
-		case 'isNull':
-		case 'lower':
-		case 'toText':
-		case 'like':
-		case 'jsonField':
-		case 'timeBucket':
-		case 'timePart':
-			return someNode(node.item, predicate)
-		case 'in':
-		case 'arrayOp':
-			if (someNode(node.item, predicate)) return true
-			for (let i = 0; i < node.values.length; i++) {
-				const value = node.values[i]
-				if (value && someNode(value, predicate)) return true
-			}
-			return false
-		case 'case':
-			for (let i = 0; i < node.branches.length; i++) {
-				const branch = node.branches[i]
-				if (
-					branch &&
-					(someNode(branch.when, predicate) ||
-						someNode(branch.result, predicate))
-				) {
-					return true
-				}
-			}
-			return node.otherwise ? someNode(node.otherwise, predicate) : false
-		case 'aggregate':
-			return (
-				(node.arg !== null && someNode(node.arg, predicate)) ||
-				(node.where !== null && someNode(node.where, predicate))
-			)
-		case 'exists':
-			return someNode(node.where, predicate)
-		case 'column':
-		case 'param':
-		case 'minutesAgo':
-			return false
-	}
+	let found = false
+	forEachChild(node, (child) => {
+		found ||= someNode(child, predicate)
+	})
+	return found
+}
+
+/**
+ * True when the tree holds an `exists` subquery. Joined tables' `ON` clauses are not part of
+ * the tree: a column brings its join along, so check those where joins are rendered.
+ */
+export function hasExists(node: ExprNode | null | undefined): boolean {
+	return node ? someNode(node, (inner) => inner.kind === 'exists') : false
 }
