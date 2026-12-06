@@ -1203,37 +1203,10 @@ export function rowSource<
 		SchemaTables<Schema>,
 		Client,
 		Resources,
-		(ctx: ClientContext) => Client | Promise<Client>,
-		SchemaTablesMap<Schema, Client, Resources>
-	> & {
-		readonly schema: Schema
-		readonly client: (ctx: ClientContext) => Client | Promise<Client>
-	}
-): RowSource
-export function rowSource<
-	Schema extends Record<string, SchemaTableLike>,
-	Client,
-	Resources extends Record<string, unknown>
->(
-	options: RowSourceOptions<
-		SchemaTables<Schema>,
-		Client,
-		Resources,
 		ClientOption<Client>,
 		SchemaTablesMap<Schema, Client, Resources>
 	> & {
 		readonly schema: Schema
-	}
-): RowSource
-export function rowSource<Client, Resources extends Record<string, unknown>>(
-	options: RowSourceOptions<
-		Record<string, Row>,
-		Client,
-		Resources,
-		(ctx: ClientContext) => Client | Promise<Client>
-	> & {
-		readonly schema?: undefined
-		readonly client: (ctx: ClientContext) => Client | Promise<Client>
 	}
 ): RowSource
 export function rowSource<Client, Resources extends Record<string, unknown>>(
