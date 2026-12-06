@@ -8,7 +8,6 @@ import type { TimeBucketUnit } from './expr.js'
 import { type TimeBucketKey, bucketStarts } from './period.js'
 import type { ResultFields } from './query.js'
 
-type BucketUnit = TimeBucketUnit
 type DimensionValue = { key: string | number | null; label: string }
 type Measures = Record<string, number | null>
 type Key = string | number | null
@@ -251,7 +250,7 @@ export type SeriesPoint = {
 
 export type TimeseriesShape<Compared extends boolean = boolean> = {
 	kind: 'timeseries'
-	unit: BucketUnit
+	unit: TimeBucketUnit
 	series: ({
 		key: string | number | null
 		label: string
@@ -350,7 +349,7 @@ export function toTimeseries<
 		 * What one bucket is. Read from the result's `fields` when omitted; only a result built
 		 * by hand, without `fields`, needs it.
 		 */
-		unit?: BucketUnit | undefined
+		unit?: TimeBucketUnit | undefined
 		measure: MeasureOf<R>
 		series?: S
 		/** Series to draw even without rows (zero lanes), first. */
@@ -580,8 +579,8 @@ export function toLeaderboard<R extends AnyResult>(
 function bucketUnit(
 	result: AnyResult,
 	bucket: string,
-	unit: BucketUnit | undefined
-): BucketUnit {
+	unit: TimeBucketUnit | undefined
+): TimeBucketUnit {
 	const known =
 		unit ?? result.fields?.groupBy.find((field) => field.key === bucket)?.unit
 	if (known) return known
@@ -774,13 +773,7 @@ function moneyScaling(
 // Presentation: what a dashboard draws. Keys are strings, a missing value is 0, a share is
 // 0-100, and labels, units and chart types are the caller's to choose.
 
-export type TimeGranularity =
-	| 'hour'
-	| 'day'
-	| 'week'
-	| 'month'
-	| 'quarter'
-	| 'year'
+export type TimeGranularity = TimeBucketUnit
 
 /** Scalar values a series or a leaderboard row can carry along. */
 export type ScalarMeta = Record<string, string | number | boolean | null>
@@ -887,11 +880,13 @@ export type PivotOutput = {
 	values: number[][]
 	/** Same shape as `values`; empty strings for cells without one. */
 	cellTooltips?: string[][] | undefined
-	totals?: {
-		rowTotals?: number[] | undefined
-		columnTotals?: number[] | undefined
-		grandTotal?: number | undefined
-	}
+	totals?:
+		| {
+				rowTotals?: number[] | undefined
+				columnTotals?: number[] | undefined
+				grandTotal?: number | undefined
+		  }
+		| undefined
 	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
 	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`. */

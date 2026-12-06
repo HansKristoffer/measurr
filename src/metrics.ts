@@ -1622,27 +1622,55 @@ const pivotSchema = z.object({
 	truncated: truncatedFlag
 })
 
-/** One schema per output kind. */
-export const metricOutputSchemas = {
+const outputSchemas = {
 	kpi: kpiSchema,
 	timeseries: timeseriesSchema,
 	distribution: distributionSchema,
 	table: tableSchema,
 	leaderboard: leaderboardSchema,
 	pivot: pivotSchema
-} as unknown as { [K in OutputKind]: z.ZodType<OutputKindMap[K]> }
+}
+
+/** True when `A` and `B` are the same type. */
+type Same<A, B> =
+	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+		? true
+		: false
+// A schema that drifts from the output type it parses to fails here.
+const schemasMatchOutputs: {
+	[K in OutputKind]: Same<z.output<(typeof outputSchemas)[K]>, OutputKindMap[K]>
+} = {
+	kpi: true,
+	timeseries: true,
+	distribution: true,
+	table: true,
+	leaderboard: true,
+	pivot: true
+}
+void schemasMatchOutputs
+
+/** One schema per output kind. */
+export const metricOutputSchemas: {
+	[K in OutputKind]: z.ZodType<OutputKindMap[K]>
+} = outputSchemas
 
 /** Any metric output, discriminated by `kind`. */
-export const MetricOutputSchema = z.discriminatedUnion('kind', [
-	kpiSchema,
-	timeseriesSchema,
-	distributionSchema,
-	tableSchema,
-	leaderboardSchema,
-	pivotSchema
-]) as unknown as z.ZodType<MetricOutput>
+export const MetricOutputSchema: z.ZodType<MetricOutput> = z.discriminatedUnion(
+	'kind',
+	[
+		kpiSchema,
+		timeseriesSchema,
+		distributionSchema,
+		tableSchema,
+		leaderboardSchema,
+		pivotSchema
+	]
+)
 
-/** A `MetricResult`, as `run`, `collect` and `one` give it. */
+/**
+ * A `MetricResult`, as `run`, `collect` and `one` give it. Cast: its period parses to plain
+ * strings, not the `IsoDate` template `ResultPeriod` holds.
+ */
 export const MetricResultSchema = z.object({
 	current: MetricOutputSchema,
 	previous: MetricOutputSchema.optional(),
