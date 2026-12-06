@@ -129,6 +129,89 @@ describe('money value type and currency safety', () => {
 		).toThrow(/currency hook/)
 	})
 
+	test('each currency check refuses with its own message and details', async () => {
+		const paid = (tenantId: string, currency: string | null): Payment => ({
+			id: `${tenantId}-${currency}`,
+			tenantId,
+			region: 'north',
+			currency,
+			amountMinor: 1000,
+			feeMinor: 100,
+			createdAt: new Date('2026-10-02T10:00:00Z')
+		})
+		const rows = [
+			paid('mixed', 'EUR'),
+			paid('mixed', 'DKK'),
+			paid('missing', 'USD'),
+			paid('missing', null),
+			paid('yen', 'JPY')
+		]
+		const analytics = createAnalytics({
+			datasets: [paymentsWithCurrency],
+			sources: { db: rowSource({ tables: { payments: () => rows } }) },
+			tenant: (ctx: {
+				tenant: string
+				currency: string | typeof mixedCurrency
+			}) => ctx.tenant,
+			currency: (ctx) => ctx.currency,
+			now: () => NOW
+		})
+		const refusal = (tenant: string, currency = 'EUR') =>
+			analytics
+				.query(
+					{
+						dataset: 'payments',
+						measures: ['gross'],
+						period: { from: '2026-10-01', to: '2026-10-07' }
+					},
+					{ tenant, currency }
+				)
+				.then(
+					() => null,
+					(error: { code: string; message: string; details: unknown }) => ({
+						code: error.code,
+						message: error.message,
+						details: error.details
+					})
+				)
+
+		expect(await refusal('mixed', 'DKK')).toEqual({
+			code: 'mixed_currency',
+			message: 'Measure gross aggregates multiple currencies (DKK, EUR)',
+			details: { measure: 'gross', currencies: ['DKK', 'EUR'] }
+		})
+		expect(await refusal('missing', 'USD')).toEqual({
+			code: 'mixed_currency',
+			message: 'Measure gross encountered rows with missing currency',
+			details: { measure: 'gross', currencies: ['USD'] }
+		})
+		expect(await refusal('yen')).toEqual({
+			code: 'mixed_currency',
+			message: 'Measure gross returned currency JPY, expected EUR',
+			details: { measure: 'gross', currencies: ['EUR', 'JPY'] }
+		})
+
+		const byCurrency = (currency: string | typeof mixedCurrency) =>
+			analytics.query(
+				{
+					dataset: 'payments',
+					measures: ['gross'],
+					groupBy: ['currency'],
+					totals: true,
+					period: { from: '2026-10-01', to: '2026-10-07' }
+				},
+				{ tenant: 'mixed', currency }
+			)
+		await expect(byCurrency('DKK')).rejects.toThrow(
+			'Measure gross returned currency EUR, expected DKK'
+		)
+		const grouped = await byCurrency(mixedCurrency)
+		expect(grouped.totals.gross).toBeNull()
+		expect(grouped.notes).toContain(
+			'Gross spans multiple currencies (DKK, EUR), so totals are omitted.'
+		)
+	})
+
 	test('currencyColumn catches mixed currencies, null currencies, cross-period changes, and allows filtered measures', async () => {
 		const rows: Payment[] = [
 			{

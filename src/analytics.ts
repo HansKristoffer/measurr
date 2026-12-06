@@ -38,6 +38,7 @@ import {
 	type NormalizedQuery,
 	type ParsedQuery,
 	type PlanContext,
+	type PlanRowsOptions,
 	ROW_CURRENCY_ALIAS,
 	type Tenant,
 	type TenantId,
@@ -45,10 +46,13 @@ import {
 	allTenants,
 	canRollupTotals,
 	columnAlias,
+	decodeKey,
+	dimensionOf,
 	filterNode,
 	isOnePass,
 	isUnsatisfiable,
 	maxPossibleGroups,
+	measureOf,
 	moneyLeafMeasures,
 	normalizeQuery,
 	planComparison,
@@ -803,9 +807,9 @@ export type AnalyticsOptions<
 	deduplicateInFlight?: boolean | undefined
 	/**
 	 * Optional TTL in milliseconds for caching open-dimension label-to-key lookups across
-	 * requests in a bounded in-memory LRU cache (max 1,000 entries, scoped per tenant and
-	 * `rowScope`). Eliminates repeat pre-flight lookup queries when changing date ranges while
-	 * keeping a dimension filter active.
+	 * requests in a bounded in-memory cache (max 1,000 entries, the oldest evicted first;
+	 * scoped per tenant, timezone and `rowScope`). Eliminates repeat pre-flight lookup queries
+	 * when changing date ranges while keeping a dimension filter active.
 	 */
 	lookupCacheTtlMs?: number | undefined
 	/**
@@ -1327,25 +1331,37 @@ type ResolvedCurrencyScope =
 			readonly raw: CurrencyScope
 	  }
 
-/** A parsed, authorized query with everything the hooks decide resolved. */
-type Prepared = {
+/** A parsed, authorized call on one dataset, with everything the hooks decide resolved. */
+type Scoped = {
 	dataset: AnyDataset
-	/** Materialized rollup dataset when routed to a rollup, otherwise identical to `dataset`. */
-	effectiveDataset: AnyDataset
 	query: NormalizedQuery
 	tenant: Tenant
 	timezone: string
 	/** Null for all time. */
 	period: ResolvedPeriod | null
-	previous: ResolvedPeriod | null
 	rowScope: ExprNode | null
-	/** Row scope rewritten onto `effectiveDataset` when routed to a rollup. */
-	effectiveRowScope: ExprNode | null
 	rowScopeKey: string | null
 	currencyScope: ResolvedCurrencyScope | null
+	now: Date
+}
+
+/** A prepared query. */
+type Prepared = Scoped & {
+	/** Materialized rollup dataset when routed to a rollup, otherwise identical to `dataset`. */
+	effectiveDataset: AnyDataset
+	previous: ResolvedPeriod | null
+	/** Row scope rewritten onto `effectiveDataset` when routed to a rollup. */
+	effectiveRowScope: ExprNode | null
 	currencyScopeKey: string | null
 	rollupKey: string | null
-	now: Date
+}
+
+/** A prepared rows call: its page, as `planRows` takes it. */
+type PreparedRows = Scoped & {
+	plan: PlanRowsOptions
+	page: number
+	includeTotal: boolean
+	hasMoneyColumn: boolean
 }
 
 export function createAnalytics<
@@ -1363,8 +1379,7 @@ export function createAnalytics<
 	const datasets: readonly AnyDataset[] = options.datasets
 	const sourceNames = Object.keys(options.sources)
 	const byKey = new Map<string, AnyDataset>()
-	const sourceOf = new Map<string, AnalyticsSource>()
-	const sourceNameOf = new Map<string, string>()
+	const sourceOf = new Map<string, { name: string; source: AnalyticsSource }>()
 	const restrictedOf = new Map<string, RestrictedField[]>()
 	/** A hash of each definition, so a deploy that changes a measure misses the cache. */
 	const fingerprints = new Map<string, Promise<string>>()
@@ -1374,14 +1389,9 @@ export function createAnalytics<
 			throw new Error(`Two datasets use the key ${dataset.key}`)
 		byKey.set(dataset.key, dataset)
 
-		const { name: sourceName, source } = resolveSource(
-			dataset,
-			options.sources,
-			sourceNames
-		)
-		sourceOf.set(dataset.key, source)
-		sourceNameOf.set(dataset.key, sourceName)
-		const compiled = compileEverything(dataset, source.dialect)
+		const resolved = resolveSource(dataset, options.sources, sourceNames)
+		sourceOf.set(dataset.key, resolved)
+		const compiled = compileEverything(dataset, resolved.source.dialect)
 		if (options.cache) {
 			fingerprints.set(
 				dataset.key,
@@ -1407,14 +1417,8 @@ export function createAnalytics<
 		}
 	}
 
-	if (options.minorUnits) {
-		for (const [code, digits] of Object.entries(options.minorUnits)) {
-			if (!Number.isInteger(digits) || digits < 0) {
-				throw new Error(
-					`minorUnits override for ${code} must be a non-negative integer, not ${digits}`
-				)
-			}
-		}
+	for (const [code, digits] of Object.entries(options.minorUnits ?? {})) {
+		checkInteger(digits, 0, `minorUnits override for ${code}`)
 	}
 
 	const resolvers = (options.resolvers ?? {}) as Record<
@@ -1453,36 +1457,31 @@ export function createAnalytics<
 	const querySchemas = new Map<string, z.ZodType>()
 	const resultSchemas = new Map<string, z.ZodType>()
 	const maxLimit = options.maxLimit ?? MAX_LIMIT
-	const maxMeasures = options.maxMeasures ?? MAX_MEASURES
-	if (!Number.isInteger(maxMeasures) || maxMeasures < 1) {
-		throw new Error(
-			`maxMeasures must be a positive integer, not ${maxMeasures}`
-		)
-	}
-	const maxGroupBy = options.maxGroupBy ?? MAX_GROUP_BY
-	if (!Number.isInteger(maxGroupBy) || maxGroupBy < 0) {
-		throw new Error(
-			`maxGroupBy must be a non-negative integer, not ${maxGroupBy}`
-		)
-	}
-	const maxPeriodDays = options.maxPeriodDays ?? MAX_PERIOD_DAYS
-	if (!Number.isInteger(maxPeriodDays) || maxPeriodDays < 1) {
-		throw new Error(
-			`maxPeriodDays must be a positive integer, not ${maxPeriodDays}`
-		)
-	}
-	const maxRowsPageSize = options.maxRowsPageSize ?? 500
-	if (!Number.isInteger(maxRowsPageSize) || maxRowsPageSize < 1) {
-		throw new Error(
-			`maxRowsPageSize must be a positive integer, not ${maxRowsPageSize}`
-		)
-	}
-	const maxRowsOffset = options.maxRowsOffset ?? 50_000
-	if (!Number.isInteger(maxRowsOffset) || maxRowsOffset < 0) {
-		throw new Error(
-			`maxRowsOffset must be a non-negative integer, not ${maxRowsOffset}`
-		)
-	}
+	const maxMeasures = checkInteger(
+		options.maxMeasures ?? MAX_MEASURES,
+		1,
+		'maxMeasures'
+	)
+	const maxGroupBy = checkInteger(
+		options.maxGroupBy ?? MAX_GROUP_BY,
+		0,
+		'maxGroupBy'
+	)
+	const maxPeriodDays = checkInteger(
+		options.maxPeriodDays ?? MAX_PERIOD_DAYS,
+		1,
+		'maxPeriodDays'
+	)
+	const maxRowsPageSize = checkInteger(
+		options.maxRowsPageSize ?? 500,
+		1,
+		'maxRowsPageSize'
+	)
+	const maxRowsOffset = checkInteger(
+		options.maxRowsOffset ?? 50_000,
+		0,
+		'maxRowsOffset'
+	)
 	const parsePeriodSchema = buildPeriodSchema(maxPeriodDays)
 	// What `query` parses: every dataset, the app-only fields, and the app's caps.
 	const parseSchema = buildQuerySchema(datasets, {
@@ -1501,21 +1500,11 @@ export function createAnalytics<
 	const inFlight = new Map<string, Shared<ShapedResult>>()
 	const deduplicateInFlight = options.deduplicateInFlight ?? true
 	const commentTags = options.commentTags ?? false
-	const lookupCacheTtlMs =
+	const lookupCache: LookupTtlConfig | undefined =
 		options.lookupCacheTtlMs !== undefined && options.lookupCacheTtlMs > 0
-			? options.lookupCacheTtlMs
-			: 0
-	const lookupTtlStore = new Map<
-		string,
-		{ rows: readonly Row[]; expiresAt: number }
-	>()
-	const MAX_LOOKUP_CACHE = 1000
-	const cacheGetMany = options.cache?.getMany
-		? (
-				keys: readonly string[],
-				entries: readonly CacheEntry<Ctx, DS[number]['key']>[]
-			) => options.cache?.getMany?.(keys, entries) ?? []
-		: null
+			? { store: new Map(), ttlMs: options.lookupCacheTtlMs, maxEntries: 1000 }
+			: undefined
+	const cacheGetMany = options.cache?.getMany?.bind(options.cache) ?? null
 	/** The batches this instance made: a statement is only shared between its own queries. */
 	const batches = new WeakSet<object>()
 	const batchOf = (batch: QueryBatch | undefined) => {
@@ -1526,17 +1515,9 @@ export function createAnalytics<
 
 	/** A statement of `dataset` in its source's SQL, with the partition bounds its period implies. */
 	const compileFor = (dataset: AnyDataset, statement: SelectStatement) =>
-		sourceFor(dataset).dialect.compile(withPartitionBounds(dataset, statement))
-
-	const reportStatement = (
-		event: AnalyticsStatementEvent<DS[number]['key']>
-	) => {
-		try {
-			Promise.resolve(options.onStatement?.(event)).catch(() => {})
-		} catch {
-			// Like onQuery: watching a statement must never fail it.
-		}
-	}
+		sourceFor(dataset).source.dialect.compile(
+			withPartitionBounds(dataset, statement)
+		)
 
 	/** Runs one statement of `dataset` within its source's concurrency, unless `signal` has aborted. */
 	const execute = async (
@@ -1547,7 +1528,7 @@ export function createAnalytics<
 		batch?: object,
 		bypassCache?: boolean
 	) => {
-		const source = sourceFor(dataset)
+		const { name, source } = sourceFor(dataset)
 		const compiled = compileFor(dataset, statement)
 		signal?.throwIfAborted()
 		const release = await limiters.get(source)?.(signal)
@@ -1560,13 +1541,14 @@ export function createAnalytics<
 			)
 		) => {
 			if (!options.onStatement) return
-			reportStatement({
+			const event: AnalyticsStatementEvent<DS[number]['key']> = {
 				dataset: dataset.key,
-				source: sourceNameOf.get(dataset.key) ?? 'default',
+				source: name,
 				durationMs: Math.round(performance.now() - startedAt),
 				...(stats && { stats }),
 				...outcome
-			})
+			}
+			quietly(() => options.onStatement?.(event))
 		}
 		try {
 			signal?.throwIfAborted()
@@ -1590,24 +1572,40 @@ export function createAnalytics<
 		}
 	}
 
+	/** `. Did you mean "orders"?` for a dataset key that is not there. */
+	const unknownDatasetHint = (key: unknown) =>
+		// With `authorize`, the closest key may be one the caller is not allowed to know of.
+		!options.authorize && typeof key === 'string' && !byKey.has(key)
+			? didYouMeanSuffix(key, byKey.keys())
+			: ''
+
 	const datasetOf = (key: string): AnyDataset => {
 		const dataset = byKey.get(key)
 		if (!dataset) {
-			const hint = options.authorize ? '' : didYouMeanSuffix(key, byKey.keys())
 			throw new AnalyticsError(
 				'invalid_query',
-				`Unknown dataset ${key}${hint}`,
+				`Unknown dataset ${key}${unknownDatasetHint(key)}`,
 				[]
 			)
 		}
 		return dataset
 	}
 
-	const sourceFor = (dataset: AnyDataset) => {
-		const source = sourceOf.get(dataset.key)
-		if (!source) throw new Error(`No source for ${dataset.key}`)
-		return source
+	/** What `input` names as its dataset, if anything. */
+	const datasetKeyIn = (input: unknown): unknown =>
+		typeof input === 'object' && input !== null && 'dataset' in input
+			? input.dataset
+			: undefined
+
+	/** The dataset an event reports: the one `input` names, when there is one. */
+	const knownDatasetKey = (input: unknown) => {
+		const key = datasetKeyIn(input)
+		return typeof key === 'string' && byKey.has(key) ? key : null
 	}
+
+	/** Its source and the source's name, as resolved at startup for its key. */
+	const sourceFor = (dataset: AnyDataset) =>
+		sourceOf.get(dataset.key) as { name: string; source: AnalyticsSource }
 
 	/** One schema per set of datasets (or views of them without some fields). */
 	const schemaFor = (selected: readonly AnyDataset[]) => {
@@ -1700,6 +1698,91 @@ export function createAnalytics<
 		return tenant
 	}
 
+	/** `compute()`, asked once per context and key within `batch`. */
+	const once = <T>(
+		batch: BatchPlanner | undefined,
+		ctx: Ctx,
+		key: string,
+		compute: () => Promise<T>
+	): Promise<T> => (batch ? batch.memo(ctx, key, compute) : compute())
+
+	/** What the hooks decide for a call on `dataset`: timezone, row scope and currency. */
+	const resolveHooks = (
+		dataset: AnyDataset,
+		ctx: Ctx,
+		batch: BatchPlanner | undefined,
+		withCurrency: boolean
+	) =>
+		Promise.all([
+			once(batch, ctx, 'tz', () => timezoneOf(ctx)),
+			once(batch, ctx, `scope:${dataset.key}`, () =>
+				resolveRowScope(dataset, ctx)
+			),
+			withCurrency
+				? once(batch, ctx, 'currency', () => resolveCurrencyScope(ctx))
+				: null
+		])
+
+	/** The caller's tenant scope, if it may query `dataset` at all. */
+	const tenantFor = (dataset: AnyDataset, ctx: Ctx): Tenant => {
+		const tenant = scopeOf(ctx)
+		// Never drop a narrower scope: rows without a tenant are only for every-tenant callers.
+		if (!dataset.tenantColumn && tenant !== allTenants) {
+			throw new AnalyticsError(
+				'forbidden',
+				`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
+			)
+		}
+		return tenant
+	}
+
+	/**
+	 * Refuses `ctx` the dataset unless `authorize` allows it, then any of the marked fields
+	 * `fieldsOf` picks (only those a call names: the hook may be a database lookup). `fieldsOf`
+	 * runs once the dataset is allowed, so its validation never tells a caller about a dataset
+	 * they may not query. In a batch, each hook answers once per context.
+	 */
+	const authorizeUse = async (
+		dataset: AnyDataset,
+		ctx: Ctx,
+		fieldsOf: (restricted: readonly RestrictedField[]) => RestrictedField[],
+		batch?: BatchPlanner
+	) => {
+		const authorize = options.authorize
+		if (authorize) {
+			const ok = await once(batch, ctx, `auth:${dataset.key}`, async () =>
+				Boolean(await authorize(dataset, ctx))
+			)
+			if (!ok) {
+				throw new AnalyticsError(
+					'forbidden',
+					`Not allowed to query ${dataset.key}`
+				)
+			}
+		}
+
+		const marked = fieldsOf(restrictedOf.get(dataset.key) ?? [])
+		if (marked.length === 0) return
+		const denied = await Promise.all(
+			marked.map((field) =>
+				once(
+					batch,
+					ctx,
+					`field:${dataset.key}:${field.kind}:${field.key}`,
+					async () => (await deniedFields(dataset, ctx, [field])).length > 0
+				)
+			)
+		)
+		const refused = marked.filter((_, index) => denied[index])
+		if (refused.length > 0) {
+			const names = refused.map((field) => `${field.kind} ${field.key}`)
+			throw new AnalyticsError(
+				'forbidden',
+				`Not allowed to use ${names.join(', ')} of ${dataset.key}`
+			)
+		}
+	}
+
 	const resolveIn = (
 		input: PeriodInput,
 		timezone: string,
@@ -1727,7 +1810,6 @@ export function createAnalytics<
 		return resolveIn(parsed.data, await timezoneOf(ctx), now())
 	}
 
-	/** Parse, authorize, and resolve everything that comes from hooks. */
 	const timezoneOf = async (ctx: Ctx) => {
 		const timezone = (await options.timezone?.(ctx)) || 'UTC'
 		if (!isValidTimezone(timezone)) {
@@ -1742,14 +1824,10 @@ export function createAnalytics<
 	const resolveRowScope = async (
 		dataset: AnyDataset,
 		ctx: Ctx
-	): Promise<{
-		expr: Expr<'boolean'> | null
-		node: ExprNode | null
-		key: string | null
-	}> => {
-		if (!options.rowScope) return { expr: null, node: null, key: null }
+	): Promise<{ where: Expr<'boolean'> | null; cacheKey: string | null }> => {
+		if (!options.rowScope) return { where: null, cacheKey: null }
 		const raw: unknown = await options.rowScope(dataset, ctx)
-		if (raw === allRows) return { expr: null, node: null, key: null }
+		if (raw === allRows) return { where: null, cacheKey: null }
 		const where =
 			raw instanceof Expr
 				? raw
@@ -1770,10 +1848,8 @@ export function createAnalytics<
 				? undefined
 				: (raw as { cacheKey?: string | undefined }).cacheKey
 		validateExprColumns(where.node, dataset.from, `rowScope for ${dataset.key}`)
-		if (explicitKey !== undefined) {
-			return { expr: where, node: where.node, key: explicitKey }
-		}
-		const compiled = sourceFor(dataset).dialect.compile({
+		if (explicitKey !== undefined) return { where, cacheKey: explicitKey }
+		const compiled = sourceFor(dataset).source.dialect.compile({
 			from: dataset.from,
 			virtualJoins: [],
 			where: [where.node],
@@ -1784,9 +1860,8 @@ export function createAnalytics<
 			now: EPOCH_NOW
 		})
 		return {
-			expr: where,
-			node: where.node,
-			key: stableJson({ text: compiled.text, values: compiled.values })
+			where,
+			cacheKey: stableJson({ text: compiled.text, values: compiled.values })
 		}
 	}
 
@@ -1849,6 +1924,7 @@ export function createAnalytics<
 		)
 	}
 
+	/** Parse, authorize, and resolve everything that comes from hooks. */
 	const prepare = async (
 		input: unknown,
 		ctx: Ctx,
@@ -1859,87 +1935,34 @@ export function createAnalytics<
 		if (!parsed.success) {
 			throw new AnalyticsError(
 				'invalid_query',
-				`Invalid analytics query: ${z.prettifyError(parsed.error)}${unknownDatasetHint(input)}`,
+				`Invalid analytics query: ${z.prettifyError(parsed.error)}${unknownDatasetHint(datasetKeyIn(input))}`,
 				parsed.error.issues
 			)
 		}
 
 		const parsedQuery = parsed.data as ParsedQuery
 		const dataset = datasetOf(parsedQuery.dataset)
-		if (options.authorize) {
-			const authorize = options.authorize
-			const ok = batch
-				? await batch.memo(ctx, `auth:${dataset.key}`, async () =>
-						Boolean(await authorize(dataset, ctx))
-					)
-				: await authorize(dataset, ctx)
-			if (!ok) {
-				throw new AnalyticsError(
-					'forbidden',
-					`Not allowed to query ${dataset.key}`
-				)
-			}
-		}
-
-		const restricted = restrictedOf.get(dataset.key)
-		if (restricted && restricted.length > 0) {
-			// Sorting names only asked measures and grouped dimensions, so these cover it.
-			const dimensionsUsed = [
-				...(parsedQuery.groupBy ?? []),
-				...(parsedQuery.filters ?? []).map((filter) => filter.dimension)
-			]
-			// Only the marked fields the query names: the hook may be a database lookup.
-			const marked = restricted.filter((field) =>
-				field.kind === 'measure'
-					? parsedQuery.measures.includes(field.key)
-					: field.kind === 'dimension'
-						? dimensionsUsed.includes(field.key)
-						: false
-			)
-			const refused = batch
-				? (
-						await Promise.all(
-							marked.map(async (field) => {
-								const denied = await batch.memo(
-									ctx,
-									`field:${dataset.key}:${field.kind}:${field.key}`,
-									async () =>
-										(await deniedFields(dataset, ctx, [field])).length > 0
-								)
-								return denied ? field : null
-							})
-						)
-					).filter((field): field is RestrictedField => field !== null)
-				: await deniedFields(dataset, ctx, marked)
-			if (refused.length > 0) {
-				const names = refused.map((field) => `${field.kind} ${field.key}`)
-				throw new AnalyticsError(
-					'forbidden',
-					`Not allowed to use ${names.join(', ')} of ${dataset.key}`
-				)
-			}
-		}
-
-		const tenant = scopeOf(ctx)
-		// Never drop a narrower scope: rows without a tenant are only for every-tenant callers.
-		if (!dataset.tenantColumn && tenant !== allTenants) {
-			throw new AnalyticsError(
-				'forbidden',
-				`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
-			)
-		}
-
-		const [timezone, scope, currencyScope] = await Promise.all([
-			batch ? batch.memo(ctx, 'tz', () => timezoneOf(ctx)) : timezoneOf(ctx),
+		// Sorting names only asked measures and grouped dimensions, so these cover it.
+		const dimensionsUsed = [
+			...(parsedQuery.groupBy ?? []),
+			...(parsedQuery.filters ?? []).map((filter) => filter.dimension)
+		]
+		await authorizeUse(
+			dataset,
+			ctx,
+			(restricted) =>
+				restricted.filter((field) =>
+					field.kind === 'measure'
+						? parsedQuery.measures.includes(field.key)
+						: field.kind === 'dimension' && dimensionsUsed.includes(field.key)
+				),
 			batch
-				? batch.memo(ctx, `scope:${dataset.key}`, () =>
-						resolveRowScope(dataset, ctx)
-					)
-				: resolveRowScope(dataset, ctx),
-			batch
-				? batch.memo(ctx, 'currency', () => resolveCurrencyScope(ctx))
-				: resolveCurrencyScope(ctx)
-		])
+		)
+		const tenant = tenantFor(dataset, ctx)
+
+		const [timezone, { where, cacheKey: rowScopeKey }, currencyScope] =
+			await resolveHooks(dataset, ctx, batch, true)
+		const rowScope = where?.node ?? null
 		const query = normalizeQuery(dataset, parsedQuery)
 		const moneyLeaves = moneyLeafMeasures(dataset, query.measures)
 		const firstMoneyMeasure =
@@ -1974,17 +1997,8 @@ export function createAnalytics<
 		const at = now()
 		const period = resolveIn(query.period, timezone, at)
 		// The schema refuses compare / compareToPrevious with an all-time period.
-		let previous: ResolvedPeriod | null = null
-		if (query.compare && period) {
-			try {
-				previous = comparisonPeriod(period, query.compare)
-			} catch (error) {
-				if (error instanceof PeriodError) {
-					throw new AnalyticsError('invalid_period', error.message)
-				}
-				throw error
-			}
-		}
+		const previous =
+			query.compare && period ? comparisonPeriod(period, query.compare) : null
 
 		const selectedRollup =
 			useRollups && dataset.rollups && dataset.rollups.length > 0
@@ -1996,7 +2010,7 @@ export function createAnalytics<
 						timezone,
 						tenant,
 						now: at,
-						rowScope: scope.node,
+						rowScope,
 						singleCurrencyFromCtx: currencyScope?.kind === 'single'
 					})
 				: null
@@ -2009,9 +2023,9 @@ export function createAnalytics<
 			timezone,
 			period,
 			previous,
-			rowScope: scope.node,
-			effectiveRowScope: selectedRollup ? selectedRollup.rowScope : scope.node,
-			rowScopeKey: scope.key,
+			rowScope,
+			effectiveRowScope: selectedRollup ? selectedRollup.rowScope : rowScope,
+			rowScopeKey,
 			currencyScope,
 			currencyScopeKey,
 			rollupKey: selectedRollup?.rollup.key ?? null,
@@ -2031,28 +2045,18 @@ export function createAnalytics<
 		metric: string | undefined,
 		bypassCache: boolean
 	): Promise<ShapedResult> => {
-		const {
-			dataset,
-			effectiveDataset,
-			query,
-			tenant,
-			timezone,
-			period,
-			previous,
-			rowScope,
-			effectiveRowScope,
-			rowScopeKey,
-			now
-		} = prepared
-		const source = sourceFor(dataset)
-		const { dialect } = source
+		const { dataset, effectiveDataset, query, tenant, timezone } = prepared
+		const { period, previous } = prepared
+		const { dialect } = sourceFor(dataset).source
 		const executionBatch: object = batch ?? {}
-		const runWithSignal = (
-			statement: SelectStatement,
-			sig: AbortSignal | undefined
-		) => execute(dataset, statement, sig, tenant, executionBatch, bypassCache)
+		const runOn =
+			(target: AnyDataset) =>
+			(statement: SelectStatement, sig: AbortSignal | undefined) =>
+				execute(target, statement, sig, tenant, executionBatch, bypassCache)
+		// The query's statements read `effectiveDataset`; label lookups read the dataset itself.
+		const runStatement = runOn(effectiveDataset)
 		const run = (statement: SelectStatement) =>
-			runWithSignal(
+			runStatement(
 				withComment(statement, commentTags, dataset.key, [metric]),
 				signal
 			)
@@ -2060,413 +2064,51 @@ export function createAnalytics<
 		const open = openFilters(dataset, query)
 		const resolvedValues =
 			open.length > 0
-				? await resolveOpenValues(
-						dataset,
-						open,
-						tenant,
-						now,
-						timezone,
-						rowScope,
-						rowScopeKey,
-						runWithSignal,
+				? await resolveOpenValues(prepared, open, runOn(dataset), {
 						signal,
 						batch,
 						dialect,
-						lookupCacheTtlMs > 0 && !bypassCache
-							? {
-									store: lookupTtlStore,
-									ttlMs: lookupCacheTtlMs,
-									maxEntries: MAX_LOOKUP_CACHE
-								}
-							: undefined
-					)
+						ttlCache: bypassCache ? undefined : lookupCache
+					})
 				: new Map<string, (string | number)[]>()
 		const filters = resolvedFilters(query, resolvedValues)
-		const planContext: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now,
-			resolvedValues,
-			rowScope: effectiveRowScope
-		}
-		const grouped = query.groupBy.length > 0
-		const emptyCurrent = isUnsatisfiable(
-			effectiveDataset,
-			query,
-			planContext,
-			period
-		)
-		const emptyPrevious = previous
-			? isUnsatisfiable(effectiveDataset, query, planContext, previous)
-			: false
-		const range = ({ from, to }: ResolvedPeriod) => ({ from, to, timezone })
-
-		if (query.groupingSets !== null) {
-			const sets = query.groupingSets
-			const hasResolved = query.measures.some(
-				(key) =>
-					(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
-			)
-			const includeTotals = query.totals || hasResolved
-
-			const runGroupingPeriod = async (
-				target: ResolvedPeriod | null,
-				isEmpty: boolean
-			) => {
-				const targetContext: PlanContext = { ...planContext, period: target }
-				const perSetRaw: (readonly Row[])[] = []
-				let rawTotals: Row | undefined
-
-				if (isEmpty) {
-					for (const dims of sets) {
-						perSetRaw.push(dims.length === 0 ? [{}] : [])
-					}
-					rawTotals = includeTotals ? {} : undefined
-				} else {
-					const planned = planExplicitGroupingSets(
-						effectiveDataset,
-						query,
-						targetContext,
-						dialect,
-						includeTotals
-					)
-					if (planned.mode === 'native') {
-						const raw = await run(planned.planned.statement)
-						if (planned.planned.setGids[0] === -1) {
-							const fallback = raw.length > 0 ? raw : [{}]
-							for (let i = 0; i < sets.length; i++) perSetRaw.push(fallback)
-							rawTotals = includeTotals ? (raw[0] ?? {}) : undefined
-						} else {
-							const byGid = new Map<number, Row[]>()
-							for (let i = 0; i < raw.length; i++) {
-								const row = raw[i]
-								if (!row) continue
-								const gid = dialect.decodeNumber(row[GROUPING_MASK_ALIAS])
-								if (gid === null) continue
-								let list = byGid.get(gid)
-								if (!list) {
-									list = []
-									byGid.set(gid, list)
-								}
-								list.push(row)
-							}
-							for (let i = 0; i < sets.length; i++) {
-								const gid = planned.planned.setGids[i] as number
-								const dims = sets[i] as string[]
-								perSetRaw.push(
-									byGid.get(gid) ?? (dims.length === 0 ? [{}] : [])
-								)
-							}
-							rawTotals =
-								planned.planned.totalsGid !== null
-									? (byGid.get(planned.planned.totalsGid)?.[0] ?? {})
-									: undefined
-						}
-					} else {
-						const entries = [...planned.statements.entries()]
-						const results = await Promise.all(
-							entries.map(([, stmt]) => run(stmt))
-						)
-						const byKey = new Map<string, readonly Row[]>()
-						for (let i = 0; i < entries.length; i++) {
-							const key = entries[i]?.[0]
-							if (key !== undefined) byKey.set(key, results[i] ?? [])
-						}
-						for (let i = 0; i < sets.length; i++) {
-							const key = planned.setKeys[i] as string
-							const dims = sets[i] as string[]
-							const found = byKey.get(key) ?? []
-							perSetRaw.push(
-								found.length === 0 && dims.length === 0 ? [{}] : found
-							)
-						}
-						rawTotals =
-							planned.totalsKey !== null
-								? (byKey.get(planned.totalsKey)?.[0] ?? {})
-								: undefined
-					}
-				}
-
-				const totalsOf = rawTotals ?? {}
-				const totals = shapeMeasures(dataset, query.measures, totalsOf, dialect)
-				const resolvedTotalsDone = new Set<string>()
-				let anyTruncated = false
-				const shapedSets: GroupingSetResult<Row, string[]>[] = []
-
-				for (let i = 0; i < sets.length; i++) {
-					const dims = sets[i] as string[]
-					const setQuery = setQueryFor(dataset, query, dims)
-					const rawForSet = perSetRaw[i] ?? []
-					const sortedRaw =
-						dims.length > 0
-							? sortRawRows(dataset, setQuery, [...rawForSet], dialect)
-							: rawForSet
-					const {
-						rows: setRows,
-						kept: setKept,
-						truncated: setTruncated
-					} = shapeRows(dataset, setQuery, sortedRaw, dialect)
-					if (setTruncated) anyTruncated = true
-
-					for (const key of query.measures) {
-						const entry: AnyMeasure | undefined = dataset.measures[key]
-						if (entry?.kind !== 'resolved') continue
-
-						const used = (raw: Row) =>
-							shapeMeasures(dataset, entry.uses, raw, dialect)
-						const resolver = resolvers[dataset.key]?.[key]
-						if (!resolver)
-							throw new Error(`No resolver for ${dataset.key}.${key}`)
-
-						const output = await resolver({
-							rows: setKept.map((raw, index) => ({
-								dimensions: Object.fromEntries(
-									dims.map((group) => [group, setRows[index]?.[group]])
-								),
-								values: used(raw)
-							})),
-							totals: used(totalsOf),
-							groupBy: dims,
-							filters,
-							period: target ? range(target) : { all: true, timezone },
-							tenant,
-							ctx
-						})
-						if (output.rows.length !== setRows.length) {
-							throw new Error(
-								`The resolver for ${dataset.key}.${key} returned ${output.rows.length} values for ${setRows.length} rows`
-							)
-						}
-
-						const value = (raw: number | null | undefined) => {
-							const finite =
-								typeof raw === 'number' && Number.isFinite(raw) ? raw : null
-							return entry.result === 'count' ? (finite ?? 0) : finite
-						}
-						setRows.forEach((row, index) => {
-							row[key] = value(output.rows[index])
-						})
-						if (!resolvedTotalsDone.has(key)) {
-							resolvedTotalsDone.add(key)
-							totals[key] = value(output.totals)
-						}
-					}
-
-					shapedSets.push({ groupBy: [...dims], rows: setRows })
-				}
-
-				const matchIdx = sets.findIndex(
-					(dims) =>
-						dims.length === query.groupBy.length &&
-						query.groupBy.every((d) => dims.includes(d))
-				)
-				const rows = matchIdx >= 0 ? (shapedSets[matchIdx]?.rows ?? []) : []
-
-				return {
-					rows,
-					...(query.totals && { totals }),
-					groupingSets: shapedSets,
-					truncated: anyTruncated,
-					rawPerSet: perSetRaw,
-					rawTotals
-				}
-			}
-
-			const [current, before] = await Promise.all([
-				runGroupingPeriod(period, emptyCurrent),
-				previous && runGroupingPeriod(previous, emptyPrevious)
-			])
-
-			const notes = resultNotes(dataset, query)
-			const allCurrentRaw = current.rawPerSet.flatMap((rows, idx) =>
-				(sets[idx]?.length ?? 0) > 0 ? rows : []
-			)
-			const allPreviousRaw = before
-				? before.rawPerSet.flatMap((rows, idx) =>
-						(sets[idx]?.length ?? 0) > 0 ? rows : []
-					)
-				: null
-			const hasGroupedSet = sets.some((dims) => dims.length > 0)
-			const fields = verifyMoneyAndBuildFields({
-				dataset,
-				query,
-				currencyScope: prepared.currencyScope,
-				minorUnitsOverrides: options.minorUnits,
-				grouped: hasGroupedSet,
-				currentRows: hasGroupedSet
-					? allCurrentRaw
-					: (current.rawPerSet[0] ?? []),
-				previousRows: before
-					? hasGroupedSet
-						? allPreviousRaw
-						: (before.rawPerSet[0] ?? [])
-					: null,
-				currentTotalsRaw: hasGroupedSet ? current.rawTotals : undefined,
-				previousTotalsRaw:
-					before && hasGroupedSet ? before.rawTotals : undefined,
-				currentTotalsShaped: current.totals,
-				previousTotalsShaped: before?.totals,
-				notes
-			})
-
-			return {
-				period: period ? range(period) : { all: true, timezone },
-				rows: current.rows,
-				...(current.totals && { totals: current.totals }),
-				groupingSets: current.groupingSets,
-				...(before &&
-					previous && {
-						previous: {
-							period: range(previous),
-							rows: before.rows,
-							...(before.totals && { totals: before.totals }),
-							groupingSets: before.groupingSets
-						}
-					}),
-				notes,
-				truncated: current.truncated,
-				fields
-			}
-		}
-
-		const plan = queryStatements(
+		const plan = planPrepared(
 			prepared,
 			filters,
-			planContext,
+			planContextOf(prepared, resolvedValues),
 			dialect,
 			metric,
 			commentTags
 		)
 
-		const executeRequest = (req: BatchRequest): Promise<readonly Row[]> =>
-			batch ? batch.submit(req) : run(req.alone())
-
-		const runPlanned = (
-			slot: PlannedSlot | null,
-			skipEmpty: boolean
-		): Promise<readonly Row[]> | null => {
-			if (!slot) return null
-			if (skipEmpty) return Promise.resolve(slot.grouped ? [] : [{}])
-			return executeRequest(
-				slot.toBatchRequest({ execute: runWithSignal, signal })
-			)
-		}
-
-		let currentRows: readonly Row[] = []
-		let previousRows: readonly Row[] = []
-		let totalsRow: Row | undefined
-		let previousTotalsRow: Row | undefined
-
-		if (plan.rowsComparison) {
-			const skipBoth = emptyCurrent && emptyPrevious
-			const [compRows, totalsCurrRes, totalsPrevRes] = await Promise.all([
-				skipBoth
-					? Promise.resolve<readonly Row[]>([])
-					: executeRequest(
-							plan.rowsComparison.toBatchRequest({
-								execute: runWithSignal,
-								signal
-							})
-						),
-				runPlanned(
-					plan.totalsCurrent,
-					plan.combinedComparison ? skipBoth : emptyCurrent
-				),
-				runPlanned(plan.totalsPrevious, emptyPrevious)
-			])
-			const split = splitGroupedComparisonRows(
-				dataset,
-				query,
-				compRows,
-				dialect
-			)
-			currentRows = emptyCurrent ? [] : split.currentRows
-			previousRows = emptyPrevious ? [] : split.previousRows
-			totalsRow = plan.rollupCurrent
-				? rollupRawTotals(dataset, query.measures, currentRows, dialect)
-				: totalsCurrRes?.[0]
-			previousTotalsRow = plan.rollupPrevious
-				? rollupRawTotals(dataset, query.measures, previousRows, dialect)
-				: plan.combinedComparison
-					? totalsRow && previousRow(totalsRow)
-					: totalsPrevRes?.[0]
-		} else {
-			const skipTotalsCurrent = plan.combinedComparison
-				? emptyCurrent && emptyPrevious
-				: emptyCurrent
-			const [
-				rowsCurrentRes,
-				rowsPreviousRes,
-				totalsCurrentRes,
-				totalsPreviousRes
-			] = await Promise.all([
-				runPlanned(plan.rowsCurrent, emptyCurrent),
-				runPlanned(plan.rowsPrevious, emptyPrevious),
-				runPlanned(plan.totalsCurrent, skipTotalsCurrent),
-				runPlanned(plan.totalsPrevious, emptyPrevious)
-			])
-			currentRows = (grouped ? rowsCurrentRes : totalsCurrentRes) ?? []
-			// Adjacent ungrouped comparisons read both periods in one statement; YoY reads two.
-			previousRows = grouped
-				? (rowsPreviousRes ?? [])
-				: plan.combinedComparison
-					? emptyPrevious
-						? [{}]
-						: currentRows.map(previousRow)
-					: (totalsPreviousRes ?? [])
-			if (!grouped && emptyCurrent && plan.combinedComparison) {
-				currentRows = [{}]
-			}
-			totalsRow = grouped
-				? plan.rollupCurrent
-					? rollupRawTotals(dataset, query.measures, currentRows, dialect)
-					: totalsCurrentRes?.[0]
-				: undefined
-			previousTotalsRow = grouped
-				? plan.rollupPrevious
-					? rollupRawTotals(dataset, query.measures, previousRows, dialect)
-					: plan.combinedComparison
-						? totalsRow && previousRow(totalsRow)
-						: totalsPreviousRes?.[0]
-				: undefined
-		}
-
-		const shapePeriod = async (
+		/** Fills each resolved measure into `rows`, shaped from `kept`, and into `totals` if given. */
+		const resolveMeasures = async (
 			target: ResolvedPeriod | null,
-			rawRows: readonly Row[],
-			rawTotals: Row | undefined
+			groupBy: readonly string[],
+			kept: readonly Row[],
+			rows: Row[],
+			rawTotals: Row,
+			totals: Row | undefined
 		) => {
-			const { rows, kept, truncated } = shapeRows(
-				dataset,
-				query,
-				rawRows,
-				dialect
-			)
-			// Without a totals statement, a grouped query's totals stay empty (and unreturned).
-			const totalsOf = rawTotals ?? (grouped ? {} : (rawRows[0] ?? {}))
-			const totals = shapeMeasures(dataset, query.measures, totalsOf, dialect)
-
 			for (const key of query.measures) {
 				const entry: AnyMeasure | undefined = dataset.measures[key]
 				if (entry?.kind !== 'resolved') continue
 
 				const used = (raw: Row) =>
 					shapeMeasures(dataset, entry.uses, raw, dialect)
-				const resolver = resolvers[dataset.key]?.[key]
-				if (!resolver) throw new Error(`No resolver for ${dataset.key}.${key}`)
-
+				// createAnalytics refuses a resolved measure without a resolver.
+				const resolver = resolvers[dataset.key]?.[key] as AnyResolver
 				const output = await resolver({
 					rows: kept.map((raw, index) => ({
 						dimensions: Object.fromEntries(
-							query.groupBy.map((group) => [group, rows[index]?.[group]])
+							groupBy.map((group) => [group, rows[index]?.[group]])
 						),
 						values: used(raw)
 					})),
-					totals: used(totalsOf),
-					groupBy: query.groupBy,
+					totals: used(rawTotals),
+					groupBy,
 					filters,
-					period: target ? range(target) : { all: true, timezone },
+					period: resultPeriod(target, timezone),
 					tenant,
 					ctx
 				})
@@ -2484,9 +2126,194 @@ export function createAnalytics<
 				rows.forEach((row, index) => {
 					row[key] = value(output.rows[index])
 				})
-				totals[key] = value(output.totals)
+				if (totals) totals[key] = value(output.totals)
+			}
+		}
+
+		const notes = resultNotes(dataset, query)
+		const verify = (input: {
+			grouped: boolean
+			currentRows: readonly Row[]
+			previousRows: readonly Row[] | null
+			currentTotalsRaw: Row | undefined
+			previousTotalsRaw: Row | undefined
+			currentTotalsShaped: Row | undefined
+			previousTotalsShaped: Row | undefined
+		}) =>
+			verifyMoneyAndBuildFields({
+				dataset,
+				query,
+				currencyScope: prepared.currencyScope,
+				minorUnitsOverrides: options.minorUnits,
+				notes,
+				...input
+			})
+
+		if (plan.kind === 'groupingSets') {
+			const sets = query.groupingSets ?? []
+			const runPeriod = async ({
+				period: target,
+				plan: planned,
+				empty
+			}: GroupingSetsPeriod) => {
+				const raw = await groupingSetRows(planned, sets, empty, run, dialect)
+				const rawTotals = raw.totals ?? {}
+				const totals = shapeMeasures(
+					dataset,
+					query.measures,
+					rawTotals,
+					dialect
+				)
+				let truncated = false
+				const groupingSets: GroupingSetResult<Row, string[]>[] = []
+				for (const [index, dims] of sets.entries()) {
+					const setQuery = setQueryFor(dataset, query, dims)
+					const rawRows = raw.perSet[index] ?? []
+					const sorted =
+						dims.length > 0
+							? sortRawRows(dataset, setQuery, [...rawRows], dialect)
+							: rawRows
+					const shaped = shapeRows(dataset, setQuery, sorted, dialect)
+					if (shaped.truncated) truncated = true
+					// Every set's resolver call answers the totals; the first answer is kept.
+					await resolveMeasures(
+						target,
+						dims,
+						shaped.kept,
+						shaped.rows,
+						rawTotals,
+						index === 0 ? totals : undefined
+					)
+					groupingSets.push({ groupBy: [...dims], rows: shaped.rows })
+				}
+
+				const asked = groupingSets.find(
+					({ groupBy }) =>
+						groupBy.length === query.groupBy.length &&
+						query.groupBy.every((key) => groupBy.includes(key))
+				)
+				return {
+					rows: asked?.rows ?? [],
+					...(query.totals && { totals }),
+					groupingSets,
+					truncated,
+					raw
+				}
 			}
 
+			const [current, before] = await Promise.all([
+				runPeriod(plan.current),
+				plan.previous && runPeriod(plan.previous)
+			])
+
+			// Money is checked over the grouped sets' rows, or the one grand-total row.
+			const hasGroupedSet = sets.some((dims) => dims.length > 0)
+			const rawRowsOf = ({ raw }: typeof current) =>
+				hasGroupedSet
+					? raw.perSet.flatMap((rows, index) =>
+							(sets[index]?.length ?? 0) > 0 ? rows : []
+						)
+					: (raw.perSet[0] ?? [])
+			const fields = verify({
+				grouped: hasGroupedSet,
+				currentRows: rawRowsOf(current),
+				previousRows: before ? rawRowsOf(before) : null,
+				currentTotalsRaw: hasGroupedSet ? current.raw.totals : undefined,
+				previousTotalsRaw:
+					before && hasGroupedSet ? before.raw.totals : undefined,
+				currentTotalsShaped: current.totals,
+				previousTotalsShaped: before?.totals
+			})
+
+			return {
+				period: resultPeriod(period, timezone),
+				rows: current.rows,
+				...(current.totals && { totals: current.totals }),
+				groupingSets: current.groupingSets,
+				...(before &&
+					previous && {
+						previous: {
+							period: resultPeriod(previous, timezone),
+							rows: before.rows,
+							...(before.totals && { totals: before.totals }),
+							groupingSets: before.groupingSets
+						}
+					}),
+				notes,
+				truncated: current.truncated,
+				fields
+			}
+		}
+
+		const { statements: slots, skip, empty } = plan
+		const runSlot = (name: SlotName): Promise<readonly Row[]> | null => {
+			const slot = slots[name]
+			if (!slot) return null
+			if (skip[name]) return Promise.resolve(slot.grouped ? [] : [{}])
+			const request = slot.toBatchRequest({ execute: runStatement, signal })
+			return batch ? batch.submit(request) : run(request.alone())
+		}
+		const [
+			comparisonRows,
+			rowsCurrentRes,
+			rowsPreviousRes,
+			totalsCurrentRes,
+			totalsPreviousRes
+		] = await Promise.all(SLOT_NAMES.map(runSlot))
+
+		const grouped = query.groupBy.length > 0
+		let currentRows: readonly Row[]
+		let previousRows: readonly Row[]
+		let totalsRow: Row | undefined
+		let previousTotalsRow: Row | undefined
+		if (grouped) {
+			if (comparisonRows) {
+				const split = splitGroupedComparisonRows(
+					dataset,
+					query,
+					comparisonRows,
+					dialect
+				)
+				currentRows = empty.current ? [] : split.currentRows
+				previousRows = empty.previous ? [] : split.previousRows
+			} else {
+				currentRows = rowsCurrentRes ?? []
+				previousRows = rowsPreviousRes ?? []
+			}
+			totalsRow = slots.rollupCurrent
+				? rollupRawTotals(dataset, query.measures, currentRows, dialect)
+				: totalsCurrentRes?.[0]
+			previousTotalsRow = slots.rollupPrevious
+				? rollupRawTotals(dataset, query.measures, previousRows, dialect)
+				: slots.combinedComparison
+					? totalsRow && previousRow(totalsRow)
+					: totalsPreviousRes?.[0]
+		} else {
+			// Adjacent ungrouped comparisons read both periods in one statement; YoY reads two.
+			const read = totalsCurrentRes ?? []
+			currentRows = empty.current && slots.combinedComparison ? [{}] : read
+			previousRows = slots.combinedComparison
+				? empty.previous
+					? [{}]
+					: read.map(previousRow)
+				: (totalsPreviousRes ?? [])
+		}
+
+		const shapePeriod = async (
+			target: ResolvedPeriod | null,
+			rawRows: readonly Row[],
+			rawTotals: Row | undefined
+		) => {
+			const { rows, kept, truncated } = shapeRows(
+				dataset,
+				query,
+				rawRows,
+				dialect
+			)
+			// Without a totals statement, a grouped query's totals stay empty (and unreturned).
+			const totalsOf = rawTotals ?? (grouped ? {} : (rawRows[0] ?? {}))
+			const totals = shapeMeasures(dataset, query.measures, totalsOf, dialect)
+			await resolveMeasures(target, query.groupBy, kept, rows, totalsOf, totals)
 			return { rows, ...(query.totals && { totals }), truncated }
 		}
 
@@ -2495,31 +2322,25 @@ export function createAnalytics<
 			previous &&
 				shapePeriod(previous, previousRows, previousTotalsRow).then(
 					({ rows, totals }) => ({
-						period: range(previous),
+						period: resultPeriod(previous, timezone),
 						rows,
 						...(totals && { totals })
 					})
 				)
 		])
 
-		const notes = resultNotes(dataset, query)
-		const fields = verifyMoneyAndBuildFields({
-			dataset,
-			query,
-			currencyScope: prepared.currencyScope,
-			minorUnitsOverrides: options.minorUnits,
+		const fields = verify({
 			grouped,
 			currentRows,
 			previousRows: previous ? previousRows : null,
 			currentTotalsRaw: grouped ? totalsRow : undefined,
 			previousTotalsRaw: grouped && previous ? previousTotalsRow : undefined,
 			currentTotalsShaped: current.totals,
-			previousTotalsShaped: before?.totals,
-			notes
+			previousTotalsShaped: before?.totals
 		})
 
 		return {
-			period: period ? range(period) : { all: true, timezone },
+			period: resultPeriod(period, timezone),
 			rows: current.rows,
 			...(current.totals && { totals: current.totals }),
 			...(before && { previous: before }),
@@ -2529,32 +2350,8 @@ export function createAnalytics<
 		}
 	}
 
-	/** `. Did you mean "orders"?` for a query naming a dataset that is not there. */
-	const unknownDatasetHint = (input: unknown) => {
-		// With `authorize`, the closest key may be one the caller is not allowed to know of.
-		if (options.authorize || typeof input !== 'object' || input === null) {
-			return ''
-		}
-		const key = 'dataset' in input ? input.dataset : undefined
-		return typeof key === 'string' && !byKey.has(key)
-			? didYouMeanSuffix(key, byKey.keys())
-			: ''
-	}
-
-	const datasetKeyOf = (input: unknown) => {
-		if (typeof input !== 'object' || input === null) return null
-		const key = 'dataset' in input ? input.dataset : undefined
-		return typeof key === 'string' && byKey.has(key) ? key : null
-	}
-
-	const report = (event: AnalyticsQueryEvent<DS[number]['key']>, ctx: Ctx) => {
-		try {
-			// Promise.resolve covers async hooks, which reject instead of throwing.
-			Promise.resolve(options.onQuery?.(event, ctx)).catch(() => {})
-		} catch {
-			// Metrics and logs must never fail the query they describe.
-		}
-	}
+	const report = (event: AnalyticsQueryEvent<DS[number]['key']>, ctx: Ctx) =>
+		quietly(() => options.onQuery?.(event, ctx))
 
 	/** The cached result, or null; a failing or malformed cache entry is a miss. */
 	const cachedResult = async (
@@ -2580,19 +2377,15 @@ export function createAnalytics<
 		}
 	}
 
+	// A cache that cannot store is a slower query, not a failed one.
 	const store = (
 		key: string,
 		result: ShapedResult,
 		entry: CacheEntry<Ctx, DS[number]['key']>
-	) => {
-		try {
-			Promise.resolve(
-				options.cache?.set(key, result as QueryResult<Row, Row>, entry)
-			).catch(() => {})
-		} catch {
-			// A cache that cannot store is a slower query, not a failed one.
-		}
-	}
+	) =>
+		quietly(() =>
+			options.cache?.set(key, result as QueryResult<Row, Row>, entry)
+		)
 
 	const query = async (
 		input: unknown,
@@ -2611,10 +2404,16 @@ export function createAnalytics<
 			queryOptions as { [ON_CACHE_STATUS]?: (cached: boolean) => void }
 		)[ON_CACHE_STATUS]
 		const startedAt = performance.now()
-		const dataset = datasetKeyOf(input)
-		const durationMs = () => Math.round(performance.now() - startedAt)
+		const dataset = knownDatasetKey(input)
 		let cache: AnalyticsQueryEvent['cache']
 		let rollupUsed: string | undefined
+		const heard = (rows: number) => ({
+			dataset,
+			...(metric !== undefined && { metric }),
+			...(rollupUsed !== undefined && { rollup: rollupUsed }),
+			durationMs: Math.round(performance.now() - startedAt),
+			rows
+		})
 		let slot: BatchSlot | undefined
 		const { signal, dispose } = createTimeoutSignal(userSignal, timeoutMs)
 
@@ -2672,24 +2471,19 @@ export function createAnalytics<
 									shared,
 									batch,
 									metric,
-									Boolean(bypassCache)
+									bypassCache
 								)
 								if (key) store(key, fresh, entry)
 								return fresh
 							},
 							signal
 						)
-					: runQuery(
-							prepared,
-							ctx,
-							signal,
-							batch,
-							metric,
-							Boolean(bypassCache)
-						).then((fresh) => {
-							if (key) store(key, fresh, entry)
-							return fresh
-						})
+					: runQuery(prepared, ctx, signal, batch, metric, bypassCache).then(
+							(fresh) => {
+								if (key) store(key, fresh, entry)
+								return fresh
+							}
+						)
 				// Its statements are with the batch by now, or come after its label lookups.
 				slot?.done()
 				result = await running
@@ -2697,11 +2491,7 @@ export function createAnalytics<
 
 			report(
 				{
-					dataset,
-					...(metric !== undefined && { metric }),
-					...(rollupUsed !== undefined && { rollup: rollupUsed }),
-					durationMs: durationMs(),
-					rows: result.rows.length,
+					...heard(result.rows.length),
 					outcome: 'success',
 					...(cache && { cache })
 				},
@@ -2713,16 +2503,7 @@ export function createAnalytics<
 			}
 		} catch (error) {
 			report(
-				{
-					dataset,
-					...(metric !== undefined && { metric }),
-					...(rollupUsed !== undefined && { rollup: rollupUsed }),
-					durationMs: durationMs(),
-					rows: 0,
-					outcome: 'error',
-					...(cache && { cache }),
-					error
-				},
+				{ ...heard(0), outcome: 'error', ...(cache && { cache }), error },
 				ctx
 			)
 			throw error
@@ -2732,6 +2513,24 @@ export function createAnalytics<
 			dispose()
 		}
 	}
+
+	/** The plan of a prepared query without running it: no lookups, resolvers or hooks. */
+	const planToExplain = (prepared: Prepared, metric?: string) =>
+		planPrepared(
+			prepared,
+			prepared.query.filters,
+			planContextOf(prepared),
+			sourceFor(prepared.dataset).source.dialect,
+			metric,
+			commentTags
+		)
+
+	/**
+	 * A planned statement as its source runs it. Statements read `effectiveDataset` (a rollup's,
+	 * when routed to one), so its time fields are the ones whose partitions bound them.
+	 */
+	const compileStatement = (prepared: Prepared, statement: SelectStatement) =>
+		compileFor(prepared.effectiveDataset, statement)
 
 	const explain = async (
 		input: unknown,
@@ -2744,73 +2543,18 @@ export function createAnalytics<
 			undefined,
 			explainOptions?.useRollups ?? true
 		)
-		const {
-			dataset,
-			effectiveDataset,
-			query,
-			tenant,
-			timezone,
-			period,
-			previous,
-			effectiveRowScope,
-			now
-		} = prepared
-		const { dialect } = sourceFor(dataset)
-		const planContext: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now,
-			resolvedValues: new Map(),
-			rowScope: effectiveRowScope
-		}
-		if (query.groupingSets !== null) {
-			const hasResolved = query.measures.some(
-				(key) =>
-					(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
-			)
-			const includeTotals = query.totals || hasResolved
-			const statements: SelectStatement[] = []
-			const pushFor = (target: ResolvedPeriod | null) => {
-				const planned = planExplicitGroupingSets(
-					effectiveDataset,
-					query,
-					{ ...planContext, period: target },
-					dialect,
-					includeTotals
-				)
-				if (planned.mode === 'native') {
-					statements.push(planned.planned.statement)
-				} else {
-					statements.push(...planned.statements.values())
-				}
-			}
-			pushFor(period)
-			if (previous) pushFor(previous)
-			return statements.map((statement) =>
-				dialect.compile(withComment(statement, commentTags, dataset.key, []))
-			)
-		}
-		const plan = queryStatements(
-			prepared,
-			query.filters,
-			planContext,
-			dialect,
-			undefined,
-			commentTags
-		)
-		const slots = [
-			plan.rowsComparison,
-			plan.rowsCurrent,
-			plan.rowsPrevious,
-			plan.totalsCurrent,
-			plan.totalsPrevious
-		].filter((slot): slot is PlannedSlot => slot !== null)
-
-		return slots.map((slot) =>
-			compileFor(
-				dataset,
-				withComment(slot.alone(), commentTags, dataset.key, [])
+		const plan = planToExplain(prepared)
+		// The statements the query runs on its own, even those it skips as provably empty.
+		const statements =
+			plan.kind === 'groupingSets'
+				? [plan.current, plan.previous].flatMap((planned) =>
+						planned ? groupingSetStatements(planned.plan) : []
+					)
+				: SLOT_NAMES.flatMap((name) => plan.statements[name]?.alone() ?? [])
+		return statements.map((statement) =>
+			compileStatement(
+				prepared,
+				withComment(statement, commentTags, prepared.dataset.key, [])
 			)
 		)
 	}
@@ -2828,117 +2572,39 @@ export function createAnalytics<
 		const captured: ExplainedStatement[] = []
 		const submissions: Promise<readonly Row[]>[] = []
 
-		for (let i = 0; i < preparedList.length; i++) {
-			const prepared = preparedList[i]
-			if (!prepared) continue
-			const metric = explainOptions?.metrics?.[i]
-			const {
-				dataset,
-				effectiveDataset,
-				query,
-				tenant,
-				timezone,
-				period,
-				previous,
-				effectiveRowScope,
-				rollupKey,
-				now
-			} = prepared
-			const source = sourceFor(dataset)
-			const sourceName = sourceNameOf.get(dataset.key) ?? 'default'
-			const { dialect } = source
-			const planContext: PlanContext = {
-				tenant,
-				timezone,
-				period,
-				now,
-				resolvedValues: new Map(),
-				rowScope: effectiveRowScope
-			}
-			const emptyCurrent = isUnsatisfiable(
-				effectiveDataset,
-				query,
-				planContext,
-				period
-			)
-			const emptyPrevious = previous
-				? isUnsatisfiable(effectiveDataset, query, planContext, previous)
-				: false
-			const recordExecute = (
-				statement: SelectStatement,
-				_sig: AbortSignal | undefined
-			): Promise<readonly Row[]> => {
+		for (const [index, prepared] of preparedList.entries()) {
+			const metric = explainOptions?.metrics?.[index]
+			const { dataset, rollupKey } = prepared
+			const source = sourceFor(dataset).name
+			const record = (statement: SelectStatement): Promise<readonly Row[]> => {
 				captured.push({
-					...compileFor(effectiveDataset, statement),
-					source: sourceName,
+					...compileStatement(prepared, statement),
+					source,
 					dataset: dataset.key,
 					...(rollupKey !== null && { rollup: rollupKey })
 				})
 				return Promise.resolve([])
 			}
-			if (query.groupingSets !== null) {
-				const hasResolved = query.measures.some(
-					(key) =>
-						(dataset.measures[key] as AnyMeasure | undefined)?.kind ===
-						'resolved'
-				)
-				const includeTotals = query.totals || hasResolved
-				const recordFor = (target: ResolvedPeriod | null, skip: boolean) => {
-					if (skip) return
-					const planned = planExplicitGroupingSets(
-						effectiveDataset,
-						query,
-						{ ...planContext, period: target },
-						dialect,
-						includeTotals
-					)
-					const stmts =
-						planned.mode === 'native'
-							? [planned.planned.statement]
-							: [...planned.statements.values()]
-					for (const stmt of stmts) {
-						void recordExecute(
-							withComment(stmt, commentTags, dataset.key, [metric]),
-							undefined
+			const plan = planToExplain(prepared, metric)
+			if (plan.kind === 'groupingSets') {
+				for (const planned of [plan.current, plan.previous]) {
+					if (!planned || planned.empty) continue
+					for (const statement of groupingSetStatements(planned.plan)) {
+						void record(
+							withComment(statement, commentTags, dataset.key, [metric])
 						)
 					}
 				}
-				recordFor(period, emptyCurrent)
-				if (previous) recordFor(previous, emptyPrevious)
 				continue
 			}
-			const plan = queryStatements(
-				prepared,
-				query.filters,
-				planContext,
-				dialect,
-				metric,
-				commentTags
-			)
-			const enqueue = (slot: PlannedSlot | null, skip: boolean) => {
-				if (!slot || skip) return
+			for (const name of SLOT_NAMES) {
+				const slot = plan.statements[name]
+				if (!slot || plan.skip[name]) continue
 				submissions.push(
 					planner.submit(
-						slot.toBatchRequest({ execute: recordExecute, signal: undefined })
+						slot.toBatchRequest({ execute: record, signal: undefined })
 					)
 				)
-			}
-			if (plan.rowsComparison) {
-				const skipBoth = emptyCurrent && emptyPrevious
-				enqueue(plan.rowsComparison, skipBoth)
-				enqueue(
-					plan.totalsCurrent,
-					plan.combinedComparison ? skipBoth : emptyCurrent
-				)
-				enqueue(plan.totalsPrevious, emptyPrevious)
-			} else {
-				const skipTotalsCurrent = plan.combinedComparison
-					? emptyCurrent && emptyPrevious
-					: emptyCurrent
-				enqueue(plan.rowsCurrent, emptyCurrent)
-				enqueue(plan.rowsPrevious, emptyPrevious)
-				enqueue(plan.totalsCurrent, skipTotalsCurrent)
-				enqueue(plan.totalsPrevious, emptyPrevious)
 			}
 		}
 
@@ -2967,47 +2633,29 @@ export function createAnalytics<
 				)
 			}
 			const dataset = datasetOf(datasetKey)
-			if (options.authorize && !(await options.authorize(dataset, ctx))) {
-				throw new AnalyticsError(
-					'forbidden',
-					`Not allowed to query ${dataset.key}`
-				)
-			}
-			const dimension: AnyDimension | undefined =
-				dataset.dimensions[dimensionKey]
-			if (!dimension) {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dataset ${dataset.key} has no dimension ${dimensionKey}${didYouMeanSuffix(dimensionKey, Object.keys(dataset.dimensions))}`,
-					[]
-				)
-			}
-			if (dimension.category !== 'closed' && dimension.category !== 'open') {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dimension ${dimensionKey} of ${dataset.key} is not a discrete dimension and cannot list values`,
-					[]
-				)
-			}
-			const restricted = (restrictedOf.get(dataset.key) ?? []).filter(
-				(field) => field.kind === 'dimension' && field.key === dimensionKey
-			)
-			if (restricted.length > 0) {
-				const refused = await deniedFields(dataset, ctx, restricted)
-				if (refused.length > 0) {
+			await authorizeUse(dataset, ctx, (restricted) => {
+				const dimension: AnyDimension | undefined =
+					dataset.dimensions[dimensionKey]
+				if (!dimension) {
 					throw new AnalyticsError(
-						'forbidden',
-						`Not allowed to use dimension ${dimensionKey} of ${dataset.key}`
+						'invalid_query',
+						`Dataset ${dataset.key} has no dimension ${dimensionKey}${didYouMeanSuffix(dimensionKey, Object.keys(dataset.dimensions))}`,
+						[]
 					)
 				}
-			}
-			const tenant = scopeOf(ctx)
-			if (!dataset.tenantColumn && tenant !== allTenants) {
-				throw new AnalyticsError(
-					'forbidden',
-					`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
+				if (dimension.category !== 'closed' && dimension.category !== 'open') {
+					throw new AnalyticsError(
+						'invalid_query',
+						`Dimension ${dimensionKey} of ${dataset.key} is not a discrete dimension and cannot list values`,
+						[]
+					)
+				}
+				return restricted.filter(
+					(field) => field.kind === 'dimension' && field.key === dimensionKey
 				)
-			}
+			})
+			const tenant = tenantFor(dataset, ctx)
+			const dimension = dataset.dimensions[dimensionKey] as AnyDimension
 
 			if (dimension.category === 'closed') {
 				const search = listOptions.search?.toLowerCase() ?? ''
@@ -3027,16 +2675,17 @@ export function createAnalytics<
 			}
 
 			const scope = await resolveRowScope(dataset, ctx)
-			const source = sourceFor(dataset)
+			const { dialect } = sourceFor(dataset).source
 			const statement = planLookup(dataset, dimensionKey, tenant, null, now(), {
 				search: listOptions.search,
 				limit,
-				rowScope: scope.node,
+				rowScope: scope.where?.node ?? null,
 				timezone: await timezoneOf(ctx)
 			})
 			const rows = await execute(dataset, statement, signal, tenant, {})
 			return rows.map((row) => ({
-				key: decodeKey(row.key, source.dialect),
+				// Lookups read only non-null keys.
+				key: decodeKey(dimension, row.key, dialect) as string | number,
 				label: String(row.label ?? row.key)
 			}))
 		} finally {
@@ -3044,48 +2693,10 @@ export function createAnalytics<
 		}
 	}
 
-	type PreparedRows = {
-		dataset: AnyDataset
-		query: NormalizedQuery
-		tenant: Tenant
-		timezone: string
-		period: ResolvedPeriod | null
-		rowScope: ExprNode | null
-		rowScopeKey: string | null
-		currencyScope: ResolvedCurrencyScope | null
-		now: Date
-		columns: string[]
-		cell: Record<string, string | number | null | undefined> | undefined
-		measure: string | undefined
-		search: string | undefined
-		searchableColumns: string[]
-		sort: { by: string; direction: 'asc' | 'desc'; nulls: 'first' | 'last' }[]
-		page: number
-		pageSize: number
-		offset: number
-		includeTotal: boolean
-		hasMoneyColumn: boolean
-	}
-
 	const prepareRows = async (
 		input: unknown,
 		ctx: Ctx,
-		rawOptions?: {
-			cell?: Record<string, string | number | null | undefined> | undefined
-			measure?: string | undefined
-			columns?: readonly string[] | undefined
-			search?: string | undefined
-			sort?:
-				| readonly {
-						by: string
-						direction?: 'asc' | 'desc' | undefined
-						nulls?: 'first' | 'last' | undefined
-				  }[]
-				| undefined
-			page?: number | undefined
-			pageSize?: number | undefined
-			includeTotal?: boolean | undefined
-		}
+		rawOptions?: RowsCallOptions
 	): Promise<PreparedRows> => {
 		if (typeof input !== 'object' || input === null || !('dataset' in input)) {
 			throw new AnalyticsError(
@@ -3240,14 +2851,6 @@ export function createAnalytics<
 			)
 		}
 
-		// Authorize dataset, tenant, dimensions, measure, requested columns, and sort columns.
-		if (options.authorize && !(await options.authorize(dataset, ctx))) {
-			throw new AnalyticsError(
-				'forbidden',
-				`Not allowed to query ${dataset.key}`
-			)
-		}
-		const restricted = restrictedOf.get(dataset.key) ?? []
 		const usedDimensions = new Set<string>([
 			...cellDims,
 			...(parsedQuery.filters ?? []).map((f) => f.dimension)
@@ -3256,71 +2859,48 @@ export function createAnalytics<
 			...(explicitColumns ? columns : []),
 			...sort.map((s) => s.by)
 		])
-		if (restricted.length > 0) {
-			const marked = restricted.filter((field) => {
+		await authorizeUse(dataset, ctx, (restricted) =>
+			restricted.filter((field) => {
 				if (field.kind === 'measure') return measureKey === field.key
 				if (field.kind === 'dimension') return usedDimensions.has(field.key)
 				return checkedRowCols.has(field.key)
 			})
-			const refused = await deniedFields(dataset, ctx, marked)
-			if (refused.length > 0) {
-				const names = refused.map((field) => `${field.kind} ${field.key}`)
+		)
+		/** Those of the row columns `keys` that `ctx` may read. */
+		const readable = async (keys: readonly string[]) => {
+			const marked = (restrictedOf.get(dataset.key) ?? []).filter(
+				(field) => field.kind === 'rowColumn' && keys.includes(field.key)
+			)
+			const denied = new Set(
+				(await deniedFields(dataset, ctx, marked)).map((field) => field.key)
+			)
+			return keys.filter((key) => !denied.has(key))
+		}
+		// Omitted columns are the ones the caller may read; asked ones were refused above.
+		if (!explicitColumns) {
+			columns = await readable(columns)
+			if (columns.length === 0) {
 				throw new AnalyticsError(
 					'forbidden',
-					`Not allowed to use ${names.join(', ')} of ${dataset.key}`
+					`Not allowed to read any row columns of ${dataset.key}`
 				)
 			}
-			// When columns were omitted, drop restricted row columns the caller cannot read.
-			if (!explicitColumns) {
-				const restrictedDefaultCols = restricted.filter(
-					(field) => field.kind === 'rowColumn' && columns.includes(field.key)
-				)
-				if (restrictedDefaultCols.length > 0) {
-					const deniedDefault = new Set(
-						(await deniedFields(dataset, ctx, restrictedDefaultCols)).map(
-							(f) => f.key
-						)
-					)
-					columns = columns.filter((k) => !deniedDefault.has(k))
-					if (columns.length === 0) {
-						throw new AnalyticsError(
-							'forbidden',
-							`Not allowed to read any row columns of ${dataset.key}`
-						)
-					}
-				}
-			}
 		}
+		// Search only reads columns the caller may read.
+		const searchableColumns =
+			search !== undefined && search !== '' ? await readable(allSearchable) : []
 
-		// Filter searchable columns to only those `ctx` is authorized to read.
-		let searchableColumns: string[] = []
-		if (search !== undefined && search !== '') {
-			const restrictedSearch = restricted.filter(
-				(field) =>
-					field.kind === 'rowColumn' && allSearchable.includes(field.key)
-			)
-			const deniedSearch = new Set(
-				(await deniedFields(dataset, ctx, restrictedSearch)).map((f) => f.key)
-			)
-			searchableColumns = allSearchable.filter((k) => !deniedSearch.has(k))
-		}
-
-		const tenant = scopeOf(ctx)
-		if (!dataset.tenantColumn && tenant !== allTenants) {
-			throw new AnalyticsError(
-				'forbidden',
-				`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
-			)
-		}
+		const tenant = tenantFor(dataset, ctx)
 
 		const hasMoneyColumn = columns.some(
 			(k) => rowsConfig.columns[k]?.moneyUnit !== undefined
 		)
-		const [timezone, scope, currencyScope] = await Promise.all([
-			timezoneOf(ctx),
-			resolveRowScope(dataset, ctx),
-			hasMoneyColumn ? resolveCurrencyScope(ctx) : Promise.resolve(null)
-		])
+		const [timezone, scope, currencyScope] = await resolveHooks(
+			dataset,
+			ctx,
+			undefined,
+			hasMoneyColumn
+		)
 		const query = normalizeQuery(dataset, parsedQuery)
 		const at = now()
 		const period = resolveIn(query.period, timezone, at)
@@ -3331,123 +2911,11 @@ export function createAnalytics<
 			tenant,
 			timezone,
 			period,
-			rowScope: scope.node,
-			rowScopeKey: scope.key,
+			rowScope: scope.where?.node ?? null,
+			rowScopeKey: scope.cacheKey,
 			currencyScope,
 			now: at,
-			columns,
-			cell,
-			measure: measureKey,
-			search,
-			searchableColumns,
-			sort,
-			page,
-			pageSize,
-			offset,
-			includeTotal: Boolean(rawOptions?.includeTotal),
-			hasMoneyColumn
-		}
-	}
-
-	const rows = async (
-		input: unknown,
-		ctx: Ctx,
-		rawOptions?: {
-			cell?: Record<string, string | number | null | undefined> | undefined
-			measure?: string | undefined
-			columns?: readonly string[] | undefined
-			search?: string | undefined
-			sort?:
-				| readonly {
-						by: string
-						direction?: 'asc' | 'desc' | undefined
-						nulls?: 'first' | 'last' | undefined
-				  }[]
-				| undefined
-			page?: number | undefined
-			pageSize?: number | undefined
-			includeTotal?: boolean | undefined
-			signal?: AbortSignal | undefined
-			timeoutMs?: number | undefined
-		}
-	): Promise<RowsResult<Row>> => {
-		const startedAt = performance.now()
-		const datasetKey = datasetKeyOf(input)
-		const durationMs = () => Math.round(performance.now() - startedAt)
-		const { signal, dispose } = createTimeoutSignal(
-			rawOptions?.signal,
-			rawOptions?.timeoutMs
-		)
-		try {
-			signal?.throwIfAborted()
-			const prepared = await prepareRows(input, ctx, rawOptions)
-			const {
-				dataset,
-				query,
-				tenant,
-				timezone,
-				period,
-				rowScope,
-				rowScopeKey,
-				currencyScope,
-				now: at,
-				columns,
-				cell,
-				measure: measureKey,
-				search,
-				searchableColumns,
-				sort,
-				page,
-				pageSize,
-				offset,
-				includeTotal,
-				hasMoneyColumn
-			} = prepared
-			const source = sourceFor(dataset)
-			const { dialect } = source
-			const runWithSignal = (
-				statement: SelectStatement,
-				sig: AbortSignal | undefined
-			) => execute(dataset, statement, sig, tenant, {})
-			const open = openFilters(dataset, query)
-			const resolvedValues =
-				open.length > 0
-					? await resolveOpenValues(
-							dataset,
-							open,
-							tenant,
-							at,
-							timezone,
-							rowScope,
-							rowScopeKey,
-							runWithSignal,
-							signal,
-							undefined,
-							dialect,
-							lookupCacheTtlMs > 0
-								? {
-										store: lookupTtlStore,
-										ttlMs: lookupCacheTtlMs,
-										maxEntries: MAX_LOOKUP_CACHE
-									}
-								: undefined
-						)
-					: new Map<string, (string | number)[]>()
-			const planContext: PlanContext = {
-				tenant,
-				timezone,
-				period,
-				now: at,
-				resolvedValues,
-				rowScope
-			}
-			const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
-			const emptySearch =
-				search !== undefined && search !== '' && searchableColumns.length === 0
-			const empty =
-				emptySearch || isUnsatisfiable(dataset, query, planContext, period)
-			const includeCurrency = Boolean(hasMoneyColumn && dataset.currencyColumn)
-			const planOpts = {
+			plan: {
 				columns,
 				cell,
 				measure: measureKey,
@@ -3456,43 +2924,101 @@ export function createAnalytics<
 				sort,
 				limit: pageSize,
 				offset,
-				includeCurrency
-			}
-			const [rawRows, countRows] = empty
-				? [[], includeTotal ? [{ row_count: 0 }] : undefined]
+				includeCurrency: Boolean(hasMoneyColumn && dataset.currencyColumn)
+			},
+			page,
+			includeTotal: Boolean(rawOptions?.includeTotal),
+			hasMoneyColumn
+		}
+	}
+
+	/** A rows call's page and count statements, and whether they provably match no rows. */
+	const rowsStatements = (
+		prepared: PreparedRows,
+		resolvedValues: PlanContext['resolvedValues'] = new Map()
+	) => {
+		const { dataset, query, tenant, timezone, period, now, plan } = prepared
+		const context: PlanContext = {
+			tenant,
+			timezone,
+			period,
+			now,
+			resolvedValues,
+			rowScope: prepared.rowScope
+		}
+		const comment = (statement: SelectStatement) =>
+			withComment(statement, commentTags, dataset.key, [])
+		// A search no readable column can match finds nothing.
+		const unsearchable =
+			plan.search !== undefined &&
+			plan.search !== '' &&
+			plan.searchableColumns?.length === 0
+		return {
+			page: comment(planRows(dataset, query, context, plan)),
+			count: prepared.includeTotal
+				? comment(planRowsCount(dataset, query, context, plan))
+				: null,
+			empty: unsearchable || isUnsatisfiable(dataset, query, context, period)
+		}
+	}
+
+	const rows = async (
+		input: unknown,
+		ctx: Ctx,
+		rawOptions?: RowsCallOptions & {
+			signal?: AbortSignal | undefined
+			timeoutMs?: number | undefined
+		}
+	): Promise<RowsResult<Row>> => {
+		const startedAt = performance.now()
+		const datasetKey = knownDatasetKey(input)
+		const heard = (rows: number) => ({
+			dataset: datasetKey,
+			kind: 'rows' as const,
+			durationMs: Math.round(performance.now() - startedAt),
+			rows
+		})
+		const { signal, dispose } = createTimeoutSignal(
+			rawOptions?.signal,
+			rawOptions?.timeoutMs
+		)
+		try {
+			signal?.throwIfAborted()
+			const prepared = await prepareRows(input, ctx, rawOptions)
+			const { dataset, query, tenant, timezone, period, plan } = prepared
+			const { columns, limit: pageSize } = plan
+			const { dialect } = sourceFor(dataset).source
+			const run = (statement: SelectStatement, sig: AbortSignal | undefined) =>
+				execute(dataset, statement, sig, tenant, {})
+			const open = openFilters(dataset, query)
+			const resolvedValues =
+				open.length > 0
+					? await resolveOpenValues(prepared, open, run, {
+							signal,
+							batch: undefined,
+							dialect,
+							ttlCache: lookupCache
+						})
+					: new Map<string, (string | number)[]>()
+			const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
+			const statements = rowsStatements(prepared, resolvedValues)
+			const [rawRows, countRows] = statements.empty
+				? [[], prepared.includeTotal ? [{ row_count: 0 }] : undefined]
 				: await Promise.all([
-						runWithSignal(
-							withComment(
-								planRows(dataset, query, planContext, planOpts),
-								commentTags,
-								dataset.key,
-								[]
-							),
-							signal
-						),
-						includeTotal
-							? runWithSignal(
-									withComment(
-										planRowsCount(dataset, query, planContext, planOpts),
-										commentTags,
-										dataset.key,
-										[]
-									),
-									signal
-								)
-							: Promise.resolve(undefined)
+						run(statements.page, signal),
+						statements.count && run(statements.count, signal)
 					])
 
 			const hasMore = rawRows.length > pageSize
 			const kept = hasMore ? rawRows.slice(0, pageSize) : rawRows
 			const totalCount =
-				includeTotal && countRows
+				prepared.includeTotal && countRows
 					? (dialect.decodeNumber(countRows[0]?.row_count) ?? 0)
 					: undefined
 
 			// Detect uniform currency across returned page when currencyColumn is present.
 			let uniformCurrency: string | null = null
-			if (hasMoneyColumn) {
+			if (prepared.hasMoneyColumn) {
 				if (dataset.currencyColumn) {
 					const found = new Set<string>()
 					let sawEmpty = false
@@ -3505,8 +3031,8 @@ export function createAnalytics<
 					if (!sawEmpty && found.size === 1) {
 						uniformCurrency = [...found][0] ?? null
 					}
-				} else if (currencyScope?.kind === 'single') {
-					uniformCurrency = currencyScope.code
+				} else if (prepared.currencyScope?.kind === 'single') {
+					uniformCurrency = prepared.currencyScope.code
 				}
 			}
 
@@ -3549,52 +3075,25 @@ export function createAnalytics<
 						label: col.label,
 						sqlType,
 						moneyUnit: col.moneyUnit,
-						currency: uniformCurrency,
-						minorUnits:
-							uniformCurrency !== null
-								? minorUnitsOf(uniformCurrency, options.minorUnits)
-								: null
+						...moneyOf(uniformCurrency, options.minorUnits)
 					}
 				}
 				return { key: colKey, label: col.label, sqlType }
 			})
 
-			const resultPeriod: ResultPeriod = period
-				? { from: period.from, to: period.to, timezone }
-				: { all: true, timezone }
-
-			report(
-				{
-					dataset: datasetKey,
-					kind: 'rows',
-					durationMs: durationMs(),
-					rows: outRows.length,
-					outcome: 'success'
-				},
-				ctx
-			)
+			report({ ...heard(outRows.length), outcome: 'success' }, ctx)
 
 			return {
-				period: resultPeriod,
+				period: resultPeriod(period, timezone),
 				rows: outRows,
-				page,
+				page: prepared.page,
 				pageSize,
 				hasMore,
 				...(totalCount !== undefined && { totalCount }),
 				fields
 			}
 		} catch (error) {
-			report(
-				{
-					dataset: datasetKey,
-					kind: 'rows',
-					durationMs: durationMs(),
-					rows: 0,
-					outcome: 'error',
-					error
-				},
-				ctx
-			)
+			report({ ...heard(0), outcome: 'error', error }, ctx)
 			throw error
 		} finally {
 			dispose()
@@ -3604,71 +3103,12 @@ export function createAnalytics<
 	const explainRows = async (
 		input: unknown,
 		ctx: Ctx,
-		rawOptions?: {
-			cell?: Record<string, string | number | null | undefined> | undefined
-			measure?: string | undefined
-			columns?: readonly string[] | undefined
-			search?: string | undefined
-			sort?:
-				| readonly {
-						by: string
-						direction?: 'asc' | 'desc' | undefined
-						nulls?: 'first' | 'last' | undefined
-				  }[]
-				| undefined
-			page?: number | undefined
-			pageSize?: number | undefined
-			includeTotal?: boolean | undefined
-		}
+		rawOptions?: RowsCallOptions
 	): Promise<CompiledStatement[]> => {
 		const prepared = await prepareRows(input, ctx, rawOptions)
-		const {
-			dataset,
-			query,
-			tenant,
-			timezone,
-			period,
-			rowScope,
-			now: at,
-			columns,
-			cell,
-			measure: measureKey,
-			search,
-			searchableColumns,
-			sort,
-			pageSize,
-			offset,
-			includeTotal,
-			hasMoneyColumn
-		} = prepared
-		const { dialect } = sourceFor(dataset)
-		const planContext: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now: at,
-			resolvedValues: new Map(),
-			rowScope
-		}
-		const planOpts = {
-			columns,
-			cell,
-			measure: measureKey,
-			search,
-			searchableColumns,
-			sort,
-			limit: pageSize,
-			offset,
-			includeCurrency: Boolean(hasMoneyColumn && dataset.currencyColumn)
-		}
-		const statements: SelectStatement[] = [
-			planRows(dataset, query, planContext, planOpts)
-		]
-		if (includeTotal) {
-			statements.push(planRowsCount(dataset, query, planContext, planOpts))
-		}
-		return statements.map((stmt) =>
-			dialect.compile(withComment(stmt, commentTags, dataset.key, []))
+		const { page, count } = rowsStatements(prepared)
+		return [page, ...(count ? [count] : [])].map((statement) =>
+			compileFor(prepared.dataset, statement)
 		)
 	}
 
@@ -3704,10 +3144,8 @@ export function createAnalytics<
 		period: periodOf,
 		scope: scopeOf,
 		hasRowScope: options.rowScope !== undefined,
-		rowScope: (async (key: string, ctx: Ctx) => {
-			const resolved = await resolveRowScope(datasetOf(key), ctx)
-			return { where: resolved.expr, cacheKey: resolved.key }
-		}) as Instance['rowScope'],
+		rowScope: ((key: string, ctx: Ctx) =>
+			resolveRowScope(datasetOf(key), ctx)) as Instance['rowScope'],
 		hasCurrency: currencyHook !== undefined,
 		currency: async (ctx: Ctx) => {
 			const resolved = await resolveCurrencyScope(ctx)
@@ -3732,48 +3170,22 @@ async function cacheKey(
 	prepared: Prepared,
 	fingerprint: string
 ): Promise<string> {
-	const {
-		dataset,
-		query,
-		tenant,
-		timezone,
-		period,
-		previous,
-		rowScopeKey,
-		currencyScopeKey
-	} = prepared
-	const days = (target: ResolvedPeriod | null) =>
-		target && [target.from, target.to]
-	const text = stableJson({
-		definition: fingerprint,
-		query,
-		tenant: scopeKey(tenant),
-		timezone,
-		period: days(period),
-		previous: days(previous),
-		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
-		...(currencyScopeKey !== null && { currency: currencyScopeKey })
-	})
-
-	return `measurr:${dataset.key}:${await sha256(text)}`
+	const text = stableJson({ definition: fingerprint, ...identity(prepared) })
+	return `measurr:${prepared.dataset.key}:${await sha256(text)}`
 }
 
-/** Fast synchronous key for in-flight cross-request deduplication (no SHA-256 overhead). */
+/** The key that lets identical queries in flight share one run: no hashing, no definition. */
 function inFlightKey(prepared: Prepared): string {
-	const {
-		dataset,
-		query,
-		tenant,
-		timezone,
-		period,
-		previous,
-		rowScopeKey,
-		currencyScopeKey
-	} = prepared
+	return stableJson({ dataset: prepared.dataset.key, ...identity(prepared) })
+}
+
+/** Everything besides the definition that decides a prepared query's result. */
+function identity(prepared: Prepared) {
+	const { query, tenant, timezone, period, previous } = prepared
+	const { rowScopeKey, currencyScopeKey } = prepared
 	const days = (target: ResolvedPeriod | null) =>
 		target && [target.from, target.to]
-	return stableJson({
-		dataset: dataset.key,
+	return {
 		query,
 		tenant: scopeKey(tenant),
 		timezone,
@@ -3781,7 +3193,19 @@ function inFlightKey(prepared: Prepared): string {
 		previous: days(previous),
 		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
 		...(currencyScopeKey !== null && { currency: currencyScopeKey })
-	})
+	}
+}
+
+/**
+ * Calls a hook that only watches (onQuery, onStatement, cache.set): what it throws or rejects
+ * with is swallowed, so it never fails what it watches.
+ */
+function quietly(hook: () => unknown): void {
+	try {
+		Promise.resolve(hook()).catch(() => {})
+	} catch {
+		// Swallowed, as above.
+	}
 }
 
 /** A tenant scope as JSON: a list is the same scope in any order. */
@@ -3820,14 +3244,24 @@ export async function sha256(text: string): Promise<string> {
 	return hex
 }
 
+/** `value`, or a startup error unless it is an integer of at least `min`. */
+function checkInteger(
+	value: number,
+	min: 0 | 1,
+	name: string,
+	kind = min === 0 ? 'a non-negative integer' : 'a positive integer'
+): number {
+	if (!Number.isInteger(value) || value < min) {
+		throw new Error(`${name} must be ${kind}, not ${value}`)
+	}
+	return value
+}
+
 type Acquire = (signal: AbortSignal | undefined) => Promise<() => void>
 
 /** At most `max` holders at once; the rest wait in order, and leave the queue on abort. */
 function semaphore(max: number): Acquire {
-	if (!Number.isInteger(max) || max < 1)
-		throw new Error(
-			`concurrency must be a whole number of at least 1, not ${max}`
-		)
+	checkInteger(max, 1, 'concurrency', 'a whole number of at least 1')
 	let active = 0
 	// Set preserves insertion order with O(1) FIFO dequeue and O(1) removal on abort.
 	const queue = new Set<() => void>()
@@ -3926,6 +3360,24 @@ function isTenantId(value: unknown): value is TenantId {
 	)
 }
 
+/** What `rows` and `explainRows` take besides the query, before validation. */
+type RowsCallOptions = {
+	cell?: Record<string, string | number | null | undefined> | undefined
+	measure?: string | undefined
+	columns?: readonly string[] | undefined
+	search?: string | undefined
+	sort?:
+		| readonly {
+				by: string
+				direction?: 'asc' | 'desc' | undefined
+				nulls?: 'first' | 'last' | undefined
+		  }[]
+		| undefined
+	page?: number | undefined
+	pageSize?: number | undefined
+	includeTotal?: boolean | undefined
+}
+
 type PlannedSlot = {
 	grouped: boolean
 	alone: () => SelectStatement
@@ -3978,17 +3430,24 @@ type ExplicitGroupingSetsPlan =
 			totalsKey: string | null
 	  }
 
+/** Each grouping set's statement (or one statement for all), for a query with `groupingSets`. */
 function planExplicitGroupingSets(
-	dataset: AnyDataset,
-	query: NormalizedQuery,
+	prepared: Prepared,
 	context: PlanContext,
-	dialect: Dialect,
-	includeTotals: boolean
+	dialect: Dialect
 ): ExplicitGroupingSetsPlan {
+	const { dataset, effectiveDataset, query } = prepared
+	// A resolver is handed the totals, so a resolved measure needs them.
+	const includeTotals =
+		query.totals ||
+		query.measures.some(
+			(key) =>
+				(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
+		)
 	if (dialect.capabilities?.groupingSets) {
 		return {
 			mode: 'native',
-			planned: planGroupingSets(dataset, query, context, includeTotals)
+			planned: planGroupingSets(effectiveDataset, query, context, includeTotals)
 		}
 	}
 	const sets = query.groupingSets ?? []
@@ -3996,10 +3455,10 @@ function planExplicitGroupingSets(
 	const register = (dims: readonly string[]): string => {
 		const key = dims.join('\u0000')
 		if (!statements.has(key)) {
-			const setQuery = setQueryFor(dataset, query, dims)
+			const setQuery = setQueryFor(effectiveDataset, query, dims)
 			statements.set(
 				key,
-				planQuery(dataset, setQuery, context, dims.length > 0)
+				planQuery(effectiveDataset, setQuery, context, dims.length > 0)
 			)
 		}
 		return key
@@ -4007,6 +3466,192 @@ function planExplicitGroupingSets(
 	const setKeys = sets.map(register)
 	const totalsKey = includeTotals ? register([]) : null
 	return { mode: 'fallback', statements, setKeys, totalsKey }
+}
+
+function groupingSetStatements(
+	plan: ExplicitGroupingSetsPlan
+): SelectStatement[] {
+	return plan.mode === 'native'
+		? [plan.planned.statement]
+		: [...plan.statements.values()]
+}
+
+/**
+ * Each set's raw rows and the raw totals (when planned) from running `plan`, or from no rows
+ * at all when its period is `empty`. The grand-total set has a row even over no rows, as an
+ * ungrouped query does.
+ */
+async function groupingSetRows(
+	plan: ExplicitGroupingSetsPlan,
+	sets: readonly (readonly string[])[],
+	empty: boolean,
+	run: (statement: SelectStatement) => Promise<readonly Row[]>,
+	dialect: Dialect
+): Promise<{ perSet: (readonly Row[])[]; totals: Row | undefined }> {
+	const found = new Map<string | number, readonly Row[]>()
+	if (empty) {
+		// Nothing to read.
+	} else if (plan.mode === 'native') {
+		const { statement, setGids } = plan.planned
+		// When every set is `[]`, the statement is ungrouped and has no mask: all is gid -1.
+		const ungrouped = setGids[0] === -1
+		const byGid = new Map<number, Row[]>()
+		for (const row of await run(statement)) {
+			const gid = ungrouped
+				? -1
+				: dialect.decodeNumber(row[GROUPING_MASK_ALIAS])
+			if (gid === null) continue
+			const list = byGid.get(gid)
+			if (list) list.push(row)
+			else byGid.set(gid, [row])
+		}
+		for (const [gid, rows] of byGid) found.set(gid, rows)
+	} else {
+		const entries = [...plan.statements]
+		const results = await Promise.all(entries.map(([, stmt]) => run(stmt)))
+		for (const [index, [key]] of entries.entries()) {
+			found.set(key, results[index] ?? [])
+		}
+	}
+
+	const setKeys: readonly (string | number)[] =
+		plan.mode === 'native' ? plan.planned.setGids : plan.setKeys
+	const totalsKey =
+		plan.mode === 'native' ? plan.planned.totalsGid : plan.totalsKey
+	return {
+		perSet: sets.map((dims, index) => {
+			const rows = found.get(setKeys[index] as string | number) ?? []
+			return rows.length === 0 && dims.length === 0 ? [{}] : rows
+		}),
+		totals: totalsKey === null ? undefined : (found.get(totalsKey)?.[0] ?? {})
+	}
+}
+
+type GroupingSetsPeriod = {
+	period: ResolvedPeriod | null
+	plan: ExplicitGroupingSetsPlan
+	/** True when the period provably matches no rows, so nothing need run. */
+	empty: boolean
+}
+
+type SlotName =
+	| 'rowsComparison'
+	| 'rowsCurrent'
+	| 'rowsPrevious'
+	| 'totalsCurrent'
+	| 'totalsPrevious'
+const SLOT_NAMES: readonly SlotName[] = [
+	'rowsComparison',
+	'rowsCurrent',
+	'rowsPrevious',
+	'totalsCurrent',
+	'totalsPrevious'
+]
+
+/** What a prepared query runs, planned once for running it, explaining it and batching it. */
+type QueryPlan =
+	| {
+			kind: 'groupingSets'
+			current: GroupingSetsPeriod
+			previous: GroupingSetsPeriod | null
+	  }
+	| {
+			kind: 'slots'
+			statements: PlannedStatements
+			/** The slots that need not run, as their periods provably match no rows. */
+			skip: Record<SlotName, boolean>
+			empty: { current: boolean; previous: boolean }
+	  }
+
+function planPrepared(
+	prepared: Prepared,
+	filters: readonly NormalizedFilter[],
+	context: PlanContext,
+	dialect: Dialect,
+	metric: string | undefined,
+	commentTags: boolean
+): QueryPlan {
+	const { effectiveDataset, query, period, previous } = prepared
+	const emptyIn = (target: ResolvedPeriod | null) =>
+		isUnsatisfiable(effectiveDataset, query, context, target)
+	const empty = {
+		current: emptyIn(period),
+		previous: previous ? emptyIn(previous) : false
+	}
+
+	if (query.groupingSets !== null) {
+		const plan = (target: ResolvedPeriod | null, isEmpty: boolean) => ({
+			period: target,
+			plan: planExplicitGroupingSets(
+				prepared,
+				{ ...context, period: target },
+				dialect
+			),
+			empty: isEmpty
+		})
+		return {
+			kind: 'groupingSets',
+			current: plan(period, empty.current),
+			previous: previous && plan(previous, empty.previous)
+		}
+	}
+
+	const statements = queryStatements(
+		prepared,
+		filters,
+		context,
+		dialect,
+		metric,
+		commentTags
+	)
+	// A slot reading both periods (a comparison) is skipped only when both are empty.
+	const both = empty.current && empty.previous
+	return {
+		kind: 'slots',
+		statements,
+		skip: {
+			rowsComparison: both,
+			rowsCurrent: empty.current,
+			rowsPrevious: empty.previous,
+			totalsCurrent: statements.combinedComparison ? both : empty.current,
+			totalsPrevious: empty.previous
+		},
+		empty
+	}
+}
+
+/** The plan context of a prepared query, scoped as its statements read `effectiveDataset`. */
+function planContextOf(
+	prepared: Prepared,
+	resolvedValues: PlanContext['resolvedValues'] = new Map()
+): PlanContext {
+	const { tenant, timezone, period, now, effectiveRowScope } = prepared
+	return {
+		tenant,
+		timezone,
+		period,
+		now,
+		resolvedValues,
+		rowScope: effectiveRowScope
+	}
+}
+
+/** A period as a result reports it. */
+function resultPeriod(
+	period: ResolvedPeriod,
+	timezone: string
+): Extract<ResultPeriod, { from: IsoDate }>
+function resultPeriod(
+	period: ResolvedPeriod | null,
+	timezone: string
+): ResultPeriod
+function resultPeriod(
+	period: ResolvedPeriod | null,
+	timezone: string
+): ResultPeriod {
+	return period
+		? { from: period.from, to: period.to, timezone }
+		: { all: true, timezone }
 }
 
 /**
@@ -4411,22 +4056,21 @@ type LookupTtlConfig = {
  * the valid values listed, so a model can fix its query in one retry.
  */
 async function resolveOpenValues(
-	dataset: AnyDataset,
+	scoped: Scoped,
 	open: readonly OpenFilter[],
-	tenant: Tenant,
-	now: Date,
-	timezone: string,
-	rowScope: ExprNode | null,
-	rowScopeKey: string | null,
 	runWithSignal: (
 		statement: SelectStatement,
 		signal: AbortSignal | undefined
 	) => Promise<readonly Row[]>,
-	signal: AbortSignal | undefined,
-	batch: BatchPlanner | undefined,
-	dialect: Dialect,
-	ttlCache?: LookupTtlConfig
+	runtime: {
+		signal: AbortSignal | undefined
+		batch: BatchPlanner | undefined
+		dialect: Dialect
+		ttlCache: LookupTtlConfig | undefined
+	}
 ): Promise<Map<string, (string | number)[]>> {
+	const { dataset, tenant, now, timezone, rowScope, rowScopeKey } = scoped
+	const { signal, batch, dialect, ttlCache } = runtime
 	const tenantKey = scopeKey(tenant)
 	const nowMs = now.getTime()
 	const runLookup = async (
@@ -4437,6 +4081,8 @@ async function resolveOpenValues(
 			dataset: dataset.key,
 			dimension: dimensionKey,
 			tenant: tenantKey,
+			// The lookup period is days in the tenant's timezone.
+			timezone,
 			rowScope: rowScopeKey,
 			wanted: wanted ? [...wanted].sort() : null
 		})
@@ -4483,7 +4129,7 @@ async function resolveOpenValues(
 		for (let i = 0; i < found.length; i++) {
 			const row = found[i]
 			if (!row) continue
-			const decoded = decodeKey(row.key, dialect)
+			const decoded = decodeKey(dimension, row.key, dialect) as string | number
 			const exact = String(row.key)
 			let exactList = byExactKey.get(exact)
 			if (!exactList) {
@@ -4521,7 +4167,7 @@ async function resolveOpenValues(
 
 		if (unknown.length > 0) {
 			const valid = (await runLookup(filter.dimension, null)).map((row) => ({
-				key: String(decodeKey(row.key, dialect)),
+				key: String(decodeKey(dimension, row.key, dialect)),
 				label: String(row.label ?? row.key)
 			}))
 			const list = valid
@@ -4539,12 +4185,6 @@ async function resolveOpenValues(
 	}
 
 	return resolved
-}
-
-function decodeKey(value: unknown, dialect: Dialect): string | number {
-	if (typeof value === 'string') return value
-
-	return dialect.decodeNumber(value) ?? String(value)
 }
 
 /**
@@ -4723,82 +4363,61 @@ function verifyMoneyAndBuildFields(input: {
 		const totalsSet = new Set<string>()
 		let totalsMixed = false
 
-		const inspectRowList = (rows: readonly Row[], seen: Set<string>) => {
-			for (let i = 0; i < rows.length; i++) {
-				const row = rows[i]
-				if (!row) continue
-				const minCur = readCur(row, minAlias)
-				const maxCur = readCur(row, maxAlias)
-				if (minCur === null && maxCur === null) continue
-				if (
-					minCur === '' ||
-					maxCur === '' ||
-					minCur === null ||
-					maxCur === null
-				) {
-					const found = [minCur, maxCur].filter(
-						(c): c is string => c !== null && c !== ''
-					)
+		/**
+		 * The one currency an aggregated row of `m` holds, null when it holds none, or the two
+		 * it mixes for the caller to refuse or note. A missing or unexpected one throws.
+		 */
+		const currencyOf = (row: Row): string | [string, string] | null => {
+			const min = readCur(row, minAlias)
+			const max = readCur(row, maxAlias)
+			if (min === null && max === null) return null
+			if (!min || !max) {
+				const found = [min, max].filter((c): c is string => Boolean(c))
+				throw new AnalyticsError(
+					'mixed_currency',
+					`Measure ${m} encountered rows with missing currency`,
+					{ measure: m, currencies: [...new Set(found)] }
+				)
+			}
+			if (min !== max) return [min, max]
+			if (expectedSingle !== null && min !== expectedSingle) {
+				throw new AnalyticsError(
+					'mixed_currency',
+					`Measure ${m} returned currency ${min}, expected ${expectedSingle}`,
+					{ measure: m, currencies: [expectedSingle, min] }
+				)
+			}
+			return min
+		}
+
+		const inspectRows = (rows: readonly Row[], seen: Set<string>) => {
+			for (const row of rows) {
+				const currency = currencyOf(row)
+				if (Array.isArray(currency)) {
 					throw new AnalyticsError(
 						'mixed_currency',
-						`Measure ${m} encountered rows with missing currency`,
-						{ measure: m, currencies: [...new Set(found)] }
+						`Measure ${m} aggregates multiple currencies (${currency[0]}, ${currency[1]})`,
+						{ measure: m, currencies: currency }
 					)
 				}
-				if (minCur !== maxCur) {
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} aggregates multiple currencies (${minCur}, ${maxCur})`,
-						{ measure: m, currencies: [minCur, maxCur] }
-					)
-				}
-				if (expectedSingle !== null && minCur !== expectedSingle) {
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} returned currency ${minCur}, expected ${expectedSingle}`,
-						{ measure: m, currencies: [expectedSingle, minCur] }
-					)
-				}
-				seen.add(minCur)
+				if (currency !== null) seen.add(currency)
 			}
 		}
 
-		inspectRowList(currentRows, currSet)
-		if (previousRows) inspectRowList(previousRows, prevSet)
+		inspectRows(currentRows, currSet)
+		if (previousRows) inspectRows(previousRows, prevSet)
 
 		if (grouped) {
-			const inspectTotals = (tRaw: Row | undefined) => {
-				if (!tRaw) return
-				const tMin = readCur(tRaw, minAlias)
-				const tMax = readCur(tRaw, maxAlias)
-				if (tMin === null && tMax === null) return
-				if (tMin === '' || tMax === '' || tMin === null || tMax === null) {
-					const found = [tMin, tMax].filter(
-						(c): c is string => c !== null && c !== ''
-					)
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} encountered rows with missing currency`,
-						{ measure: m, currencies: [...new Set(found)] }
-					)
-				}
-				if (tMin !== tMax) {
+			// Totals across groups may mix currencies: noted below instead of refused.
+			for (const totals of [currentTotalsRaw, previousTotalsRaw]) {
+				const currency = totals ? currencyOf(totals) : null
+				if (Array.isArray(currency)) {
 					totalsMixed = true
-					totalsSet.add(tMin)
-					totalsSet.add(tMax)
-					return
+					totalsSet.add(currency[0]).add(currency[1])
+				} else if (currency !== null) {
+					totalsSet.add(currency)
 				}
-				if (expectedSingle !== null && tMin !== expectedSingle) {
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} returned currency ${tMin}, expected ${expectedSingle}`,
-						{ measure: m, currencies: [expectedSingle, tMin] }
-					)
-				}
-				totalsSet.add(tMin)
 			}
-			inspectTotals(currentTotalsRaw)
-			inspectTotals(previousTotalsRaw)
 		}
 
 		if (previousRows !== null && currSet.size === 1 && prevSet.size === 1) {
@@ -4888,9 +4507,7 @@ function resultFields(
 ): ResultFields {
 	return {
 		groupBy: query.groupBy.map((key) => {
-			const dimension = dataset.dimensions[key]
-			if (!dimension)
-				throw new Error(`Dataset ${dataset.key} has no dimension ${key}`)
+			const dimension = dimensionOf(dataset, key)
 			const values = closedValues(dimension)
 			return {
 				key,
@@ -4901,9 +4518,7 @@ function resultFields(
 			}
 		}),
 		measures: query.measures.map((key) => {
-			const entry = dataset.measures[key]
-			if (!entry)
-				throw new Error(`Dataset ${dataset.key} has no measure ${key}`)
+			const entry = measureOf(dataset, key)
 			if (entry.result !== 'money') {
 				return { key, label: entry.label, valueType: entry.result }
 			}
@@ -4911,20 +4526,26 @@ function resultFields(
 				'moneyUnit' in entry && entry.moneyUnit !== undefined
 					? entry.moneyUnit
 					: 'major'
-			const currency = measureCurrency?.get(key) ?? null
 			return {
 				key,
 				label: entry.label,
 				valueType: 'money',
 				money: {
 					unit,
-					currency,
-					minorUnits:
-						currency !== null
-							? minorUnitsOf(currency, minorUnitsOverrides)
-							: null
+					...moneyOf(measureCurrency?.get(key) ?? null, minorUnitsOverrides)
 				}
 			}
 		})
+	}
+}
+
+/** A money field's currency and minor units: null when no one currency is known. */
+function moneyOf(
+	currency: string | null,
+	overrides: Readonly<Record<string, number>> | undefined
+) {
+	return {
+		currency,
+		minorUnits: currency !== null ? minorUnitsOf(currency, overrides) : null
 	}
 }

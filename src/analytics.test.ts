@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { z } from 'zod'
 import {
 	type AnalyticsCache,
@@ -18,6 +18,7 @@ import {
 	inList,
 	mapColumn,
 	measure,
+	rowColumn,
 	type Tenant,
 	table
 } from './index.js'
@@ -33,7 +34,7 @@ import {
 	orders,
 	sales
 } from './fixtures/orders.js'
-import type { Row } from './analytics.js'
+import { type Row, sha256 } from './analytics.js'
 import { queryBatch } from './handler.js'
 import { planLookup } from './plan.js'
 import { memorySource } from './rows.js'
@@ -538,6 +539,10 @@ describe('partitionDate and lookupPeriod', () => {
 				name: unit.col('name')
 			}),
 			day: dimension.timeBucket('at', 'day')
+		},
+		rows: {
+			key: event.col('id'),
+			columns: { id: rowColumn(event.col('id'), { label: 'ID' }) }
 		}
 	})
 	const texts: string[] = []
@@ -604,6 +609,68 @@ describe('partitionDate and lookupPeriod', () => {
 		// The comparison reads 2026-09-28 to 2026-10-03 in Copenhagen.
 		const compared = statements.find((s) => s.text.includes('"p_events"'))
 		expect(compared?.values.slice(-2)).toEqual(['2026-09-26', '2026-10-04'])
+	})
+
+	test('explain and explainRows show the partition bounds query and rows run with', async () => {
+		const period = { from: '2026-10-01', to: '2026-10-03' } as const
+		const grouped = {
+			dataset: 'events',
+			measures: ['events'],
+			groupBy: ['day'],
+			groupingSets: [['day'], []],
+			period
+		} as const
+		const ran = async (run: () => Promise<unknown>) => {
+			texts.length = 0
+			values.length = 0
+			await run()
+			return texts.map((text, index) => ({ text, values: values[index] ?? [] }))
+		}
+		const shown = (
+			statements: readonly { text: string; values: readonly unknown[] }[]
+		) => statements.map(({ text, values }) => ({ text, values: [...values] }))
+
+		const queried = await ran(() => sql.query(grouped, ctx))
+		expect(queried[0]?.text).toContain('"events"."day" >= $')
+		expect(shown(await sql.explain(grouped, ctx))).toEqual(queried)
+
+		const rowsQuery = { dataset: 'events', period } as const
+		const listed = await ran(() => sql.rows(rowsQuery, ctx))
+		expect(listed[0]?.text).toContain('"events"."day" >= $')
+		expect(shown(await sql.explainRows(rowsQuery, ctx))).toEqual(listed)
+	})
+
+	test('cached label lookups are per timezone, as the lookup period is', async () => {
+		const lookups: unknown[][] = []
+		const cached = createAnalytics({
+			datasets: [events],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (statement) => {
+						if (!statement.text.includes('AS "label"')) return []
+						lookups.push([...statement.values])
+						return [{ key: 'u1', label: 'Front desk' }]
+					}
+				}
+			},
+			tenant: (c: { tenantId: string; timezone: string }) => c.tenantId,
+			timezone: (c) => c.timezone,
+			lookupCacheTtlMs: 60_000,
+			now: () => NOW
+		})
+		const byUnit = {
+			dataset: 'events',
+			measures: ['events'],
+			filters: [{ dimension: 'unit', op: 'in', values: ['Front desk'] }]
+		} as const
+
+		await cached.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
+		await cached.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
+		await cached.query(byUnit, { tenantId: 't1', timezone: 'Pacific/Auckland' })
+
+		expect(lookups).toHaveLength(2)
+		expect(lookups[1]).not.toEqual(lookups[0])
 	})
 
 	test('a label lookup reads only the lookup period, and its partitions', async () => {
@@ -933,6 +1000,82 @@ describe('cache', () => {
 		const result = await analytics.query(ordersQuery, ctx)
 
 		expect(result.totals.orders).toBe(3)
+	})
+
+	test('a key hashes the same identity text from release to release (apps persist keys)', async () => {
+		const keys: string[] = []
+		const o = table<Order>('orders')
+		const ordersOnly = defineDataset({
+			key: 'orders',
+			label: 'Orders',
+			description: 'One row per order.',
+			from: o,
+			tenantColumn: o.col('tenantId'),
+			time: { created: { column: o.col('createdAt'), label: 'Created' } },
+			measures: {
+				orders: measure.count({ label: 'Orders' }),
+				revenue: measure.sum(o.col('amount'), { label: 'Revenue' })
+			},
+			dimensions: {
+				status: dimension.enum(o.col('status'), {
+					label: 'Status',
+					labels: { PAID: 'Paid', OPEN: 'Open', REFUNDED: 'Refunded' }
+				})
+			}
+		})
+		const analytics = createAnalytics({
+			datasets: [ordersOnly],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			timezone: () => 'Europe/Copenhagen',
+			rowScope: () => ({
+				where: eq(o.col('status'), 'PAID'),
+				cacheKey: 'paid-only'
+			}),
+			currency: () => 'EUR',
+			now: () => new Date('2026-10-20T12:00:00Z'),
+			cache: {
+				get: (key) => {
+					keys.push(key)
+					return undefined
+				},
+				set: () => {}
+			}
+		})
+		const hashed: string[] = []
+		const digest = crypto.subtle.digest.bind(crypto.subtle)
+		const spy = spyOn(crypto.subtle, 'digest').mockImplementation(
+			(algorithm, data) => {
+				hashed.push(new TextDecoder().decode(data as Uint8Array))
+				return digest(algorithm, data)
+			}
+		)
+		try {
+			await analytics.query(
+				{
+					dataset: 'orders',
+					measures: ['orders', 'revenue'],
+					groupBy: ['status'],
+					filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }],
+					period: { last: { days: 7 } },
+					compareToPrevious: true
+				},
+				{ tenantId: 't1' }
+			)
+		} finally {
+			spy.mockRestore()
+		}
+
+		const [text] = hashed
+		expect(hashed).toHaveLength(1)
+		expect(keys).toEqual([`measurr:orders:${await sha256(text ?? '')}`])
+		expect(
+			text?.replace(/"definition":"[0-9a-f]{64}"/, '"definition":"…"')
+		).toBe(
+			'{"currency":"single:EUR","definition":"…","period":["2026-10-14","2026-10-20"],"previous":["2026-10-07","2026-10-13"],"query":{"compare":"previousPeriod","compareToPrevious":true,"dataset":"orders","filters":[{"dimension":"status","op":"in","values":["PAID"]}],"groupBy":["status"],"groupingSets":null,"limit":20,"measures":["orders","revenue"],"period":{"last":{"days":7}},"sort":null,"time":"created","totals":true},"rowScope":"paid-only","tenant":"t1","timezone":"Europe/Copenhagen"}'
+		)
 	})
 })
 
