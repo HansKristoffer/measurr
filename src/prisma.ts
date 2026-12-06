@@ -409,23 +409,36 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 						: true)
 			)
 			if (!back) continue
-			const [first, second] =
-				model.name <= other.name
-					? [model.name, other.name]
-					: [other.name, model.name]
-			const firstModel = modelsByName.get(first)
-			const tableName = `_${field.relationName ?? `${first}To${second}`}`
-			const schema = firstModel?.schema
-			implicitJoinTables.set(dbTableKey(schema, tableName), {
-				tableName,
-				schema,
-				modelA: first,
-				modelB: second
-			})
+			const table = implicitJoinTable(
+				modelsByName,
+				model.name,
+				other.name,
+				field
+			)
+			implicitJoinTables.set(dbTableKey(table.schema, table.tableName), table)
 		}
 	}
 
 	return { modelsByName, modelsByDbTable, implicitJoinTables, slim }
+}
+
+/**
+ * Prisma's implicit many-to-many table between two models: `_<relationName>`, or
+ * `_<A>To<B>` with the model names sorted, in model A's schema; `"A"` references model A.
+ */
+function implicitJoinTable(
+	modelsByName: ReadonlyMap<string, NormalizedModel>,
+	model: string,
+	other: string,
+	field: NormalizedField
+): ImplicitJoinTableMeta {
+	const [modelA, modelB] = model <= other ? [model, other] : [other, model]
+	return {
+		tableName: `_${field.relationName ?? `${modelA}To${modelB}`}`,
+		schema: modelsByName.get(modelA)?.schema,
+		modelA,
+		modelB
+	}
 }
 
 /** A list relation without foreign keys; on the slim runtime model, any relation (see `slim`). */
@@ -711,17 +724,18 @@ export function prismaTables<Models extends Record<string, object>>(
 				)
 			}
 
-			const parentIsA = parentModelName <= targetModelName
-			const [firstModelName, secondModelName] = parentIsA
-				? [parentModelName, targetModelName]
-				: [targetModelName, parentModelName]
-			const firstModel = getModel(firstModelName)
-			const joinTableName = `_${field.relationName ?? `${firstModelName}To${secondModelName}`}`
-			const linkTable = defineTable<{ A: string; B: string }>(joinTableName, {
-				...(firstModel.schema !== undefined && { schema: firstModel.schema }),
+			const link = implicitJoinTable(
+				schema.modelsByName,
+				parentModelName,
+				targetModelName,
+				field
+			)
+			const linkTable = defineTable<{ A: string; B: string }>(link.tableName, {
+				...(link.schema !== undefined && { schema: link.schema }),
 				...(options?.alias !== undefined && { alias: options.alias })
 			})
 
+			const parentIsA = link.modelA === parentModelName
 			const parentJoinCol = parentIsA ? 'A' : 'B'
 			const targetJoinCol = parentIsA ? 'B' : 'A'
 			const parentIdCol = parentModel.idField.dbName
@@ -775,51 +789,39 @@ export type AssertPrismaSchemaOptions = {
 	timestamps?: 'utc' | 'timestamptz' | undefined
 }
 
+/** The tables and expressions `dataset` reads, with each joined table's `ON` clause. */
 function collectDatasetNodes(dataset: AnyDataset): {
 	tables: Set<TableRef>
 	nodes: ExprNode[]
 } {
 	const tables = new Set<TableRef>()
-	const nodes: ExprNode[] = []
+	const queue: ExprNode[] = []
 	const recordTable = (ref: TableRef) => {
-		let cur: TableRef | undefined = ref
-		while (cur && !tables.has(cur)) {
+		for (
+			let cur: TableRef | undefined = ref;
+			cur && !tables.has(cur);
+			cur = cur.join?.parent
+		) {
 			tables.add(cur)
-			if (cur.join) {
-				nodes.push(cur.join.on)
-				cur = cur.join.parent
-			} else {
-				cur = undefined
-			}
+			if (cur.join) queue.push(cur.join.on)
 		}
 	}
 
 	recordTable(dataset.from)
-	for (const { node } of datasetExpressions(dataset)) nodes.push(node)
+	for (const { node } of datasetExpressions(dataset)) queue.push(node)
 
-	// Recursively walk every expression to find columns, joined tables, and EXISTS subqueries.
-	const seenNodes = new Set<ExprNode>()
-	const queue = [...nodes]
-	while (queue.length > 0) {
-		const next = queue.pop()
-		if (!next || seenNodes.has(next)) continue
-		seenNodes.add(next)
+	const nodes = new Set<ExprNode>()
+	for (let next = queue.pop(); next; next = queue.pop()) {
+		if (nodes.has(next)) continue
+		nodes.add(next)
 		walk(next, (inner) => {
-			if (inner.kind === 'column') {
-				const before = tables.size
-				recordTable(inner.table)
-				if (tables.size > before) {
-					for (const added of nodes) {
-						if (!seenNodes.has(added)) queue.push(added)
-					}
-				}
-			} else if (inner.kind === 'exists') {
+			if (inner.kind === 'column' || inner.kind === 'exists') {
 				recordTable(inner.table)
 			}
 		})
 	}
 
-	return { tables, nodes: [...seenNodes] }
+	return { tables, nodes: [...nodes] }
 }
 
 /**
