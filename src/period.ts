@@ -629,7 +629,7 @@ export function hasWholeHourOffsets(
 	return true
 }
 
-function localHourKey(instant: Date, timezone: string): IsoHour {
+export function localHourKey(instant: Date, timezone: string): IsoHour {
 	const day = localDate(instant, timezone)
 	const hour = localHour(instant, timezone)
 	return `${day}T${TWO_DIGITS[hour]}:00` as IsoHour
@@ -665,7 +665,7 @@ export function startOfLocalHour(isoHour: IsoHour, timezone: string): Date {
 	return new Date(lo)
 }
 
-function floorBucketKey(
+export function floorBucketKey(
 	value: string,
 	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
 ): string {

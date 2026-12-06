@@ -35,7 +35,13 @@ import {
 	someNode,
 	walk
 } from './expr.js'
-import { addDays, isoWeekday, localDate, localHour } from './period.js'
+import {
+	floorBucketKey,
+	isoWeekday,
+	localDate,
+	localHour,
+	localHourKey
+} from './period.js'
 import { type Tenant, allTenants } from './plan.js'
 import { type Shared, share } from './share.js'
 import { didYouMeanSuffix } from './suggest.js'
@@ -3774,24 +3780,13 @@ function evalNode(node: EvalNode, scope: Scope, context: Context): unknown {
 		case 'timeBucket': {
 			const instant = toInstant(evalNode(node.item, scope, context))
 			if (!instant) return null
-			const day = localDate(instant, node.timezone)
-			switch (node.unit) {
-				case 'hour':
-					return `${day}T${String(localHour(instant, node.timezone)).padStart(2, '0')}:00`
-				case 'day':
-					return day
-				case 'week':
-					return addDays(day, -(isoWeekday(day) - 1))
-				case 'month':
-					return `${day.slice(0, 8)}01`
-				case 'quarter': {
-					const month = Number(day.slice(5, 7))
-					const quarterStart = Math.floor((month - 1) / 3) * 3 + 1
-					return `${day.slice(0, 4)}-${String(quarterStart).padStart(2, '0')}-01`
-				}
-				default:
-					return `${day.slice(0, 4)}-01-01`
-			}
+			const tz = node.timezone
+			return floorBucketKey(
+				node.unit === 'hour'
+					? localHourKey(instant, tz)
+					: localDate(instant, tz),
+				node.unit
+			)
 		}
 		case 'timePart': {
 			const instant = toInstant(evalNode(node.item, scope, context))
