@@ -381,12 +381,21 @@ describe('a source over rows in memory', () => {
 										code: '1',
 										score: 20,
 										createdAt: t2
+									},
+									// Infinity equals itself, as in Postgres.
+									{
+										id: Number.POSITIVE_INFINITY,
+										tenantId: 'A',
+										code: '1',
+										score: null,
+										createdAt: t1
 									}
 								]
 							: [
 									// Numeric `itemId: 1` matching string `id: '1'` across join/exists.
 									{ id: 'n1', itemId: 1, active: true },
-									{ id: 'n2', itemId: '3', active: false }
+									{ id: 'n2', itemId: '3', active: false },
+									{ id: 'n3', itemId: Number.POSITIVE_INFINITY, active: true }
 								]
 				})
 			},
@@ -405,13 +414,14 @@ describe('a source over rows in memory', () => {
 			{}
 		)
 		expect(result.totals).toEqual({
-			count: 2,
+			count: 3,
 			distinctDates: 1,
-			withActiveNote: 2
+			withActiveNote: 3
 		})
 		expect(result.rows.map((r) => [r.noteId.key, r.count]).sort()).toEqual([
 			['n1', 1],
-			['n2', 1]
+			['n2', 1],
+			['n3', 1]
 		])
 	})
 

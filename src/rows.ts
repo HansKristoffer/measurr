@@ -3206,22 +3206,9 @@ function applyJoin(
 		let matched = false
 		const candidates = plan.candidates(outer)
 		if (candidates.length > 0) {
-			const outerVal = plan.outerVal(outer)
 			for (let c = 0; c < candidates.length; c++) {
-				const candidate = candidates[c] as Scope
-				const innerRow = candidate[0] ?? null
-				if (plan.directSameType && outerVal !== null) {
-					const innerVal = plan.innerVal(candidate)
-					if (typeof outerVal === typeof innerVal) {
-						const merged = outer.slice()
-						merged[joinSlot] = innerRow
-						out.push(merged)
-						matched = true
-						continue
-					}
-				}
 				for (let s = 0; s < joinSlot; s++) scratch[s] = outer[s] ?? null
-				scratch[joinSlot] = innerRow
+				scratch[joinSlot] = (candidates[c] as Scope)[0] ?? null
 				if (isTrue(evalNode(plan.condition, scratch, context))) {
 					out.push(scratch.slice())
 					matched = true
@@ -3307,15 +3294,6 @@ async function prepareExists(
 	context.exists.set(exists, (outerScope) => {
 		const candidates = plan.candidates(outerScope)
 		if (candidates.length === 0) return false
-		if (plan.directSameType) {
-			const outerVal = plan.outerVal(outerScope)
-			if (outerVal !== null) {
-				for (let c = 0; c < candidates.length; c++) {
-					const candidate = candidates[c] as Scope
-					if (typeof outerVal === typeof plan.innerVal(candidate)) return true
-				}
-			}
-		}
 		for (let s = 0; s < baseSlot; s++) scratch[s] = outerScope[s] ?? null
 		for (let c = 0; c < candidates.length; c++) {
 			const candidate = candidates[c] as Scope
@@ -3336,10 +3314,6 @@ const isIndexable = (value: unknown): value is string | number | bigint =>
 type MatchPlan = {
 	condition: EvalNode
 	candidates: (outer: Scope) => readonly Scope[]
-	/** True when the entire condition is just the indexed equality conjunct. */
-	directSameType: boolean
-	outerVal: (outer: Scope) => unknown
-	innerVal: (inner: Scope) => unknown
 }
 
 /**
@@ -3401,13 +3375,6 @@ function buildMatchPlan(
 	const empty: readonly Scope[] = []
 	return {
 		condition: compiledCondition,
-		directSameType: Boolean(indexed && parts.length === 1),
-		outerVal: compiledOuterKey
-			? (outer) => evalNode(compiledOuterKey, outer, context)
-			: () => null,
-		innerVal: compiledInnerKey
-			? (candidate) => evalNode(compiledInnerKey, candidate, context)
-			: () => null,
 		candidates:
 			indexed && compiledOuterKey
 				? (outer) => {
@@ -3453,48 +3420,7 @@ function groupBy(
 	const dateSymbols = new Map<number, symbol>()
 	const result: Scope[][] = []
 
-	if (keys.length === 1) {
-		const k0 = keys[0] as EvalNode
-		const groups = new Map<unknown, Scope[]>()
-		for (let i = 0; i < scopes.length; i++) {
-			const scope = scopes[i] as Scope
-			const id = mapKey(evalNode(k0, scope, context), dateSymbols)
-			let group = groups.get(id)
-			if (!group) {
-				group = []
-				groups.set(id, group)
-				result.push(group)
-			}
-			group.push(scope)
-		}
-		return result
-	}
-
-	if (keys.length === 2) {
-		const k0 = keys[0] as EvalNode
-		const k1 = keys[1] as EvalNode
-		const root = new Map<unknown, Map<unknown, Scope[]>>()
-		for (let i = 0; i < scopes.length; i++) {
-			const scope = scopes[i] as Scope
-			const id0 = mapKey(evalNode(k0, scope, context), dateSymbols)
-			let sub = root.get(id0)
-			if (!sub) {
-				sub = new Map()
-				root.set(id0, sub)
-			}
-			const id1 = mapKey(evalNode(k1, scope, context), dateSymbols)
-			let group = sub.get(id1)
-			if (!group) {
-				group = []
-				sub.set(id1, group)
-				result.push(group)
-			}
-			group.push(scope)
-		}
-		return result
-	}
-
-	// General multi-key grouping via nested Maps (e.g. two open dimensions with key + label).
+	// Nested Maps, one level per key, so no key is serialized.
 	type TrieNode = Map<unknown, TrieNode | Scope[]>
 	const root: TrieNode = new Map()
 	const last = keys.length - 1
@@ -3945,13 +3871,13 @@ function compare(a: unknown, b: unknown): number | null {
 		return a < b ? -1 : a > b ? 1 : 0
 	}
 	if (typeof a === 'number' && typeof b === 'number') {
-		return Number.isNaN(a) || Number.isNaN(b) ? null : a - b
+		return Number.isNaN(a) || Number.isNaN(b) ? null : subtract(a, b)
 	}
 	if (a instanceof Date || b instanceof Date) {
 		const x = toInstant(a)
 		if (!x) return null
 		const y = toInstant(b)
-		return y ? x.getTime() - y.getTime() : null
+		return y ? subtract(x.getTime(), y.getTime()) : null
 	}
 	if (typeof a === 'boolean' || typeof b === 'boolean') {
 		const x = toBoolean(a)
@@ -3962,8 +3888,11 @@ function compare(a: unknown, b: unknown): number | null {
 	const x = decodeNumber(a)
 	if (x === null) return null
 	const y = decodeNumber(b)
-	return y === null ? null : x - y
+	return y === null ? null : subtract(x, y)
 }
+
+/** `a - b`, but zero for equal values: `Infinity - Infinity` is NaN, and SQL has them equal. */
+const subtract = (a: number, b: number) => (a === b ? 0 : a - b)
 
 /** For ORDER BY: null sorts after every value, as in Postgres. */
 function compareForOrder(a: unknown, b: unknown): number {
