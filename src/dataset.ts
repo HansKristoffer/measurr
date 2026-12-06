@@ -18,6 +18,7 @@ import {
 	type IsoHour,
 	type PeriodInput,
 	type PeriodRange,
+	type TimeBucketKey,
 	resolvePeriod
 } from './period.js'
 import type { AnyRollup } from './rollup.js'
@@ -376,6 +377,143 @@ function formulaRef(input: string | number): FormulaTerm<string> {
 	return new FormulaTerm({ kind: 'ref', key: input }, [input])
 }
 
+/**
+ * `ratio`, `formula` and `resolved` scoped to measure keys `Base`: `string` on `measure`, the
+ * dataset's SQL measure keys in `derivedMeasures`.
+ */
+export type DerivedMeasureHelpers<Base extends string> = {
+	/**
+	 * One measure of this dataset over another, computed after aggregation. Both keys must be
+	 * measures of the same dataset; `defineDataset` checks them.
+	 */
+	ratio<
+		const A extends Base,
+		const B extends Base,
+		Access extends string = never
+	>(
+		numerator: A,
+		denominator: B,
+		options: Described<Access>
+	): RatioMeasure<A, B> & Marked<NoInfer<Access>>
+	/**
+	 * Post-aggregation arithmetic over other SQL measures of this dataset (`+`, `-`, `*`, `/`).
+	 * `defineDataset` checks that every referenced measure exists without cycles.
+	 */
+	formula: {
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result: 'money'; unit: 'minor' }
+		): FormulaMeasure<'money', Refs, 'minor'> & Marked<NoInfer<Access>>
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result: 'money'; unit: 'major' }
+		): FormulaMeasure<'money', Refs, 'major'> & Marked<NoInfer<Access>>
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result?: 'number' | undefined }
+		): FormulaMeasure<'number', Refs, undefined> & Marked<NoInfer<Access>>
+		<Refs extends Base, Access extends string = never>(
+			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
+			options: Described<Access> & { result: 'ratio' }
+		): FormulaMeasure<'ratio', Refs, undefined> & Marked<NoInfer<Access>>
+	}
+	/**
+	 * A value the app computes after the query runs, for numbers one statement cannot give:
+	 * another database, a forecast, a per-day average. `uses` names the measures of this
+	 * dataset the resolver reads from each row; they are fetched even when the query does not
+	 * ask for them. The code goes in `createAnalytics({ resolvers })`. Queries cannot sort by
+	 * it, since the database limits the rows before the value exists.
+	 */
+	resolved: {
+		<Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'minor'
+				uses?: undefined
+			}
+		): ResolvedMeasure<'money', never, 'minor'> & Marked<NoInfer<Access>>
+		<Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'major'
+				uses?: undefined
+			}
+		): ResolvedMeasure<'money', never, 'major'> & Marked<NoInfer<Access>>
+		<const U extends Base, Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'minor'
+				uses: readonly U[]
+			}
+		): ResolvedMeasure<'money', U, 'minor'> & Marked<NoInfer<Access>>
+		<const U extends Base, Access extends string = never>(
+			options: Described<Access> & {
+				result: 'money'
+				unit: 'major'
+				uses: readonly U[]
+			}
+		): ResolvedMeasure<'money', U, 'major'> & Marked<NoInfer<Access>>
+		<R extends 'count' | 'number' | 'ratio', Access extends string = never>(
+			options: Described<Access> & { result: R; uses?: undefined }
+		): ResolvedMeasure<R, never, undefined> & Marked<NoInfer<Access>>
+		<
+			R extends 'count' | 'number' | 'ratio',
+			const U extends Base,
+			Access extends string = never
+		>(
+			options: Described<Access> & { result: R; uses: readonly U[] }
+		): ResolvedMeasure<R, U, undefined> & Marked<NoInfer<Access>>
+	}
+}
+
+const derivedMeasureHelpers: DerivedMeasureHelpers<string> = {
+	ratio: (numerator, denominator, options) => ({
+		kind: 'ratio',
+		result: 'ratio',
+		label: options.label,
+		description: options.description,
+		access: options.access,
+		numerator,
+		denominator
+	}),
+	formula: ((
+		build: (ref: FormulaRef<string>) => FormulaTerm<string>,
+		options: Described & {
+			result?: 'number' | 'ratio' | 'money' | undefined
+			unit?: MoneyUnit | undefined
+		}
+	): FormulaMeasure => {
+		const built = build(formulaRef)
+		return {
+			kind: 'formula',
+			result: options.result ?? 'number',
+			moneyUnit:
+				options.result === 'money' ? (options.unit ?? 'major') : undefined,
+			label: options.label,
+			description: options.description,
+			access: options.access,
+			expr: built.expr,
+			refs: [...new Set(built.used)]
+		}
+	}) as DerivedMeasureHelpers<string>['formula'],
+	resolved: ((
+		options: Described & {
+			result: MeasureResult
+			unit?: MoneyUnit | undefined
+			uses?: readonly string[] | undefined
+		}
+	): ResolvedMeasure => ({
+		kind: 'resolved',
+		result: options.result,
+		moneyUnit:
+			options.result === 'money' ? (options.unit ?? 'major') : undefined,
+		label: options.label,
+		description: options.description,
+		access: options.access,
+		uses: options.uses ?? []
+	})) as DerivedMeasureHelpers<string>['resolved']
+}
+
 export const measure = {
 	/** Number of rows, optionally only those matching `where`. */
 	count<Access extends string = never>(
@@ -457,140 +595,7 @@ export const measure = {
 		}
 	},
 
-	/**
-	 * One measure of this dataset over another, computed after aggregation. Both keys must be
-	 * measures of the same dataset; `defineDataset` checks them.
-	 */
-	ratio<
-		const A extends string,
-		const B extends string,
-		Access extends string = never
-	>(
-		numerator: A,
-		denominator: B,
-		options: Described<Access>
-	): RatioMeasure<A, B> & Marked<NoInfer<Access>> {
-		return {
-			kind: 'ratio',
-			result: 'ratio',
-			label: options.label,
-			description: options.description,
-			access: options.access,
-			numerator,
-			denominator
-		}
-	},
-
-	formula,
-	resolved
-}
-
-/**
- * Post-aggregation arithmetic over other SQL measures of this dataset (`+`, `-`, `*`, `/`).
- * `defineDataset` checks that every referenced measure exists without cycles.
- */
-function formula<Refs extends string, Access extends string = never>(
-	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
-	options: Described<Access> & { result: 'money'; unit: 'minor' }
-): FormulaMeasure<'money', Refs, 'minor'> & Marked<NoInfer<Access>>
-function formula<Refs extends string, Access extends string = never>(
-	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
-	options: Described<Access> & { result: 'money'; unit: 'major' }
-): FormulaMeasure<'money', Refs, 'major'> & Marked<NoInfer<Access>>
-function formula<Refs extends string, Access extends string = never>(
-	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
-	options: Described<Access> & { result?: 'number' | undefined }
-): FormulaMeasure<'number', Refs, undefined> & Marked<NoInfer<Access>>
-function formula<Refs extends string, Access extends string = never>(
-	build: (ref: FormulaRef<string>) => FormulaTerm<Refs>,
-	options: Described<Access> & { result: 'ratio' }
-): FormulaMeasure<'ratio', Refs, undefined> & Marked<NoInfer<Access>>
-function formula(
-	build: (ref: FormulaRef<string>) => FormulaTerm<string>,
-	options: Described & {
-		result?: 'number' | 'ratio' | 'money' | undefined
-		unit?: MoneyUnit | undefined
-	}
-): FormulaMeasure {
-	const built = build(formulaRef)
-	return {
-		kind: 'formula',
-		result: options.result ?? 'number',
-		moneyUnit:
-			options.result === 'money' ? (options.unit ?? 'major') : undefined,
-		label: options.label,
-		description: options.description,
-		access: options.access,
-		expr: built.expr,
-		refs: [...new Set(built.used)]
-	}
-}
-
-/**
- * A value the app computes after the query runs, for numbers one statement cannot give:
- * another database, a forecast, a per-day average. `uses` names the measures of this dataset
- * the resolver reads from each row; they are fetched even when the query does not ask for
- * them. The code goes in `createAnalytics({ resolvers })`. Queries cannot sort by it, since
- * the database limits the rows before the value exists.
- */
-function resolved<Access extends string = never>(
-	options: Described<Access> & {
-		result: 'money'
-		unit: 'minor'
-		uses?: undefined
-	}
-): ResolvedMeasure<'money', never, 'minor'> & Marked<NoInfer<Access>>
-function resolved<Access extends string = never>(
-	options: Described<Access> & {
-		result: 'money'
-		unit: 'major'
-		uses?: undefined
-	}
-): ResolvedMeasure<'money', never, 'major'> & Marked<NoInfer<Access>>
-function resolved<const U extends string, Access extends string = never>(
-	options: Described<Access> & {
-		result: 'money'
-		unit: 'minor'
-		uses: readonly U[]
-	}
-): ResolvedMeasure<'money', U, 'minor'> & Marked<NoInfer<Access>>
-function resolved<const U extends string, Access extends string = never>(
-	options: Described<Access> & {
-		result: 'money'
-		unit: 'major'
-		uses: readonly U[]
-	}
-): ResolvedMeasure<'money', U, 'major'> & Marked<NoInfer<Access>>
-function resolved<
-	R extends 'count' | 'number' | 'ratio',
-	Access extends string = never
->(
-	options: Described<Access> & { result: R; uses?: undefined }
-): ResolvedMeasure<R, never, undefined> & Marked<NoInfer<Access>>
-function resolved<
-	R extends 'count' | 'number' | 'ratio',
-	const U extends string,
-	Access extends string = never
->(
-	options: Described<Access> & { result: R; uses: readonly U[] }
-): ResolvedMeasure<R, U, undefined> & Marked<NoInfer<Access>>
-function resolved(
-	options: Described & {
-		result: MeasureResult
-		unit?: MoneyUnit | undefined
-		uses?: readonly string[] | undefined
-	}
-): ResolvedMeasure {
-	return {
-		kind: 'resolved',
-		result: options.result,
-		moneyUnit:
-			options.result === 'money' ? (options.unit ?? 'major') : undefined,
-		label: options.label,
-		description: options.description,
-		access: options.access,
-		uses: options.uses ?? []
-	}
+	...derivedMeasureHelpers
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -862,6 +867,66 @@ type EnumKeyFor<V, K extends string> = [NonNullable<V>] extends [never]
 		? K
 		: NonNullable<V> & string
 
+/** `timeBucket` and `timePart` scoped to time fields `T`. */
+type TimeDimensionHelpers<T extends string> = {
+	/** Hour, day, ISO week (starting Monday), month, quarter or year of a time field, in the tenant's timezone. */
+	timeBucket<
+		const Time extends T,
+		const U extends TimeBucketUnit,
+		G extends boolean = boolean,
+		F extends boolean = boolean,
+		Access extends string = never
+	>(
+		time: Time,
+		unit: U,
+		options?: TimeDimensionOptions<G, F, BucketKeyOf<U>, Access>
+	): TimeBucketDimension<Time, U> & DimensionAccess<G, F, NoInfer<Access>>
+	/** ISO weekday (1 = Monday) or hour (0-23) of a time field, in the tenant's timezone. */
+	timePart<
+		const Time extends T,
+		G extends boolean = boolean,
+		F extends boolean = boolean,
+		Access extends string = never
+	>(
+		time: Time,
+		part: TimePartName,
+		options?: TimeDimensionOptions<G, F, number, Access>
+	): TimePartDimension<Time> & DimensionAccess<G, F, NoInfer<Access>>
+}
+
+const timeDimensions = {
+	timeBucket: (
+		time: string,
+		unit: TimeBucketUnit,
+		options?: TimeDimensionOptions<boolean, boolean, TimeBucketKey, string>
+	): TimeBucketDimension => ({
+		...base({
+			...options,
+			label: options?.label ?? unit[0]?.toUpperCase() + unit.slice(1)
+		}),
+		category: 'time',
+		kind: 'timeBucket',
+		time,
+		unit,
+		labelFor: options?.labelFor
+	}),
+	timePart: (
+		time: string,
+		part: TimePartName,
+		options?: TimeDimensionOptions<boolean, boolean, number, string>
+	): TimePartDimension => ({
+		...base({
+			...options,
+			label: options?.label ?? (part === 'isodow' ? 'Weekday' : 'Hour')
+		}),
+		category: 'numeric',
+		kind: 'timePart',
+		time,
+		part,
+		labelFor: options?.labelFor
+	})
+} as TimeDimensionHelpers<string>
+
 export const dimension = {
 	/**
 	 * A column holding one value of a closed set, such as a Prisma enum. `labels` autocompletes
@@ -1059,54 +1124,7 @@ export const dimension = {
 		})
 	},
 
-	/** Hour, day, ISO week (starting Monday), month, quarter or year of a time field, in the tenant's timezone. */
-	timeBucket<
-		const T extends string,
-		const U extends TimeBucketUnit,
-		G extends boolean = boolean,
-		F extends boolean = boolean,
-		Access extends string = never
-	>(
-		time: T,
-		unit: U,
-		options?: TimeDimensionOptions<G, F, BucketKeyOf<U>, Access>
-	): TimeBucketDimension<T, U> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess<G, F, Access, TimeBucketDimension<T, U>>({
-			...base({
-				...options,
-				label: options?.label ?? unit[0]?.toUpperCase() + unit.slice(1)
-			}),
-			category: 'time',
-			kind: 'timeBucket',
-			time,
-			unit,
-			labelFor: options?.labelFor
-		})
-	},
-
-	/** ISO weekday (1 = Monday) or hour (0-23) of a time field, in the tenant's timezone. */
-	timePart<
-		const T extends string,
-		G extends boolean = boolean,
-		F extends boolean = boolean,
-		Access extends string = never
-	>(
-		time: T,
-		part: TimePartName,
-		options?: TimeDimensionOptions<G, F, number, Access>
-	): TimePartDimension<T> & DimensionAccess<G, F, NoInfer<Access>> {
-		return withAccess<G, F, Access, TimePartDimension<T>>({
-			...base({
-				...options,
-				label: options?.label ?? (part === 'isodow' ? 'Weekday' : 'Hour')
-			}),
-			category: 'numeric',
-			kind: 'timePart',
-			time,
-			part,
-			labelFor: options?.labelFor
-		})
-	}
+	...timeDimensions
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1329,104 +1347,12 @@ export type AnyDataset = Dataset<
 	string
 >
 
-/** Autocomplete-friendly `ratio`, `formula` and `resolved` builders scoped to SQL measure keys `Base`. */
-export type DerivedMeasureHelpers<Base extends string> = {
-	ratio<
-		const A extends Base,
-		const B extends Base,
-		Access extends string = never
-	>(
-		numerator: A,
-		denominator: B,
-		options: Described<Access>
-	): RatioMeasure<A, B> & Marked<NoInfer<Access>>
-	formula: {
-		<Refs extends Base, Access extends string = never>(
-			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
-			options: Described<Access> & { result: 'money'; unit: 'minor' }
-		): FormulaMeasure<'money', Refs, 'minor'> & Marked<NoInfer<Access>>
-		<Refs extends Base, Access extends string = never>(
-			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
-			options: Described<Access> & { result: 'money'; unit: 'major' }
-		): FormulaMeasure<'money', Refs, 'major'> & Marked<NoInfer<Access>>
-		<Refs extends Base, Access extends string = never>(
-			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
-			options: Described<Access> & { result?: 'number' | undefined }
-		): FormulaMeasure<'number', Refs, undefined> & Marked<NoInfer<Access>>
-		<Refs extends Base, Access extends string = never>(
-			build: (ref: FormulaRef<Base>) => FormulaTerm<Refs>,
-			options: Described<Access> & { result: 'ratio' }
-		): FormulaMeasure<'ratio', Refs, undefined> & Marked<NoInfer<Access>>
-	}
-	resolved: {
-		<Access extends string = never>(
-			options: Described<Access> & {
-				result: 'money'
-				unit: 'minor'
-				uses?: undefined
-			}
-		): ResolvedMeasure<'money', never, 'minor'> & Marked<NoInfer<Access>>
-		<Access extends string = never>(
-			options: Described<Access> & {
-				result: 'money'
-				unit: 'major'
-				uses?: undefined
-			}
-		): ResolvedMeasure<'money', never, 'major'> & Marked<NoInfer<Access>>
-		<const U extends Base, Access extends string = never>(
-			options: Described<Access> & {
-				result: 'money'
-				unit: 'minor'
-				uses: readonly U[]
-			}
-		): ResolvedMeasure<'money', U, 'minor'> & Marked<NoInfer<Access>>
-		<const U extends Base, Access extends string = never>(
-			options: Described<Access> & {
-				result: 'money'
-				unit: 'major'
-				uses: readonly U[]
-			}
-		): ResolvedMeasure<'money', U, 'major'> & Marked<NoInfer<Access>>
-		<R extends 'count' | 'number' | 'ratio', Access extends string = never>(
-			options: Described<Access> & { result: R; uses?: undefined }
-		): ResolvedMeasure<R, never, undefined> & Marked<NoInfer<Access>>
-		<
-			R extends 'count' | 'number' | 'ratio',
-			const U extends Base,
-			Access extends string = never
-		>(
-			options: Described<Access> & { result: R; uses: readonly U[] }
-		): ResolvedMeasure<R, U, undefined> & Marked<NoInfer<Access>>
-	}
-}
-
-/** Autocomplete-friendly `dimension` builders with `timeBucket` and `timePart` scoped to `T`. */
+/** `dimension` with `timeBucket` and `timePart` scoped to time fields `T`. */
 export type DimensionHelpers<T extends string> = Omit<
 	typeof dimension,
-	'timeBucket' | 'timePart'
-> & {
-	timeBucket<
-		const Time extends T,
-		const U extends TimeBucketUnit,
-		G extends boolean = boolean,
-		F extends boolean = boolean,
-		Access extends string = never
-	>(
-		time: Time,
-		unit: U,
-		options?: TimeDimensionOptions<G, F, BucketKeyOf<U>, Access>
-	): TimeBucketDimension<Time, U> & DimensionAccess<G, F, NoInfer<Access>>
-	timePart<
-		const Time extends T,
-		G extends boolean = boolean,
-		F extends boolean = boolean,
-		Access extends string = never
-	>(
-		time: Time,
-		part: TimePartName,
-		options?: TimeDimensionOptions<G, F, number, Access>
-	): TimePartDimension<Time> & DimensionAccess<G, F, NoInfer<Access>>
-}
+	keyof TimeDimensionHelpers<string>
+> &
+	TimeDimensionHelpers<T>
 
 type MergeMeasures<M, DM> = [keyof DM] extends [never]
 	? M
@@ -1731,11 +1657,7 @@ export function defineDataset(
 		}
 	}
 
-	const derived = definition.derivedMeasures?.({
-		ratio: measure.ratio,
-		formula: measure.formula,
-		resolved: measure.resolved
-	} as DerivedMeasureHelpers<SqlMeasureKey<Record<string, AnyMeasure>>>)
+	const derived = definition.derivedMeasures?.(derivedMeasureHelpers)
 	if (derived) {
 		for (const key of Object.keys(derived)) {
 			if (Object.hasOwn(definition.measures, key)) {
