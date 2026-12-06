@@ -1330,136 +1330,6 @@ export function planGroupedComparison(
 	}
 }
 
-/** Flattens top-level AND nodes and intersects multiple `[start, end)` timestamp bounds per column. */
-export function intersectTimeBounds(where: readonly ExprNode[]): ExprNode[] {
-	const flat: ExprNode[] = []
-	const pushFlat = (node: ExprNode) => {
-		if (node.kind === 'logical' && node.op === 'and') {
-			for (const item of node.items) pushFlat(item)
-		} else {
-			flat.push(node)
-		}
-	}
-	for (const node of where) pushFlat(node)
-
-	type BoundInfo = {
-		column: Extract<ExprNode, { kind: 'column' }>
-		start: Date | null
-		end: Date | null
-		firstIndex: number
-		count: number
-	}
-	const byCol = new Map<object, Map<string, BoundInfo>>()
-	const isTimeBound = (
-		node: ExprNode
-	): node is {
-		kind: 'compare'
-		op: '>=' | '<'
-		left: Extract<ExprNode, { kind: 'column' }>
-		right: { kind: 'param'; value: Date }
-	} =>
-		node.kind === 'compare' &&
-		(node.op === '>=' || node.op === '<') &&
-		node.left.kind === 'column' &&
-		node.right.kind === 'param' &&
-		node.right.value instanceof Date
-
-	for (let i = 0; i < flat.length; i++) {
-		const node = flat[i]
-		if (!node || !isTimeBound(node)) continue
-		let cols = byCol.get(node.left.table)
-		if (!cols) {
-			cols = new Map()
-			byCol.set(node.left.table, cols)
-		}
-		let info = cols.get(node.left.column)
-		if (!info) {
-			info = {
-				column: node.left,
-				start: null,
-				end: null,
-				firstIndex: i,
-				count: 0
-			}
-			cols.set(node.left.column, info)
-		}
-		info.count++
-		if (node.op === '>=') {
-			if (
-				info.start === null ||
-				node.right.value.getTime() > info.start.getTime()
-			) {
-				info.start = node.right.value
-			}
-		} else if (
-			info.end === null ||
-			node.right.value.getTime() < info.end.getTime()
-		) {
-			info.end = node.right.value
-		}
-	}
-
-	// Fast path: no column has overlapping bounds (>2 or inverted) to intersect.
-	let hasIntersection = false
-	for (const cols of byCol.values()) {
-		for (const info of cols.values()) {
-			if (
-				info.count > 2 ||
-				(info.start !== null &&
-					info.end !== null &&
-					info.start.getTime() >= info.end.getTime()) ||
-				(info.count === 2 && (info.start === null || info.end === null))
-			) {
-				hasIntersection = true
-				break
-			}
-		}
-		if (hasIntersection) break
-	}
-	if (!hasIntersection) return [...where]
-
-	const out: ExprNode[] = []
-	const emitted = new Set<BoundInfo>()
-	for (let i = 0; i < flat.length; i++) {
-		const node = flat[i]
-		if (!node) continue
-		if (isTimeBound(node)) {
-			const info = byCol.get(node.left.table)?.get(node.left.column)
-			if (info) {
-				if (emitted.has(info)) continue
-				emitted.add(info)
-				if (
-					info.start !== null &&
-					info.end !== null &&
-					info.start.getTime() >= info.end.getTime()
-				) {
-					// Disjoint time bounds can match zero rows.
-					return [{ kind: 'logical', op: 'or', items: [] }]
-				}
-				if (info.start !== null) {
-					out.push({
-						kind: 'compare',
-						op: '>=',
-						left: info.column,
-						right: param(info.start)
-					})
-				}
-				if (info.end !== null) {
-					out.push({
-						kind: 'compare',
-						op: '<',
-						left: info.column,
-						right: param(info.end)
-					})
-				}
-				continue
-			}
-		}
-		out.push(node)
-	}
-	return out
-}
-
 /** Tenant, scope, the days from `period.start` up to `period.end`, and the query's filters. */
 function queryWhere(
 	dataset: AnyDataset,
@@ -1472,7 +1342,7 @@ function queryWhere(
 		to?: IsoDate | undefined
 	} | null
 ): ExprNode[] {
-	return intersectTimeBounds([
+	return [
 		...baseWhere(
 			dataset,
 			context.tenant,
@@ -1486,7 +1356,7 @@ function queryWhere(
 			context.rowScope
 		),
 		...query.filters.map((filter) => filterNode(dataset, filter, context))
-	])
+	]
 }
 
 /**
@@ -2251,7 +2121,7 @@ function rowsWhere(
 			)
 		}
 	}
-	return intersectTimeBounds(where)
+	return where
 }
 
 function sameColumnNode(a: ExprNode, b: ExprNode): boolean {

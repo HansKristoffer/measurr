@@ -37,7 +37,6 @@ import {
 	currencySelectItems,
 	dimensionNodes,
 	groupingSetBitmask,
-	intersectTimeBounds,
 	isOnePass,
 	measureNode,
 	moneyLeafMeasures,
@@ -1215,7 +1214,7 @@ export class BatchPlanner {
 				{
 					from: lead.dataset.from,
 					virtualJoins: [],
-					where: intersectTimeBounds([
+					where: [
 						...baseWhere(
 							lead.dataset,
 							lead.tenant,
@@ -1229,7 +1228,7 @@ export class BatchPlanner {
 							lead.rowScope
 						),
 						...lead.filterNodes
-					]),
+					],
 					select,
 					groupBy: [],
 					groupingSets,
@@ -1747,7 +1746,7 @@ export class BatchPlanner {
 			{
 				from: dataset.from,
 				virtualJoins: [],
-				where: intersectTimeBounds(where),
+				where,
 				select,
 				groupBy: [],
 				orderBy: [],
