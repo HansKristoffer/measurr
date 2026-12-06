@@ -826,9 +826,12 @@ export function assertPrismaSchema(
 	for (const dataset of datasets) {
 		const { tables, nodes } = collectDatasetNodes(dataset)
 		const missingTables = new Set<TableRef>()
-		// A partition column holds days, so it has no zone to lose.
+		// A partition column, or a time field's DATE column, holds days: no zone to lose.
 		const partitionDates = new Set(
-			Object.values<TimeField>(dataset.time).map((field) => field.partitionDate)
+			Object.values<TimeField>(dataset.time).flatMap((field) => [
+				field.partitionDate,
+				...(field.columnType === 'date' ? [field.column] : [])
+			])
 		)
 
 		for (const ref of tables) {

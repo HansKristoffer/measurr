@@ -7,7 +7,8 @@ import type {
 	HasTenantColumn,
 	NumberDimension,
 	RelationDimension,
-	ShareMeasure
+	ShareMeasure,
+	TimeField
 } from './dataset.js'
 import {
 	type ColumnMapping,
@@ -37,6 +38,7 @@ import {
 	allTenants,
 	bucketBounds,
 	bucketFilterBounds,
+	fieldZone,
 	measureNode,
 	sqlMeasures,
 	timeFieldOf
@@ -259,6 +261,19 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 		throw new Error(
 			`Rollup ${spec.key} on ${dataset.key}: columnType "date" cannot use grain "hour"`
 		)
+	}
+	// A day-grain field's rows are its timezone's days: a rollup can only regroup those.
+	if (timeField.grain === 'day') {
+		if (spec.time.grain === 'hour') {
+			throw new Error(
+				`Rollup ${spec.key} on ${dataset.key}: time field "${spec.time.field}" holds whole days, so grain "hour" is impossible`
+			)
+		}
+		if (spec.time.timezone !== timeField.timezone) {
+			throw new Error(
+				`Rollup ${spec.key} on ${dataset.key}: time field "${spec.time.field}" holds days in ${timeField.timezone}, so the rollup must be bucketed in ${timeField.timezone} too`
+			)
+		}
 	}
 	if (
 		(dataset.tenantColumn === null) !==
@@ -607,11 +622,13 @@ export async function selectRollup(
 
 		// Rule 4a: Query time field must match rollup.time.field.
 		if (query.time !== rollup.time.field) continue
+		// A day-grain field reads its own timezone's days, whatever the caller's.
+		const zone = fieldZone(timeFieldOf(dataset, query.time), queryTimezone)
 
 		// Rule 3: Timezone soundness (fail-closed).
 		const rollupTz = await resolveRollupTimezone(rollup, tenant)
 		if (!rollupTz) continue
-		const tzMatches = rollupTz === queryTimezone
+		const tzMatches = rollupTz === zone
 		if (!tzMatches) {
 			if (
 				typeof rollup.time.timezone === 'function' ||
@@ -623,14 +640,14 @@ export async function selectRollup(
 			}
 			if (
 				!hasWholeHourOffsets(rollupTz, period) ||
-				!hasWholeHourOffsets(queryTimezone, period)
+				!hasWholeHourOffsets(zone, period)
 			) {
 				continue
 			}
 			if (
 				previous !== null &&
 				(!hasWholeHourOffsets(rollupTz, previous) ||
-					!hasWholeHourOffsets(queryTimezone, previous))
+					!hasWholeHourOffsets(zone, previous))
 			) {
 				continue
 			}
@@ -673,12 +690,13 @@ export async function selectRollup(
 		const filtersOk = query.filters.every((filter) => {
 			const dim = dataset.dimensions[filter.dimension]
 			if (dim?.kind !== 'timeBucket') return true
+			const dimZone = fieldZone(timeFieldOf(dataset, dim.time), queryTimezone)
 			const bounds =
 				filter.op === 'in' || filter.op === 'notIn'
 					? filter.values.flatMap((value) =>
-							bucketBounds(value, dim.unit, queryTimezone)
+							bucketBounds(value, dim.unit, dimZone)
 						)
-					: bucketFilterBounds(filter, dim.unit, queryTimezone)
+					: bucketFilterBounds(filter, dim.unit, dimZone)
 			return bounds.every(({ at }) =>
 				isInstantAlignedToGrain(at, grain, rollupTz)
 			)
@@ -862,6 +880,7 @@ export function materializeRollupDataset(
 				: rewriteColumnNodes(dataset.scope, rollup.scopeColMap),
 		time: {
 			[rollup.time.field]: {
+				...dayGrainOf(timeFieldOf(dataset, rollup.time.field)),
 				column: rollup.time.column,
 				label: timeFieldOf(dataset, rollup.time.field).label,
 				columnType: rollup.time.columnType
@@ -872,4 +891,9 @@ export function materializeRollupDataset(
 		rows: null,
 		rollups: undefined
 	}
+}
+
+/** A day-grain field's grain and timezone, which a rollup over it keeps. */
+function dayGrainOf(field: TimeField): Pick<TimeField, 'grain' | 'timezone'> {
+	return field.grain ? { grain: field.grain, timezone: field.timezone } : {}
 }

@@ -32,6 +32,7 @@ import {
 	sales
 } from './fixtures/orders.js'
 import { sprayTables, sprays } from './fixtures/sprays.js'
+import { usageDaily, usageDates, usageTables } from './fixtures/usage.js'
 import { queryBatch } from './handler.js'
 import {
 	type AnalyticsSource,
@@ -46,7 +47,12 @@ import { createMetricRegistry } from './metrics.js'
 import { memorySource } from './rows.js'
 import { assertDatasetContract, assertRollupParity } from './testing.js'
 
-const TABLES = { ...orderTables, ...sprayTables, ...ledgerTables() }
+const TABLES = {
+	...orderTables,
+	...sprayTables,
+	...ledgerTables(),
+	...usageTables
+}
 type TableName = keyof typeof TABLES
 
 type ColumnType = 'text' | 'int' | 'bool' | 'timestamp' | 'date'
@@ -342,7 +348,9 @@ const analyticsOver = (
 			engine.correlated ? orders : portableOrders,
 			orderBook,
 			sprays,
-			ledger
+			ledger,
+			usageDaily,
+			usageDates
 		],
 		sources: { main: source },
 		tenant: (ctx: Ctx) => ctx.tenantId,
@@ -1076,6 +1084,104 @@ for (const engine of ENGINES) {
 			},
 			SLOW
 		)
+
+		describe('day-grain fields read the same dates in every timezone', () => {
+			const ZONES = [
+				'Europe/Copenhagen',
+				'Pacific/Auckland',
+				'Pacific/Honolulu'
+			]
+			const period = { from: '2026-09-10', to: '2026-09-16' } as const
+			const ofA = usageTables.usage_daily.filter((row) => {
+				const date = row.day.toISOString().slice(0, 10)
+				return row.tenantId === 'A' && date >= period.from && date <= period.to
+			})
+			for (const dataset of ['usageDaily', 'usageDates'] as const) {
+				test(
+					`${dataset}: periods, buckets, filters and comparisons`,
+					async () => {
+						for (const timezone of ZONES) {
+							const [onEngine] = pair(timezone)
+							const { totals } = await onEngine.query(
+								{ dataset, measures: ['sprays', 'rows', 'units'], period },
+								tenantA
+							)
+							expect(totals).toEqual({
+								sprays: ofA.reduce((sum, row) => sum + row.sprays, 0),
+								rows: ofA.length,
+								units: 2
+							})
+							const byDay = await same(
+								{
+									dataset,
+									measures: ['sprays'],
+									groupBy: ['date'],
+									period,
+									sort: { by: 'date', direction: 'asc' }
+								},
+								timezone
+							)
+							expect(
+								(byDay.rows as { date: { key: string } }[]).map(
+									(row) => row.date.key
+								)
+							).toEqual(
+								[10, 11, 12, 13, 14, 15, 16].map((day) => `2026-09-${day}`)
+							)
+							for (const query of grid([
+								{
+									dataset,
+									measures: ['sprays', 'units'],
+									groupBy: ['week', 'weekday'],
+									period: { from: '2026-09-01', to: '2026-09-30' },
+									compareToPrevious: true,
+									limit: 50
+								},
+								{
+									dataset,
+									measures: ['sprays'],
+									groupBy: ['month'],
+									filters: [
+										{
+											dimension: 'date',
+											op: 'between',
+											from: '2026-09-07',
+											to: '2026-09-20'
+										}
+									],
+									period: { all: true }
+								},
+								{
+									dataset,
+									measures: ['rows'],
+									groupBy: ['unit'],
+									filters: [
+										{ dimension: 'date', op: 'in', values: ['2026-09-12'] }
+									],
+									period: { last: { days: 60 } }
+								}
+							])) {
+								await same(query, timezone)
+							}
+						}
+					},
+					SLOW
+				)
+				test(
+					`${dataset}: the contract kit, Auckland against Honolulu`,
+					async () => {
+						await assertDatasetContract({
+							dataset: dataset === 'usageDaily' ? usageDaily : usageDates,
+							source,
+							tenant: 'A',
+							now: () => NOW,
+							period: { from: '2026-08-25', to: '2026-10-06' }
+						})
+					},
+					SLOW
+				)
+			}
+		})
 
 		describe('answers computed by hand from the seed', () => {
 			const october = { from: '2026-10-01', to: '2026-10-07' } as const

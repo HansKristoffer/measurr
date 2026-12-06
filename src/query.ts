@@ -819,7 +819,17 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 					.enum(timeKeys)
 					.optional()
 					.describe(
-						`Which time field the period applies to; time dimensions name their own. Defaults to ${dataset.defaultTime}. ${describeList(Object.entries(dataset.time))}`
+						`Which time field the period applies to; time dimensions name their own. Defaults to ${dataset.defaultTime}. ${describeList(
+							Object.entries(dataset.time).map(([key, field]) => [
+								key,
+								field.grain
+									? {
+											label: field.label,
+											description: `whole days in ${field.timezone}, read by calendar date; no hours`
+										}
+									: field
+							])
+						)}`
 					)
 			}),
 			...((timeKeys || options.parse) && {

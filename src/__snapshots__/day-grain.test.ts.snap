@@ -1,0 +1,95 @@
+// Bun Snapshot v1, https://bun.sh/docs/test/snapshots
+
+exports[`the statements each dialect compiles for a day-grain field postgres: usageDaily by week in Honolulu 1`] = `
+"SELECT to_char(date_trunc('week', (("usage_daily"."day") AT TIME ZONE 'UTC' AT TIME ZONE 'UTC')), 'YYYY-MM-DD') AS "g_week", CAST(extract(isodow FROM (("usage_daily"."day") AT TIME ZONE 'UTC' AT TIME ZONE 'UTC')) AS integer) AS "g_weekday", sum("usage_daily"."sprays") AS "m_sprays"
+FROM "usage_daily" AS "usage_daily"
+WHERE ("usage_daily"."tenantId" = $1) AND ("usage_daily"."day" >= $2) AND ("usage_daily"."day" < $3) AND ("usage_daily"."day" >= $4)
+GROUP BY 1, 2
+ORDER BY "g_week" ASC NULLS LAST, "g_weekday" ASC NULLS LAST
+LIMIT 21
+-- values: ["A","2026-09-01 00:00:00.000","2026-10-01 00:00:00.000","2026-09-07 00:00:00.000"]
+
+SELECT sum("usage_daily"."sprays") AS "m_sprays"
+FROM "usage_daily" AS "usage_daily"
+WHERE ("usage_daily"."tenantId" = $1) AND ("usage_daily"."day" >= $2) AND ("usage_daily"."day" < $3) AND ("usage_daily"."day" >= $4)
+-- values: ["A","2026-09-01 00:00:00.000","2026-10-01 00:00:00.000","2026-09-07 00:00:00.000"]"
+`;
+
+exports[`the statements each dialect compiles for a day-grain field postgres: usageDates by week in Honolulu 1`] = `
+"SELECT to_char(date_trunc('week', ("usage_dates"."day")::date), 'YYYY-MM-DD') AS "g_week", CAST(extract(isodow FROM ("usage_dates"."day")::date) AS integer) AS "g_weekday", sum("usage_dates"."sprays") AS "m_sprays"
+FROM "usage_dates" AS "usage_dates"
+WHERE ("usage_dates"."tenantId" = $1) AND ("usage_dates"."day" >= $2) AND ("usage_dates"."day" < $3) AND ("usage_dates"."day" >= $4)
+GROUP BY 1, 2
+ORDER BY "g_week" ASC NULLS LAST, "g_weekday" ASC NULLS LAST
+LIMIT 21
+-- values: ["A","2026-09-01","2026-10-01","2026-09-07"]
+
+SELECT sum("usage_dates"."sprays") AS "m_sprays"
+FROM "usage_dates" AS "usage_dates"
+WHERE ("usage_dates"."tenantId" = $1) AND ("usage_dates"."day" >= $2) AND ("usage_dates"."day" < $3) AND ("usage_dates"."day" >= $4)
+-- values: ["A","2026-09-01","2026-10-01","2026-09-07"]"
+`;
+
+exports[`the statements each dialect compiles for a day-grain field clickhouse: usageDaily by week in Honolulu 1`] = `
+"SELECT toString(toMonday(toTimeZone(\`usage_daily\`.\`day\`, 'UTC'))) AS \`g_week\`, toDayOfWeek(toTimeZone(\`usage_daily\`.\`day\`, 'UTC')) AS \`g_weekday\`, sumOrNull(\`usage_daily\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_daily\` AS \`usage_daily\`
+WHERE (\`usage_daily\`.\`tenantId\` = {p1:String}) AND (\`usage_daily\`.\`day\` >= {p2:DateTime64(3, 'UTC')}) AND (\`usage_daily\`.\`day\` < {p3:DateTime64(3, 'UTC')}) AND (\`usage_daily\`.\`day\` >= {p4:DateTime64(3, 'UTC')})
+GROUP BY 1, 2
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_weekday\` ASC NULLS LAST
+LIMIT 21
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: ["A","2026-09-01 00:00:00.000","2026-10-01 00:00:00.000","2026-09-07 00:00:00.000"]
+
+SELECT sumOrNull(\`usage_daily\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_daily\` AS \`usage_daily\`
+WHERE (\`usage_daily\`.\`tenantId\` = {p1:String}) AND (\`usage_daily\`.\`day\` >= {p2:DateTime64(3, 'UTC')}) AND (\`usage_daily\`.\`day\` < {p3:DateTime64(3, 'UTC')}) AND (\`usage_daily\`.\`day\` >= {p4:DateTime64(3, 'UTC')})
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: ["A","2026-09-01 00:00:00.000","2026-10-01 00:00:00.000","2026-09-07 00:00:00.000"]"
+`;
+
+exports[`the statements each dialect compiles for a day-grain field clickhouse: usageDates by week in Honolulu 1`] = `
+"SELECT toString(toMonday(toDate(\`usage_dates\`.\`day\`))) AS \`g_week\`, toDayOfWeek(toDate(\`usage_dates\`.\`day\`)) AS \`g_weekday\`, sumOrNull(\`usage_dates\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_dates\` AS \`usage_dates\`
+WHERE (\`usage_dates\`.\`tenantId\` = {p1:String}) AND (\`usage_dates\`.\`day\` >= {p2:String}) AND (\`usage_dates\`.\`day\` < {p3:String}) AND (\`usage_dates\`.\`day\` >= {p4:String})
+GROUP BY 1, 2
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_weekday\` ASC NULLS LAST
+LIMIT 21
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: ["A","2026-09-01","2026-10-01","2026-09-07"]
+
+SELECT sumOrNull(\`usage_dates\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_dates\` AS \`usage_dates\`
+WHERE (\`usage_dates\`.\`tenantId\` = {p1:String}) AND (\`usage_dates\`.\`day\` >= {p2:String}) AND (\`usage_dates\`.\`day\` < {p3:String}) AND (\`usage_dates\`.\`day\` >= {p4:String})
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: ["A","2026-09-01","2026-10-01","2026-09-07"]"
+`;
+
+exports[`the statements each dialect compiles for a day-grain field bigquery: usageDaily by week in Honolulu 1`] = `
+"SELECT CAST(DATE_TRUNC(DATE(\`usage_daily\`.\`day\`, 'UTC'), ISOWEEK) AS STRING) AS \`g_week\`, (MOD(EXTRACT(DAYOFWEEK FROM DATETIME(\`usage_daily\`.\`day\`, 'UTC')) + 5, 7) + 1) AS \`g_weekday\`, SUM(\`usage_daily\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_daily\` AS \`usage_daily\`
+WHERE (\`usage_daily\`.\`tenantId\` = @p1) AND (\`usage_daily\`.\`day\` >= @p2) AND (\`usage_daily\`.\`day\` < @p3) AND (\`usage_daily\`.\`day\` >= @p4)
+GROUP BY 1, 2
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_weekday\` ASC NULLS LAST
+LIMIT 21
+-- values: ["A","2026-09-01T00:00:00.000Z","2026-10-01T00:00:00.000Z","2026-09-07T00:00:00.000Z"]
+
+SELECT SUM(\`usage_daily\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_daily\` AS \`usage_daily\`
+WHERE (\`usage_daily\`.\`tenantId\` = @p1) AND (\`usage_daily\`.\`day\` >= @p2) AND (\`usage_daily\`.\`day\` < @p3) AND (\`usage_daily\`.\`day\` >= @p4)
+-- values: ["A","2026-09-01T00:00:00.000Z","2026-10-01T00:00:00.000Z","2026-09-07T00:00:00.000Z"]"
+`;
+
+exports[`the statements each dialect compiles for a day-grain field bigquery: usageDates by week in Honolulu 1`] = `
+"SELECT CAST(DATE_TRUNC(\`usage_dates\`.\`day\`, ISOWEEK) AS STRING) AS \`g_week\`, (MOD(EXTRACT(DAYOFWEEK FROM DATETIME(\`usage_dates\`.\`day\`)) + 5, 7) + 1) AS \`g_weekday\`, SUM(\`usage_dates\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_dates\` AS \`usage_dates\`
+WHERE (\`usage_dates\`.\`tenantId\` = @p1) AND (\`usage_dates\`.\`day\` >= @p2) AND (\`usage_dates\`.\`day\` < @p3) AND (\`usage_dates\`.\`day\` >= @p4)
+GROUP BY 1, 2
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_weekday\` ASC NULLS LAST
+LIMIT 21
+-- values: ["A","2026-09-01","2026-10-01","2026-09-07"]
+
+SELECT SUM(\`usage_dates\`.\`sprays\`) AS \`m_sprays\`
+FROM \`usage_dates\` AS \`usage_dates\`
+WHERE (\`usage_dates\`.\`tenantId\` = @p1) AND (\`usage_dates\`.\`day\` >= @p2) AND (\`usage_dates\`.\`day\` < @p3) AND (\`usage_dates\`.\`day\` >= @p4)
+-- values: ["A","2026-09-01","2026-10-01","2026-09-07"]"
+`;

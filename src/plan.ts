@@ -29,6 +29,7 @@ import {
 	bucketCount,
 	bucketFilterBound,
 	localDate,
+	periodIn,
 	resolvePeriod
 } from './period.js'
 import { type ComparisonMode, DEFAULT_LIMIT } from './query.js'
@@ -190,7 +191,31 @@ export function timeFieldOf(dataset: AnyDataset, key: string): TimeField {
 	return field
 }
 
-/** `field <op> at`: a date column compares with the local day `at` starts, a timestamp with `at`. */
+/**
+ * The timezone `field`'s days and buckets are in for a caller in `timezone`: a day-grain
+ * field's own, any other field's the caller's.
+ */
+export function fieldZone(field: TimeField, timezone: string): string {
+	return field.timezone ?? timezone
+}
+
+/**
+ * `period` as time field `time` reads it: on a day-grain field, the same calendar dates in the
+ * field's own timezone, so a caller's 1 December reads the field's 1 December.
+ */
+export function periodOnField<P extends ResolvedPeriod | null>(
+	dataset: AnyDataset,
+	time: string,
+	period: P
+): P {
+	const zone = period && dataset.time[time]?.timezone
+	return (zone ? periodIn(period, zone) : period) as P
+}
+
+/**
+ * `field <op> at`: a date column compares with the local day `at` starts, a timestamp with `at`.
+ * `at` is an instant in `field`'s zone (`fieldZone`), as a period resolved there gives.
+ */
 export function timeBound(
 	field: TimeField,
 	op: '>=' | '<',
@@ -201,7 +226,11 @@ export function timeBound(
 		kind: 'compare',
 		op,
 		left: field.column,
-		right: param(field.columnType === 'date' ? localDate(at, timezone) : at)
+		right: param(
+			field.columnType === 'date'
+				? localDate(at, fieldZone(field, timezone))
+				: at
+		)
 	}
 }
 
@@ -562,6 +591,7 @@ function dimensionNodes(
 		case 'timePart': {
 			const field = timeFieldOf(dataset, entry.time)
 			const dateOnly = field.columnType === 'date'
+			const zone = fieldZone(field, timezone)
 			return {
 				key:
 					entry.kind === 'timeBucket'
@@ -569,14 +599,14 @@ function dimensionNodes(
 								kind: 'timeBucket',
 								unit: entry.unit,
 								item: field.column,
-								timezone,
+								timezone: zone,
 								...(dateOnly && { dateOnly: true })
 							}
 						: {
 								kind: 'timePart',
 								part: entry.part,
 								item: field.column,
-								timezone,
+								timezone: zone,
 								...(dateOnly && { dateOnly: true })
 							},
 				label: null,
@@ -688,30 +718,36 @@ export function withPartitionBounds(
 
 	const added: ExprNode[] = []
 	for (const field of partitioned) {
-		let start: Date | null = null
-		let end: Date | null = null
+		// Each bound as a UTC day: a timestamp's, or a date column's own `YYYY-MM-DD`.
+		let start: string | null = null
+		let end: string | null = null
 		for (const node of conjuncts) {
 			if (
 				node.kind !== 'compare' ||
 				node.left !== field.column ||
-				node.right.kind !== 'param' ||
-				!(node.right.value instanceof Date)
+				node.right.kind !== 'param'
 			) {
 				continue
 			}
-			const at = node.right.value
+			const { value } = node.right
+			const at =
+				value instanceof Date
+					? value.toISOString().slice(0, 10)
+					: field.columnType === 'date' && typeof value === 'string'
+						? value
+						: null
+			if (at === null) continue
 			if ((node.op === '>=' || node.op === '>') && (!start || at > start))
 				start = at
 			if ((node.op === '<' || node.op === '<=') && (!end || at < end)) end = at
 		}
 		const day = field.partitionDate as ExprNode
-		const utcDay = (instant: Date) => instant.toISOString().slice(0, 10)
 		if (start) {
 			added.push({
 				kind: 'compare',
 				op: '>=',
 				left: day,
-				right: param(addDays(utcDay(start), -1))
+				right: param(addDays(start, -1))
 			})
 		}
 		if (end) {
@@ -719,7 +755,7 @@ export function withPartitionBounds(
 				kind: 'compare',
 				op: '<=',
 				left: day,
-				right: param(addDays(utcDay(end), 1))
+				right: param(addDays(end, 1))
 			})
 		}
 	}
@@ -811,7 +847,11 @@ export function filterNode(
 			filter.op === 'lte')
 	) {
 		const field = timeFieldOf(dataset, entry.time)
-		const bounds = bucketFilterBounds(filter, entry.unit, context.timezone)
+		const bounds = bucketFilterBounds(
+			filter,
+			entry.unit,
+			fieldZone(field, context.timezone)
+		)
 		if (bounds.length === 0) {
 			throw new Error(`${filter.dimension} between requires from or to`)
 		}
@@ -1431,7 +1471,7 @@ export function isUnsatisfiable(
 			for (const bound of bucketFilterBounds(
 				filter,
 				entry.unit,
-				context.timezone
+				fieldZone(timeFieldOf(dataset, entry.time), context.timezone)
 			)) {
 				const ms = bound.at.getTime()
 				if (bound.op === '>=') {
@@ -1781,10 +1821,10 @@ export function planLookup(
 		!useLookup && dataset.lookupPeriod && dataset.defaultTime
 			? {
 					time: dataset.defaultTime,
-					...resolvePeriod(
-						dataset.lookupPeriod,
-						options?.timezone ?? 'UTC',
-						now
+					...periodOnField(
+						dataset,
+						dataset.defaultTime,
+						resolvePeriod(dataset.lookupPeriod, options?.timezone ?? 'UTC', now)
 					)
 				}
 			: null
@@ -1914,7 +1954,7 @@ function cellFilterNodes(
 			for (const { op, at } of bucketBounds(
 				value,
 				entry.unit,
-				context.timezone
+				fieldZone(field, context.timezone)
 			)) {
 				predicates.push(timeBound(field, op, at, context.timezone))
 			}
@@ -2298,9 +2338,31 @@ export function shapeRows(
 /** Notes a reader needs to read the numbers right. */
 export function resultNotes(
 	dataset: AnyDataset,
-	query: NormalizedQuery
+	query: NormalizedQuery,
+	timezone: string,
+	hasPeriod: boolean
 ): string[] {
 	const notes: string[] = []
+
+	// A day-grain field's days are its own timezone's, which the caller may not share.
+	const timesRead = new Set(hasPeriod ? [query.time] : [])
+	for (const key of [
+		...query.groupBy,
+		...(query.groupingSets ?? []).flat(),
+		...query.filters.map((filter) => filter.dimension)
+	]) {
+		const dimension = dimensionOf(dataset, key)
+		if (dimension.kind === 'timeBucket' || dimension.kind === 'timePart')
+			timesRead.add(dimension.time)
+	}
+	for (const time of timesRead) {
+		const field = dataset.time[time]
+		if (field?.timezone && field.timezone !== timezone) {
+			notes.push(
+				`${field.label} holds whole days in ${field.timezone}: each day here is a ${field.timezone} day, matched to ${timezone} by calendar date, so its edges are ${field.timezone} midnights.`
+			)
+		}
+	}
 
 	for (const key of query.groupBy) {
 		const dimension = dimensionOf(dataset, key)

@@ -357,6 +357,16 @@ function periodFromDays(
 	return periodFromDaysUnchecked(from, to, timezone)
 }
 
+/** `period`'s days in `timezone`: the same calendar dates, starting and ending at its midnights. */
+export function periodIn(
+	period: ResolvedPeriod,
+	timezone: string
+): ResolvedPeriod {
+	return period.timezone === timezone
+		? period
+		: periodFromDaysUnchecked(period.from, period.to, timezone)
+}
+
 /**
  * The earlier period a query compares with:
  * - `previousPeriod`: the same length, ending the day before `period` starts;

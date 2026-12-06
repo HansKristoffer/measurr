@@ -20,6 +20,7 @@ import {
 	type PeriodInput,
 	type PeriodRange,
 	type TimeBucketKey,
+	isValidTimezone,
 	resolvePeriod
 } from './period.js'
 import type { AnyRollup } from './rollup.js'
@@ -853,12 +854,18 @@ type EnumKeyFor<V, K extends string> = [NonNullable<V>] extends [never]
 		? K
 		: NonNullable<V> & string
 
-/** `timeBucket` and `timePart` scoped to time fields `T`. */
-type TimeDimensionHelpers<T extends string> = {
-	/** Hour, day, ISO week (starting Monday), month, quarter or year of a time field, in the tenant's timezone. */
+/**
+ * `timeBucket` and `timePart` scoped to time fields `T`. On a day-grain field (one of `Day`)
+ * an hour bucket or the hour of day fails typecheck: the column holds no hours.
+ */
+type TimeDimensionHelpers<T extends string, Day extends string = never> = {
+	/**
+	 * Hour, day, ISO week (starting Monday), month, quarter or year of a time field, in the
+	 * tenant's timezone (a day-grain field's own timezone). A day-grain field has no hours.
+	 */
 	timeBucket<
 		const Time extends T,
-		const U extends TimeBucketUnit,
+		const U extends Time extends Day ? DayGrainUnit : TimeBucketUnit,
 		G extends boolean = boolean,
 		F extends boolean = boolean,
 		Access extends string = never
@@ -867,7 +874,10 @@ type TimeDimensionHelpers<T extends string> = {
 		unit: U,
 		options?: TimeDimensionOptions<G, F, BucketKeyOf<U>, Access>
 	): TimeBucketDimension<Time, U> & DimensionAccess<G, F, NoInfer<Access>>
-	/** ISO weekday (1 = Monday) or hour (0-23) of a time field, in the tenant's timezone. */
+	/**
+	 * ISO weekday (1 = Monday) or hour (0-23) of a time field, in the tenant's timezone (a
+	 * day-grain field's own timezone). A day-grain field has no hour of day.
+	 */
 	timePart<
 		const Time extends T,
 		G extends boolean = boolean,
@@ -875,10 +885,13 @@ type TimeDimensionHelpers<T extends string> = {
 		Access extends string = never
 	>(
 		time: Time,
-		part: TimePartName,
+		part: Time extends Day ? 'isodow' : TimePartName,
 		options?: TimeDimensionOptions<G, F, number, Access>
 	): TimePartDimension<Time> & DimensionAccess<G, F, NoInfer<Access>>
 }
+
+/** The buckets a day-grain time field offers: every unit but `hour`. */
+export type DayGrainUnit = Exclude<TimeBucketUnit, 'hour'>
 
 const timeDimensions = {
 	timeBucket: (
@@ -1286,6 +1299,13 @@ export type TimeField = {
 	readonly column: ExprNode
 	readonly label: string
 	readonly columnType?: 'timestamp' | 'date' | undefined
+	/** `'day'` when the column holds whole days; finer buckets than a day are refused. */
+	readonly grain?: 'day' | undefined
+	/**
+	 * Whose days a day-grain column holds. Periods and buckets on it read its days by calendar
+	 * date, whatever the caller's timezone. Set only with `grain: 'day'`.
+	 */
+	readonly timezone?: string | undefined
 	/** The `DATE` column the table is partitioned by, holding each row's day of `column`. */
 	readonly partitionDate?: ExprNode | undefined
 }
@@ -1333,12 +1353,15 @@ export type AnyDataset = Dataset<
 	string
 >
 
-/** `dimension` with `timeBucket` and `timePart` scoped to time fields `T`. */
-export type DimensionHelpers<T extends string> = Omit<
-	typeof dimension,
-	keyof TimeDimensionHelpers<string>
-> &
-	TimeDimensionHelpers<T>
+/**
+ * `dimension` with `timeBucket` and `timePart` scoped to time fields `T`, without hours on the
+ * day-grain fields `Day`.
+ */
+export type DimensionHelpers<
+	T extends string,
+	Day extends string = never
+> = Omit<typeof dimension, keyof TimeDimensionHelpers<string>> &
+	TimeDimensionHelpers<T, Day>
 
 type MergeMeasures<M, DM> = [keyof DM] extends [never]
 	? M
@@ -1386,12 +1409,64 @@ type CheckMeasures<M> = {
 				: unknown
 }
 
-/** Time dimensions may only name declared time fields. */
-type CheckDimensions<Dm, T extends string> = {
+/** Time dimensions may only name declared time fields, and no hours of a day-grain one. */
+type CheckDimensions<Dm, T extends string, Day extends string = never> = {
 	[Key in keyof Dm]: Dm[Key] extends { kind: 'timeBucket' | 'timePart' }
-		? { time: T }
+		? Dm[Key] extends { time: Day }
+			? Dm[Key] extends { kind: 'timeBucket' }
+				? { time: T; unit: DayGrainUnit }
+				: { time: T; part: 'isodow' }
+			: { time: T }
 		: unknown
 }
+
+/** A time field as `defineDataset` takes it. */
+export type TimeFieldInput =
+	| {
+			column: Expr<'timestamp'>
+			label: string
+			/**
+			 * The `DATE` column the table is partitioned by, when that is not `column` itself (a
+			 * BigQuery table partitioned by `event_date`), typed as a `YYYY-MM-DD` string. Every
+			 * period on `column` also bounds it, a day wider on each side so the partition's
+			 * timezone does not matter, and the database reads only those partitions.
+			 */
+			partitionDate?: Expr<'string'> | undefined
+			grain?: undefined
+			timezone?: undefined
+			columnType?: undefined
+	  }
+	| DayGrainTimeFieldInput
+
+/**
+ * A column holding whole days, such as a daily summary table's day: a `date`, or a timestamp
+ * at midnight in `timezone`. A period reads its days by calendar date (a caller's 1 December
+ * reads the rows of 1 December, whatever the caller's timezone), buckets are whole days of
+ * `timezone`, and hour buckets are refused.
+ */
+export type DayGrainTimeFieldInput = {
+	label: string
+	grain: 'day'
+	/** Whose days the column holds, as an IANA name: `'UTC'` for a table summed per UTC day. */
+	timezone: string
+	partitionDate?: Expr<'string'> | undefined
+} & (
+	| {
+			/** A timestamp at midnight in `timezone` (the default). */
+			columnType?: 'timestamp' | undefined
+			column: Expr<'timestamp'>
+	  }
+	| {
+			/** A `DATE` column. */
+			columnType: 'date'
+			column: Expr<'timestamp'> | Expr<'string'>
+	  }
+)
+
+/** The keys of the day-grain fields among time fields `TR`. */
+export type DayGrainKeys<TR> = {
+	[Key in keyof TR & string]: TR[Key] extends { grain: 'day' } ? Key : never
+}[keyof TR & string]
 
 type TimelessPeriod = { readonly all: true }
 
@@ -1404,7 +1479,8 @@ type DatasetDefinitionBase<
 	DM extends Record<string, AnyMeasure> = Record<never, never>,
 	Cur extends Expr<'string'> | undefined = undefined,
 	RC extends Record<string, AnyRowColumn> = Record<never, never>,
-	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
+	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null,
+	Day extends string = never
 > = {
 	key: K
 	label: string
@@ -1436,8 +1512,8 @@ type DatasetDefinitionBase<
 		| ((helpers: DerivedMeasureHelpers<SqlMeasureKey<NoInfer<M>>>) => DM)
 		| undefined
 	dimensions:
-		| (Dm & CheckDimensions<Dm, NoInfer<T>>)
-		| ((helpers: DimensionHelpers<NoInfer<T>>) => Dm)
+		| (Dm & CheckDimensions<Dm, NoInfer<T>, NoInfer<Day>>)
+		| ((helpers: DimensionHelpers<NoInfer<T>, NoInfer<Day>>) => Dm)
 	/** Optional drill-down configuration enabling `analytics.rows` on this dataset. */
 	rows?:
 		| {
@@ -1465,22 +1541,21 @@ export type DatasetDefinition<
 	DM extends Record<string, AnyMeasure> = Record<never, never>,
 	Cur extends Expr<'string'> | undefined = undefined,
 	RC extends Record<string, AnyRowColumn> = Record<never, never>,
-	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
-> = DatasetDefinitionBase<K, M, Dm, T, S, DM, Cur, RC, TenantCol> & {
-	time: Record<
-		T,
-		{
-			column: Expr<'timestamp'>
-			label: string
-			/**
-			 * The `DATE` column the table is partitioned by, when that is not `column` itself (a
-			 * BigQuery table partitioned by `event_date`), typed as a `YYYY-MM-DD` string. Every
-			 * period on `column` also bounds it, a day wider on each side so the partition's
-			 * timezone does not matter, and the database reads only those partitions.
-			 */
-			partitionDate?: Expr<'string'> | undefined
-		}
-	>
+	TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null,
+	TR extends Record<string, TimeFieldInput> = Record<T, TimeFieldInput>
+> = DatasetDefinitionBase<
+	K,
+	M,
+	Dm,
+	T,
+	S,
+	DM,
+	Cur,
+	RC,
+	TenantCol,
+	DayGrainKeys<TR>
+> & {
+	time: Record<T, TimeFieldInput> & TR
 	/**
 	 * The days a label lookup reads when it runs on the fact table: a filter by name, the valid
 	 * values an unknown value lists, `listValues`. All of them when absent, which on a warehouse
@@ -1546,9 +1621,10 @@ export function defineDataset<
 	const DM extends Record<string, AnyMeasure> = Record<never, never>,
 	const Cur extends Expr<'string'> | undefined = undefined,
 	const RC extends Record<string, AnyRowColumn> = Record<never, never>,
-	const TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
+	const TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null,
+	const TR extends Record<string, TimeFieldInput> = Record<T, TimeFieldInput>
 >(
-	definition: DatasetDefinition<K, M, Dm, T, P, S, DM, Cur, RC, TenantCol>
+	definition: DatasetDefinition<K, M, Dm, T, P, S, DM, Cur, RC, TenantCol, TR>
 ): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, T, P, S> &
 	CurrencyMarker<[Exclude<Cur, undefined>] extends [never] ? false : true> &
 	RowsMarker<RC> &
@@ -1593,14 +1669,46 @@ export function defineDataset(
 	}
 
 	const time = Object.fromEntries(
-		timeEntries.map(([key, field]) => [
-			key,
-			{
-				column: field.column.node,
-				label: field.label,
-				...(field.partitionDate && { partitionDate: field.partitionDate.node })
+		timeEntries.map(([key, field]): [string, TimeField] => {
+			if (field.grain === undefined) {
+				return [
+					key,
+					{
+						column: field.column.node,
+						label: field.label,
+						...(field.partitionDate && {
+							partitionDate: field.partitionDate.node
+						})
+					}
+				]
 			}
-		])
+			if (field.grain !== 'day') {
+				throw new Error(
+					`Dataset ${definition.key}: time field ${key} has grain ${String((field as { grain: unknown }).grain)}; only 'day' is supported`
+				)
+			}
+			if (
+				typeof field.timezone !== 'string' ||
+				!isValidTimezone(field.timezone)
+			) {
+				throw new Error(
+					`Dataset ${definition.key}: time field ${key} declares grain 'day' and needs the IANA timezone its days belong to, got ${String(field.timezone)}`
+				)
+			}
+			return [
+				key,
+				{
+					column: field.column.node,
+					label: field.label,
+					columnType: field.columnType ?? 'timestamp',
+					grain: 'day',
+					timezone: field.timezone,
+					...(field.partitionDate && {
+						partitionDate: field.partitionDate.node
+					})
+				}
+			]
+		})
 	)
 
 	if (
@@ -1822,13 +1930,21 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 				}
 			}
 		}
-		if (
-			(entry.kind === 'timeBucket' || entry.kind === 'timePart') &&
-			!(entry.time in dataset.time)
-		) {
-			fail(
-				`dimension ${key} names unknown time field ${entry.time}${didYouMeanSuffix(entry.time, timeKeys)}`
-			)
+		if (entry.kind === 'timeBucket' || entry.kind === 'timePart') {
+			const field: TimeField | undefined = dataset.time[entry.time]
+			if (!field) {
+				fail(
+					`dimension ${key} names unknown time field ${entry.time}${didYouMeanSuffix(entry.time, timeKeys)}`
+				)
+			}
+			if (
+				field?.grain === 'day' &&
+				(entry.kind === 'timeBucket' ? entry.unit : entry.part) === 'hour'
+			) {
+				fail(
+					`dimension ${key} reads hours of ${entry.time}, which holds whole days (grain 'day')`
+				)
+			}
 		}
 	}
 

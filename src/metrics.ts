@@ -1015,10 +1015,41 @@ export function createMetricRegistry<
 				key,
 				requestKey,
 				metric,
-				metricRun: { filters: filters.data, bucket, granularity, ctx },
+				metricRun: runOver(metric, {
+					filters: filters.data,
+					bucket,
+					granularity,
+					ctx
+				}),
 				period: metric.supportsTimeRange !== false ? period : null
 			}
 		})
+	}
+
+	/**
+	 * `metricRun` as `metric` runs it: an hour granularity becomes day when the metric's query
+	 * reads a day-grain time field, which has no hours. A "today" dashboard asks every widget
+	 * for hours, and the daily ones still draw, saying `granularity: 'day'`.
+	 */
+	const runOver = (
+		metric: Metric,
+		metricRun: MetricRun<unknown, Ctx>
+	): MetricRun<unknown, Ctx> => {
+		if (metricRun.bucket !== 'hour' || !metric.query) return metricRun
+		let query: { dataset: string; time?: string | undefined }
+		try {
+			query = metric.query(metricRun)
+		} catch {
+			// It throws again when the metric runs, and fails that metric alone.
+			return metricRun
+		}
+		const dataset = analytics.datasets.find(
+			(entry: AnyDataset) => entry.key === query.dataset
+		)
+		const time = query.time ?? dataset?.defaultTime
+		return time && dataset?.time[time]?.grain === 'day'
+			? { ...metricRun, bucket: 'day', granularity: 'day' }
+			: metricRun
 	}
 
 	/**
