@@ -834,39 +834,11 @@ function createFilterHelper(filters: readonly RowFilter[]): RowFilterHelper {
 			return current === null ? undefined : [...current.values()]
 		},
 		range(column) {
-			let from: RowFilterValue | undefined
-			let fromInclusive: boolean | undefined
-			let to: RowFilterValue | undefined
-			let toInclusive: boolean | undefined
-			for (let i = 0; i < filters.length; i++) {
-				const f = filters[i]
-				if (!f || f.column !== column) continue
-				if (f.op === '>' || f.op === '>=') {
-					const inc = f.op === '>='
-					if (from === undefined) {
-						from = f.value
-						fromInclusive = inc
-					} else {
-						const cmp = compare(f.value, from)
-						if (cmp !== null && (cmp > 0 || (cmp === 0 && !inc))) {
-							from = f.value
-							fromInclusive = inc
-						}
-					}
-				} else if (f.op === '<' || f.op === '<=') {
-					const inc = f.op === '<='
-					if (to === undefined) {
-						to = f.value
-						toInclusive = inc
-					} else {
-						const cmp = compare(f.value, to)
-						if (cmp !== null && (cmp < 0 || (cmp === 0 && !inc))) {
-							to = f.value
-							toInclusive = inc
-						}
-					}
-				}
-			}
+			const { from, fromInclusive, to, toInclusive } =
+				tightestRange<RowFilterValue>(
+					filters.filter((f) => f.column === column),
+					compare
+				)
 			if (from === undefined && to === undefined) return undefined
 			return {
 				...(from !== undefined && { from, fromInclusive }),
@@ -895,66 +867,74 @@ type ExtractedRange =
 			readonly otherFilters: readonly RowFilter[]
 	  } & RangeInterval)
 
+/** The tightest lower (`>`, `>=`) and upper (`<`, `<=`) bounds among `filters`, by `order`. */
+function tightestRange<V>(
+	filters: readonly { readonly op: string; readonly value?: V }[],
+	order: (a: V, b: V) => number | null
+): RowRangeFilter<V> {
+	let from: V | undefined
+	let fromInclusive: boolean | undefined
+	let to: V | undefined
+	let toInclusive: boolean | undefined
+	for (const { op, value } of filters) {
+		if (value === undefined) continue
+		const inclusive = op === '>=' || op === '<='
+		if (op === '>' || op === '>=') {
+			const cmp = from === undefined ? 1 : order(value, from)
+			if (cmp !== null && (cmp > 0 || (cmp === 0 && !inclusive))) {
+				from = value
+				fromInclusive = inclusive
+			}
+		} else if (op === '<' || op === '<=') {
+			const cmp = to === undefined ? -1 : order(value, to)
+			if (cmp !== null && (cmp < 0 || (cmp === 0 && !inclusive))) {
+				to = value
+				toInclusive = inclusive
+			}
+		}
+	}
+	return { from, fromInclusive, to, toInclusive }
+}
+
+/** The instants `filters` allow on `rangeColumn` (`=` bounds both ends), and the other filters. */
 function extractRangeInterval(
 	filters: readonly RowFilter[],
 	rangeColumn: string
 ): ExtractedRange | null {
 	const otherFilters: RowFilter[] = []
-	let fromMs = Number.NEGATIVE_INFINITY
-	let fromInclusive = true
-	let fromValue: RowFilterValue | undefined
-	let toMs = Number.POSITIVE_INFINITY
-	let toInclusive = true
-	let toValue: RowFilterValue | undefined
-
-	for (let i = 0; i < filters.length; i++) {
-		const f = filters[i]
-		if (!f) continue
-		if (
-			f.column !== rangeColumn ||
-			(f.op !== '=' &&
-				f.op !== '>' &&
-				f.op !== '>=' &&
-				f.op !== '<' &&
-				f.op !== '<=')
-		) {
+	const bounds: { op: string; value: { ms: number; raw: RowFilterValue } }[] =
+		[]
+	for (const f of filters) {
+		if (f.column !== rangeColumn || !('value' in f) || f.op === '<>') {
 			otherFilters.push(f)
 			continue
 		}
 		const instant = toInstant(f.value)
 		if (!instant) return null
-		const ms = instant.getTime()
-		if (f.op === '>' || f.op === '>=' || f.op === '=') {
-			const inc = f.op !== '>'
-			if (ms > fromMs || (ms === fromMs && !inc)) {
-				fromMs = ms
-				fromInclusive = inc
-				fromValue = f.value
-			}
-		}
-		if (f.op === '<' || f.op === '<=' || f.op === '=') {
-			const inc = f.op !== '<'
-			if (ms < toMs || (ms === toMs && !inc)) {
-				toMs = ms
-				toInclusive = inc
-				toValue = f.value
-			}
-		}
+		const value = { ms: instant.getTime(), raw: f.value }
+		if (f.op === '=') bounds.push({ op: '>=', value }, { op: '<=', value })
+		else bounds.push({ op: f.op, value })
 	}
-
-	if (fromMs > toMs || (fromMs === toMs && (!fromInclusive || !toInclusive))) {
+	const { from, fromInclusive, to, toInclusive } = tightestRange(
+		bounds,
+		(a, b) => a.ms - b.ms
+	)
+	const interval: RangeInterval = {
+		fromMs: from?.ms ?? Number.NEGATIVE_INFINITY,
+		fromInclusive: fromInclusive ?? true,
+		fromValue: from?.raw,
+		toMs: to?.ms ?? Number.POSITIVE_INFINITY,
+		toInclusive: toInclusive ?? true,
+		toValue: to?.raw
+	}
+	const { fromMs, toMs } = interval
+	if (
+		fromMs > toMs ||
+		(fromMs === toMs && (!interval.fromInclusive || !interval.toInclusive))
+	) {
 		return { empty: true }
 	}
-	return {
-		empty: false,
-		otherFilters,
-		fromMs,
-		fromInclusive,
-		fromValue,
-		toMs,
-		toInclusive,
-		toValue
-	}
+	return { empty: false, otherFilters, ...interval }
 }
 
 function intervalCovers(sup: RangeInterval, sub: RangeInterval): boolean {
