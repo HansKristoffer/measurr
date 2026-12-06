@@ -3,7 +3,6 @@
 	"version": "0.12.0",
 	"description": "A small typed semantic layer: datasets of measures and dimensions compiled to SQL for Postgres, ClickHouse and BigQuery, or evaluated over rows from an API, with chart shapes and dashboard metrics.",
 	"type": "module",
-	"module": "./dist/index.js",
 	"main": "./dist/index.js",
 	"types": "./dist/index.d.ts",
 	"license": "MIT",
@@ -39,67 +38,57 @@
 		".": {
 			"types": "./dist/index.d.ts",
 			"bun": "./src/index.ts",
-			"import": "./dist/index.js",
 			"default": "./dist/index.js"
 		},
 		"./postgres": {
 			"types": "./dist/dialects/postgres.d.ts",
 			"bun": "./src/dialects/postgres.ts",
-			"import": "./dist/dialects/postgres.js",
 			"default": "./dist/dialects/postgres.js"
 		},
 		"./prisma": {
 			"types": "./dist/prisma.d.ts",
 			"bun": "./src/prisma.ts",
-			"import": "./dist/prisma.js",
 			"default": "./dist/prisma.js"
 		},
 		"./bigquery": {
 			"types": "./dist/dialects/bigquery.d.ts",
 			"bun": "./src/dialects/bigquery.ts",
-			"import": "./dist/dialects/bigquery.js",
 			"default": "./dist/dialects/bigquery.js"
 		},
 		"./clickhouse": {
 			"types": "./dist/dialects/clickhouse.d.ts",
 			"bun": "./src/dialects/clickhouse.ts",
-			"import": "./dist/dialects/clickhouse.js",
 			"default": "./dist/dialects/clickhouse.js"
 		},
 		"./shapes": {
 			"types": "./dist/shapes.d.ts",
 			"bun": "./src/shapes.ts",
-			"import": "./dist/shapes.js",
 			"default": "./dist/shapes.js"
 		},
 		"./handler": {
 			"types": "./dist/handler.d.ts",
 			"bun": "./src/handler.ts",
-			"import": "./dist/handler.js",
 			"default": "./dist/handler.js"
 		},
 		"./metrics": {
 			"types": "./dist/metrics.d.ts",
 			"bun": "./src/metrics.ts",
-			"import": "./dist/metrics.js",
 			"default": "./dist/metrics.js"
 		},
 		"./rows": {
 			"types": "./dist/rows.d.ts",
 			"bun": "./src/rows.ts",
-			"import": "./dist/rows.js",
 			"default": "./dist/rows.js"
 		},
 		"./testing": {
 			"types": "./dist/testing.d.ts",
 			"bun": "./src/testing.ts",
-			"import": "./dist/testing.js",
 			"default": "./dist/testing.js"
 		}
 	},
 	"scripts": {
 		"build": "rm -rf dist && bun run build:js && bun run build:types",
-		"build:js": "bun build ./src/index.ts ./src/dialects/postgres.ts ./src/dialects/clickhouse.ts ./src/dialects/bigquery.ts ./src/prisma.ts ./src/shapes.ts ./src/handler.ts ./src/metrics.ts ./src/rows.ts ./src/testing.ts --root ./src --outdir ./dist --target node --packages external --splitting",
+		"build:js": "bun scripts/build.ts",
 		"build:types": "tsgo -p tsconfig.build.json",
 		"prepublishOnly": "bun run build",
 		"test": "bun test",
