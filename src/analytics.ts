@@ -807,9 +807,9 @@ export type AnalyticsOptions<
 	deduplicateInFlight?: boolean | undefined
 	/**
 	 * Optional TTL in milliseconds for caching open-dimension label-to-key lookups across
-	 * requests in a bounded in-memory cache (max 1,000 entries, the oldest evicted first; scoped
-	 * per tenant, timezone and `rowScope`). Eliminates repeat pre-flight lookup queries when changing date ranges while
-	 * keeping a dimension filter active.
+	 * requests in a bounded in-memory cache (max 1,000 entries, the oldest evicted first;
+	 * scoped per tenant, timezone and `rowScope`). Eliminates repeat pre-flight lookup queries
+	 * when changing date ranges while keeping a dimension filter active.
 	 */
 	lookupCacheTtlMs?: number | undefined
 	/**
