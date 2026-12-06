@@ -3,28 +3,22 @@ import {
 	CompileError,
 	type CompiledStatement,
 	type Dialect,
+	SECONDS_PER,
 	type SqlRenderer,
+	backslashQuoted,
 	decodeNumber,
 	renderStatement
 } from '../compile.js'
 import type { ParamValue } from '../expr.js'
+import { raceWithAbort } from '../share.js'
 
-const DURATION_DIVISOR_US = {
-	seconds: 1e6,
-	minutes: 6e7,
-	hours: 3.6e9,
-	days: 8.64e10
-} as const
-
-/** A GoogleSQL string literal. */
-const stringLiteral = (value: string) =>
-	`'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`
+const stringLiteral = (value: string) => backslashQuoted(value, "'")
 
 /**
  * BigQuery (GoogleSQL): named `@pN` parameters (pass them with `toQueryParams`), backquoted
  * identifiers, `COUNTIF` and `IF(...)` aggregates, `SAFE_DIVIDE`, and buckets in the tenant's
  * timezone. Time columns are `TIMESTAMP`, which holds an instant; cast a `DATETIME` column in a
- * view first.
+ * view first. `LIKE` patterns escape with a backslash, as GoogleSQL's `LIKE` does.
  *
  * Its `GROUPING` takes one column, so the `GROUPING SETS` bitmask a batch shares a scan with
  * is a sum of them. An exact `median` or `percentile` collects each group's values into an
@@ -35,13 +29,10 @@ export function bigqueryDialect(): Dialect {
 		`DATETIME(${expr}, ${stringLiteral(timezone)})`
 	const localDate = (expr: string, timezone: string) =>
 		`DATE(${expr}, ${stringLiteral(timezone)})`
-	const onlyWhere = (arg: string, where: string | null) =>
-		where ? `IF(${where}, ${arg}, NULL)` : arg
 
 	const renderer: SqlRenderer = {
 		name: 'bigquery',
-		quote: (identifier) =>
-			`\`${identifier.replaceAll('\\', '\\\\').replaceAll('`', '\\`')}\``,
+		quote: (identifier) => backslashQuoted(identifier, '`'),
 		param(value, index) {
 			// An untyped NULL fits any column; a typed parameter would have to guess its type.
 			if (value === null) return { literal: 'NULL' }
@@ -54,42 +45,34 @@ export function bigqueryDialect(): Dialect {
 					return bit === 1 ? `GROUPING(${expr})` : `GROUPING(${expr}) * ${bit}`
 				})
 				.join(' + ')})`,
-		aggregate(fn, arg, where, percentile) {
+		aggregate(fn, arg, where, percentile = 0.5) {
+			const value = where
+				? `IF(${where}, ${arg ?? 'NULL'}, NULL)`
+				: (arg ?? 'NULL')
 			switch (fn) {
 				case 'count':
 					return where ? `COUNTIF(${where})` : 'COUNT(*)'
 				case 'countDistinct':
-					return `COUNT(DISTINCT ${onlyWhere(arg ?? 'NULL', where)})`
+					return `COUNT(DISTINCT ${value})`
 				case 'approxCountDistinct':
-					return `APPROX_COUNT_DISTINCT(${onlyWhere(arg ?? 'NULL', where)})`
+					return `APPROX_COUNT_DISTINCT(${value})`
 				case 'sum':
 				case 'avg':
 				case 'min':
 				case 'max':
-					return `${fn.toUpperCase()}(${onlyWhere(arg ?? 'NULL', where)})`
+					return `${fn.toUpperCase()}(${value})`
 				case 'median':
-					return exactPercentile(onlyWhere(arg ?? 'NULL', where), 0.5)
 				case 'percentile':
-					return exactPercentile(
-						onlyWhere(arg ?? 'NULL', where),
-						percentile ?? 0.5
-					)
-				case 'approxPercentile': {
+					return exactPercentile(value, fn === 'median' ? 0.5 : percentile)
+				case 'approxPercentile':
 					// 1000 quantiles: the nearest one to p, as close as BigQuery's sketch allows.
-					const offset = Math.round((percentile ?? 0.5) * 1000)
-					return `APPROX_QUANTILES(CAST(${onlyWhere(arg ?? 'NULL', where)} AS FLOAT64), 1000)[SAFE_OFFSET(${offset})]`
-				}
+					return `APPROX_QUANTILES(CAST(${value} AS FLOAT64), 1000)[SAFE_OFFSET(${Math.round(percentile * 1000)})]`
 			}
 		},
 		divide: (left, right) => `SAFE_DIVIDE(CAST(${left} AS FLOAT64), ${right})`,
 		toText: (expr) => `CAST(${expr} AS STRING)`,
 		duration: (end, start, unit) =>
-			`(TIMESTAMP_DIFF(${end}, ${start}, MICROSECOND) / ${DURATION_DIVISOR_US[unit]})`,
-		// GoogleSQL's LIKE escapes with a backslash, as the pattern builders do.
-		like: (item, pattern, caseInsensitive) =>
-			caseInsensitive
-				? `(LOWER(${item}) LIKE LOWER(${pattern}))`
-				: `(${item} LIKE ${pattern})`,
+			`(TIMESTAMP_DIFF(${end}, ${start}, MICROSECOND) / ${1e6 * SECONDS_PER[unit]})`,
 		jsonField(item, path, type) {
 			const keys = path.map((key) => {
 				if (key.includes('"')) {
@@ -379,25 +362,4 @@ function plainRow(row: unknown): Row {
 				: value
 	}
 	return plain
-}
-
-function raceWithAbort<T>(
-	promise: Promise<T>,
-	signal: AbortSignal | undefined
-): Promise<T> {
-	if (!signal) return promise
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = () => reject(signal.reason)
-		signal.addEventListener('abort', onAbort, { once: true })
-		promise.then(
-			(value) => {
-				signal.removeEventListener('abort', onAbort)
-				resolve(value)
-			},
-			(error) => {
-				signal.removeEventListener('abort', onAbort)
-				reject(error)
-			}
-		)
-	})
 }

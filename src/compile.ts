@@ -10,6 +10,23 @@ import {
 	walk
 } from './expr.js'
 
+/** Seconds in each `duration` unit; a dialect scales it to the clock it subtracts with. */
+export const SECONDS_PER: Readonly<Record<DurationUnit, number>> = {
+	seconds: 1,
+	minutes: 60,
+	hours: 3600,
+	days: 86400
+}
+
+/**
+ * `value` between two `quote`s, with a backslash escaping backslashes and the quote: a
+ * ClickHouse or GoogleSQL string literal (`'`) or identifier (`` ` ``).
+ */
+export function backslashQuoted(value: string, quote: "'" | '`'): string {
+	const escaped = value.replaceAll('\\', '\\\\').replaceAll(quote, `\\${quote}`)
+	return `${quote}${escaped}${quote}`
+}
+
 /** Column alias holding the SQL standard `GROUPING(...)` bitmask in `groupingSets` queries. */
 export const GROUPING_MASK_ALIAS = '__gid'
 

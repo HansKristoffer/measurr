@@ -298,7 +298,7 @@ describe('bigquery compiler', () => {
 
 		expect(statement?.text).toContain('FROM `my-project.support`.`tickets`')
 		expect(statement?.text).toContain(
-			'(LOWER(`tickets`.`subject`) LIKE LOWER(@p'
+			'(lower(`tickets`.`subject`) LIKE lower(@p'
 		)
 		expect(statement?.values).toContain('%bill%')
 		expect(statement?.text).toContain(

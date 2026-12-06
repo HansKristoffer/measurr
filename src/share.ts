@@ -153,3 +153,23 @@ export function createTimeoutSignal(
 		dispose: () => clearTimeout(timer)
 	}
 }
+
+/**
+ * `promise`, or a rejection with `signal`'s reason as soon as it aborts. The work behind
+ * `promise` goes on; a rejection it settles with later stays handled.
+ */
+export function raceWithAbort<T>(
+	promise: Promise<T>,
+	signal: AbortSignal | undefined
+): Promise<T> {
+	if (!signal) return promise
+
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason)
+		const settled = promise.then(resolve, reject)
+		if (signal.aborted) return onAbort()
+
+		signal.addEventListener('abort', onAbort, { once: true })
+		settled.finally(() => signal.removeEventListener('abort', onAbort))
+	})
+}

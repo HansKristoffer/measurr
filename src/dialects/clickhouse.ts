@@ -2,29 +2,24 @@ import {
 	CompileError,
 	type CompiledStatement,
 	type Dialect,
+	SECONDS_PER,
 	type SelectStatement,
 	type SqlRenderer,
+	backslashQuoted,
+	collectJoins,
 	decodeNumber,
 	renderStatement
 } from '../compile.js'
-import { type ExprNode, type ParamValue, someNode } from '../expr.js'
-
-const DURATION_DIVISOR_MS = {
-	seconds: 1000,
-	minutes: 60_000,
-	hours: 3_600_000,
-	days: 86_400_000
-} as const
+import { type ParamValue, walk } from '../expr.js'
 
 /**
  * Base settings the statements rely on: SQL NULLs for a left join without a match (ClickHouse
  * fills in default values otherwise, which would turn "no region" into an empty string) and
  * `GROUP BY 1, 2`.
  */
-const BASE_SETTINGS: readonly [string, number][] = [
-	['join_use_nulls', 1],
-	['enable_positional_arguments', 1]
-]
+const BASE_SETTINGS = { join_use_nulls: '1', enable_positional_arguments: '1' }
+
+const stringLiteral = (value: string) => backslashQuoted(value, "'")
 
 const SETTING_NAME = /^[a-zA-Z_][a-zA-Z0-9_]*$/
 
@@ -55,7 +50,7 @@ function formatSettingValue(
 		}
 		return String(value)
 	}
-	return `'${value.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`
+	return stringLiteral(value)
 }
 
 /**
@@ -71,26 +66,26 @@ export function clickhouseDialect(
 	options: ClickHouseDialectOptions = {}
 ): Dialect {
 	const groupingSets = options.groupingSets ?? true
-	const extraSettings: [string, string][] = Object.entries(
-		options.settings ?? {}
-	).map(([k, v]) => [k, formatSettingValue(k, v)])
+	const extraSettings = Object.fromEntries(
+		Object.entries(options.settings ?? {}).map(([k, v]) => [
+			k,
+			formatSettingValue(k, v)
+		])
+	)
 
 	const zone = (expr: string, timezone: string) =>
-		`toTimeZone(${expr}, '${timezone.replaceAll("'", "\\'")}')`
+		`toTimeZone(${expr}, ${stringLiteral(timezone)})`
 
 	const renderer: SqlRenderer = {
 		name: 'clickhouse',
 		supportsFinal: true,
 		limitByGroupingMask: true,
-		quote: (identifier) =>
-			identifier.includes('\\') || identifier.includes('`')
-				? `\`${identifier.replaceAll('\\', '\\\\').replaceAll('`', '\\`')}\``
-				: `\`${identifier}\``,
+		quote: (identifier) => backslashQuoted(identifier, '`'),
 		param(value, index) {
 			const { type, bound } = typedParam(value)
 			return { placeholder: `{p${index}:${type}}`, value: bound }
 		},
-		aggregate(fn, arg, where, percentile) {
+		aggregate(fn, arg, where, percentile = 0.5) {
 			// -OrNull makes an empty group null, as in Postgres; count stays a number.
 			switch (fn) {
 				case 'count':
@@ -107,28 +102,23 @@ export function clickhouseDialect(
 					return `${fn}${where ? 'If' : ''}OrNull(${args})`
 				}
 				case 'median':
-					// Interpolates between the middle values, like Postgres' percentile_cont.
-					return where
-						? `quantileExactInclusiveIfOrNull(0.5)(${arg}, ${where})`
-						: `quantileExactInclusiveOrNull(0.5)(${arg})`
 				case 'percentile': {
-					const p = percentile ?? 0.5
+					// Interpolates between the middle values, like Postgres' percentile_cont.
+					const p = fn === 'median' ? 0.5 : percentile
 					return where
 						? `quantileExactInclusiveIfOrNull(${p})(${arg}, ${where})`
 						: `quantileExactInclusiveOrNull(${p})(${arg})`
 				}
-				case 'approxPercentile': {
-					const p = percentile ?? 0.5
+				case 'approxPercentile':
 					return where
-						? `quantileIfOrNull(${p})(${arg}, ${where})`
-						: `quantileOrNull(${p})(${arg})`
-				}
+						? `quantileIfOrNull(${percentile})(${arg}, ${where})`
+						: `quantileOrNull(${percentile})(${arg})`
 			}
 		},
 		divide: (left, right) => `(toFloat64(${left}) / nullIf(${right}, 0))`,
 		toText: (expr) => `toString(${expr})`,
 		duration: (end, start, unit) =>
-			`((toFloat64(toUnixTimestamp64Milli(toDateTime64(${end}, 3))) - toFloat64(toUnixTimestamp64Milli(toDateTime64(${start}, 3)))) / ${DURATION_DIVISOR_MS[unit]})`,
+			`((toFloat64(toUnixTimestamp64Milli(toDateTime64(${end}, 3))) - toFloat64(toUnixTimestamp64Milli(toDateTime64(${start}, 3)))) / ${1000 * SECONDS_PER[unit]})`,
 		like: (item, pattern, caseInsensitive) =>
 			`${caseInsensitive ? 'ilike' : 'like'}(${item}, ${pattern})`,
 		jsonField(item, path, type) {
@@ -138,13 +128,7 @@ export function clickhouseDialect(
 					: type === 'boolean'
 						? 'Nullable(Bool)'
 						: 'Nullable(String)'
-			const args = [
-				item,
-				...path.map(
-					(k) => `'${k.replaceAll('\\', '\\\\').replaceAll("'", "\\'")}'`
-				),
-				`'${chType}'`
-			]
+			const args = [item, ...path.map(stringLiteral), `'${chType}'`]
 			return `JSONExtract(${args.join(', ')})`
 		},
 		arrayOp(op, item, values) {
@@ -178,13 +162,14 @@ export function clickhouseDialect(
 	}
 
 	const settingsClause = (hasGroupingSets: boolean): string => {
-		const merged = new Map<string, string>()
-		for (const [k, v] of BASE_SETTINGS) merged.set(k, String(v))
-		if (hasGroupingSets) {
-			merged.set('force_grouping_standard_compatibility', '1')
+		const settings = {
+			...BASE_SETTINGS,
+			...(hasGroupingSets && { force_grouping_standard_compatibility: '1' }),
+			...extraSettings
 		}
-		for (const [k, v] of extraSettings) merged.set(k, v)
-		return `SETTINGS ${[...merged.entries()].map(([k, v]) => `${k} = ${v}`).join(', ')}`
+		return `SETTINGS ${Object.entries(settings)
+			.map(([k, v]) => `${k} = ${v}`)
+			.join(', ')}`
 	}
 
 	return {
@@ -248,18 +233,23 @@ function typedParam(value: ParamValue): { type: string; bound: unknown } {
 	}
 }
 
+/** Rejects an `exists` anywhere the statement renders, the joins its columns bring included. */
 function rejectCorrelatedSubqueries(statement: SelectStatement): void {
-	const check = (node: ExprNode) => {
-		someNode(node, (inner) => {
+	const nodes = [
+		...statement.select.map((item) => item.node),
+		...statement.where
+	]
+	const joins = collectJoins(nodes, statement.from, statement.virtualJoins)
+	for (const node of [
+		...nodes,
+		...[...statement.virtualJoins, ...joins].map((join) => join.on)
+	]) {
+		walk(node, (inner) => {
 			if (inner.kind === 'exists') {
 				throw new CompileError(
 					`ClickHouse cannot run the correlated EXISTS that ${inner.table.name} needs: avoid exists() and mark many-to-many dimensions groupOnly`
 				)
 			}
-			return false
 		})
 	}
-	for (const item of statement.select) check(item.node)
-	for (const node of statement.where) check(node)
-	for (const join of statement.virtualJoins) check(join.on)
 }
