@@ -1217,7 +1217,11 @@ export function rowSource(
 	const describe = postgresDialect()
 	const dialect: Dialect = {
 		name: 'rows',
-		capabilities: { groupingSets: true, coalesceMultiPass: true },
+		capabilities: {
+			groupingSets: true,
+			coalesceMultiPass: true,
+			pivotExistsFilters: true
+		},
 		compile(statement) {
 			rejectUnsupported(statement)
 			// Render Postgres SQL lazily: `execute` runs the planned AST directly and only

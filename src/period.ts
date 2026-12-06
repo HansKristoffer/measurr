@@ -78,6 +78,10 @@ const TWO_DIGITS = Array.from({ length: 100 }, (_, n) =>
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>()
 const offsetWindowCache = new Map<string, Map<number, number | null>>()
+const validTimezoneCache = new Set<string>(['UTC'])
+const localDayStartCache = new Map<string, Map<string, number>>()
+const dstLocalDateCache = new Map<string, Map<number, IsoDate>>()
+const MAX_LOCAL_DAY_CACHE = 4096
 
 function formatter(timezone: string): Intl.DateTimeFormat {
 	let cached = formatterCache.get(timezone)
@@ -100,11 +104,12 @@ function formatter(timezone: string): Intl.DateTimeFormat {
 
 /** True for an IANA name the runtime knows. Names are also inlined in SQL, so be strict. */
 export function isValidTimezone(timezone: string): boolean {
+	if (validTimezoneCache.has(timezone)) return true
 	if (!/^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(timezone)) return false
-	if (timezone === 'UTC') return true
 
 	try {
 		formatter(timezone)
+		validTimezoneCache.add(timezone)
 		return true
 	} catch {
 		return false
@@ -183,8 +188,22 @@ export function localDate(instant: Date, timezone: string): IsoDate {
 	const offset = cachedWindowOffset(ms, timezone)
 	if (offset !== null) return formatDate(ms + offset)
 
+	// DST transition window: cache by exact minute so repeated calls on transition days
+	// (e.g. a 60-day comparison spanning DST fallback) skip `Intl.DateTimeFormat`.
+	const minute = Math.floor(ms / 60_000)
+	let byMin = dstLocalDateCache.get(timezone)
+	const cached = byMin?.get(minute)
+	if (cached !== undefined) return cached
+
 	const p = localParts(instant, timezone)
-	return formatYmd(p.year, p.month, p.day)
+	const date = formatYmd(p.year, p.month, p.day)
+	if (!byMin) {
+		byMin = new Map()
+		dstLocalDateCache.set(timezone, byMin)
+	}
+	if (byMin.size >= MAX_LOCAL_DAY_CACHE) byMin.clear()
+	byMin.set(minute, date)
+	return date
 }
 
 /** The hour of the day (0-23) of `instant` in `timezone`. */
@@ -200,11 +219,20 @@ export function localHour(instant: Date, timezone: string): number {
 
 /** The instant local midnight starts on `date` in `timezone` (handles DST changes). */
 export function startOfLocalDay(date: string, timezone: string): Date {
-	const wallClock = parseDate(date)
-	if (timezone === 'UTC') return new Date(wallClock)
+	if (timezone === 'UTC') return new Date(parseDate(date))
+	let byDate = localDayStartCache.get(timezone)
+	if (!byDate) {
+		byDate = new Map()
+		localDayStartCache.set(timezone, byDate)
+	}
+	const cached = byDate.get(date)
+	if (cached !== undefined) return new Date(cached)
 
+	const wallClock = parseDate(date)
 	const firstGuess = wallClock - offsetAt(new Date(wallClock), timezone)
 	const corrected = wallClock - offsetAt(new Date(firstGuess), timezone)
+	if (byDate.size >= MAX_LOCAL_DAY_CACHE) byDate.clear()
+	byDate.set(date, corrected)
 
 	return new Date(corrected)
 }
@@ -724,4 +752,121 @@ export function bucketFilterBound(
 	}
 	const end = floored === value ? floored : nextBucketKey(floored, unit)
 	return { op: '<', at: bucketStartInstant(end, unit, timezone) }
+}
+
+const bucketIntervalCache = new Map<
+	string,
+	readonly { readonly key: IsoDate; readonly start: Date }[] | null
+>()
+const dstSegmentCache = new Map<
+	string,
+	| readonly { readonly until: Date | null; readonly offsetSeconds: number }[]
+	| null
+>()
+const MAX_INTERVAL_CACHE = 1024
+
+/**
+ * Enumerates the local calendar buckets covering `[start, end)` in `timezone` when the bucket
+ * count is at most `maxBuckets` (otherwise `null`). Used to compile coarse buckets (`week`,
+ * `month`, `quarter`, `year`) as pure UTC timestamp comparisons without per-row timezone math.
+ */
+export function timeBucketIntervals(
+	start: Date,
+	end: Date,
+	unit: 'week' | 'month' | 'quarter' | 'year',
+	timezone: string,
+	maxBuckets = 24
+): readonly { readonly key: IsoDate; readonly start: Date }[] | null {
+	const startMs = start.getTime()
+	const endMs = end.getTime()
+	if (endMs <= startMs) return null
+	const cacheKey = `${timezone}|${unit}|${startMs}|${endMs}|${maxBuckets}`
+	const cached = bucketIntervalCache.get(cacheKey)
+	if (cached !== undefined) return cached
+
+	const out: { readonly key: IsoDate; readonly start: Date }[] = []
+	let key = bucketKeyOf(start, unit, timezone) as IsoDate
+	let curStart = startOfLocalDay(key, timezone)
+	while (curStart.getTime() < endMs) {
+		if (out.length >= maxBuckets) {
+			if (bucketIntervalCache.size >= MAX_INTERVAL_CACHE) {
+				bucketIntervalCache.clear()
+			}
+			bucketIntervalCache.set(cacheKey, null)
+			return null
+		}
+		out.push({ key, start: curStart })
+		key = nextBucketKey(key, unit) as IsoDate
+		curStart = startOfLocalDay(key, timezone)
+	}
+	const result = out.length > 0 ? out : null
+	if (bucketIntervalCache.size >= MAX_INTERVAL_CACHE) {
+		bucketIntervalCache.clear()
+	}
+	bucketIntervalCache.set(cacheKey, result)
+	return result
+}
+
+/**
+ * Splits `[start, end)` into contiguous constant-UTC-offset segments for `timezone` (exact to the
+ * millisecond across DST transitions). Returns `null` if more than `maxSegments` transitions occur.
+ */
+export function dstOffsetSegments(
+	start: Date,
+	end: Date,
+	timezone: string,
+	maxSegments = 6
+):
+	| readonly { readonly until: Date | null; readonly offsetSeconds: number }[]
+	| null {
+	const startMs = start.getTime()
+	const endMs = end.getTime()
+	if (endMs <= startMs) return null
+	if (timezone === 'UTC') return [{ until: null, offsetSeconds: 0 }]
+
+	const cacheKey = `${timezone}|${startMs}|${endMs}|${maxSegments}`
+	const cached = dstSegmentCache.get(cacheKey)
+	if (cached !== undefined) return cached
+
+	const STEP_MS = 6 * 3_600_000
+	const segments: { until: Date | null; offsetSeconds: number }[] = []
+	let curMs = startMs
+	let curOffset = offsetAt(new Date(curMs), timezone)
+	if (curOffset % 1000 !== 0) return null
+
+	while (curMs < endMs) {
+		const nextMs = Math.min(curMs + STEP_MS, endMs)
+		const nextOffset = offsetAt(new Date(nextMs), timezone)
+		if (nextOffset !== curOffset) {
+			if (nextOffset % 1000 !== 0) return null
+			// Binary search [curMs, nextMs] for exact transition millisecond.
+			let lo = curMs
+			let hi = nextMs
+			while (lo < hi) {
+				const mid = Math.floor((lo + hi) / 2)
+				if (offsetAt(new Date(mid), timezone) === curOffset) lo = mid + 1
+				else hi = mid
+			}
+			if (lo < endMs) {
+				segments.push({ until: new Date(lo), offsetSeconds: curOffset / 1000 })
+				if (segments.length >= maxSegments) {
+					if (dstSegmentCache.size >= MAX_INTERVAL_CACHE) {
+						dstSegmentCache.clear()
+					}
+					dstSegmentCache.set(cacheKey, null)
+					return null
+				}
+				curOffset = offsetAt(new Date(lo), timezone)
+				if (curOffset % 1000 !== 0) return null
+				curMs = lo
+				continue
+			}
+		}
+		curMs = nextMs
+	}
+	segments.push({ until: null, offsetSeconds: curOffset / 1000 })
+
+	if (dstSegmentCache.size >= MAX_INTERVAL_CACHE) dstSegmentCache.clear()
+	dstSegmentCache.set(cacheKey, segments)
+	return segments
 }

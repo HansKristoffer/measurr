@@ -6,6 +6,7 @@ import {
 	type TableRef,
 	type TimeBucketUnit,
 	type TimePartName,
+	canonicalJson,
 	rootOf,
 	walk
 } from './expr.js'
@@ -29,6 +30,8 @@ export function backslashQuoted(value: string, quote: "'" | '`'): string {
 
 /** Column alias holding the SQL standard `GROUPING(...)` bitmask in `groupingSets` queries. */
 export const GROUPING_MASK_ALIAS = '__gid'
+/** Column alias tagging `UNION ALL` branches in single-scan `comparisonUnion` statements. */
+export const COMPARISON_PART_ALIAS = '__part'
 
 /**
  * A planned query, still free of SQL. The planner builds it; a dialect renders it. Joins are
@@ -75,6 +78,45 @@ export type SelectStatement = {
 	readonly now: Date
 	/** Optional SQL comment prepended before `SELECT` (sanitized against comment close sequences). */
 	readonly comment?: string | undefined
+	/**
+	 * To-one joined tables (e.g. `dimension.relation` targets whose join ON is `eq(key, parentFk)`)
+	 * that may be safely deferred until after inner aggregation when referenced only by grouped
+	 * select items (late materialization).
+	 */
+	readonly deferrableJoins?: readonly TableRef[] | undefined
+	/**
+	 * When true, the union of all grouped dimensions has a bounded, compact Cartesian product, so
+	 * dialects supporting `parallelGroupingSets` may pre-aggregate at the finest grain in parallel
+	 * even when no single requested grouping set covers all grouped columns.
+	 */
+	readonly parallelGroupingSets?: boolean | undefined
+	/**
+	 * Single-scan adjacent grouped comparison plan: materializes both periods once in a CTE and
+	 * returns top-N current (`__part = 0`), top-N previous (`__part = 1`), and optional grand totals
+	 * (`__part = 2, 3`) via `UNION ALL`.
+	 */
+	readonly comparisonUnion?:
+		| {
+				readonly limit: number
+				readonly currentCountIndex: number
+				readonly previousCountIndex: number
+				readonly currentOrderBy: readonly {
+					index: number
+					direction: 'asc' | 'desc'
+				}[]
+				readonly previousOrderBy: readonly {
+					index: number
+					direction: 'asc' | 'desc'
+				}[]
+				readonly groupIndexes: readonly number[]
+				readonly measurePairs: readonly {
+					readonly currentIndex: number
+					readonly previousIndex: number
+					readonly rollup: 'count' | 'sum' | 'min' | 'max' | 'null'
+				}[]
+				readonly includeTotals: boolean
+		  }
+		| undefined
 }
 
 export type SelectItem = { readonly alias: string; readonly node: ExprNode }
@@ -100,6 +142,21 @@ export type DialectCapabilities = {
 	 * aggregates (e.g. ClickHouse columnar pipelines). False on Postgres.
 	 */
 	readonly coalesceMultiPass?: boolean | undefined
+	/**
+	 * True when sibling ungrouped KPIs differing only by a scalar `EXISTS`-based computed
+	 * dimension value can be pivoted into a single `GROUP BY <expr>` scan.
+	 */
+	readonly pivotExistsFilters?: boolean | undefined
+	/**
+	 * True when unbounded adjacent grouped comparisons can be compiled into one CTE + `UNION ALL`
+	 * statement returning top-N rows for both periods (and optional grand totals) in a single scan.
+	 */
+	readonly comparisonUnion?: boolean | undefined
+	/**
+	 * True when open-dimension lookups without an explicit `lookup` table can run as a correlated
+	 * `EXISTS` semi-join from the dimension table instead of scanning and grouping the fact table.
+	 */
+	readonly semiJoinLookup?: boolean | undefined
 }
 
 /**
@@ -125,6 +182,23 @@ export type SqlRenderer = {
 	readonly supportsFinal?: boolean | undefined
 	/** Whether to use `LIMIT n BY "__gid"` for `perGroupingSetLimit` instead of a window subquery. */
 	readonly limitByGroupingMask?: boolean | undefined
+	/**
+	 * When true, statements whose distinct aggregates share one expression (and have no ordered-set
+	 * percentiles or grouping sets) are rewritten into a 2-stage HashAggregate subquery so Postgres
+	 * avoids single-threaded `Sort` nodes for `count(DISTINCT ...)`.
+	 */
+	readonly hashCountDistinct?: boolean | undefined
+	/**
+	 * When true, multi-set `GROUPING SETS` statements where one set covers all grouped columns (and
+	 * all measures are re-aggregatable) pre-aggregate in a parallelizable inner `GROUP BY` first so
+	 * Postgres avoids single-threaded `MixedAggregate` over large scans.
+	 */
+	readonly parallelGroupingSets?: boolean | undefined
+	/**
+	 * When true, proven to-one leaf `LEFT JOIN`s listed in `statement.deferrableJoins` that are only
+	 * referenced by grouped select items are deferred until after inner aggregation.
+	 */
+	readonly deferLeafLeftJoins?: boolean | undefined
 	quote(identifier: string): string
 	/**
 	 * Registers a parameter and returns its placeholder and the value bound to it. `index` is
@@ -133,7 +207,8 @@ export type SqlRenderer = {
 	 */
 	param(
 		value: ParamValue,
-		index: number
+		index: number,
+		inline?: boolean
 	): { placeholder: string; value: unknown } | { literal: string }
 	/**
 	 * The `GROUPING` bitmask over a `GROUPING SETS` statement's grouped expressions, the first
@@ -166,19 +241,46 @@ export type SqlRenderer = {
 		item: string,
 		values: readonly string[]
 	): string
+	/**
+	 * Optional compact `IN` / `NOT IN` rendering (e.g. Postgres `= ANY($n)` / `<> ALL($n)`).
+	 * Called only when every element is a non-null `string` or finite `number` of the same type.
+	 * Return `null` to fall back to standard `IN (...)`.
+	 */
+	inList?(
+		item: string,
+		values: readonly (string | number)[],
+		negated: boolean,
+		bindArray: (value: ParamValue) => string,
+		bindScalar: (value: ParamValue) => string
+	): string | null
 	/** Bucket start key in `timezone`: `YYYY-MM-DDTHH:00` for hour, `YYYY-MM-DD` otherwise. */
 	timeBucket(
 		unit: TimeBucketUnit,
 		expr: string,
 		timezone: string,
-		dateOnly?: boolean
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
 	): string
+	/**
+	 * Optional compact native bucket expression (e.g. Postgres `date` / `timestamp`) for `GROUP BY`
+	 * and `GROUPING SETS`, paired with `formatTimeBucket` applied once to the aggregated rows.
+	 */
+	timeBucketRaw?(
+		unit: TimeBucketUnit,
+		expr: string,
+		timezone: string,
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
+	): string
+	/** Formats a column produced by `timeBucketRaw` into the canonical string bucket key. */
+	formatTimeBucket?(unit: TimeBucketUnit, column: string): string
 	/** An integer: ISO weekday 1-7 or hour 0-23 in `timezone`. */
 	timePart(
 		part: TimePartName,
 		expr: string,
 		timezone: string,
-		dateOnly?: boolean
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
 	): string
 }
 
@@ -223,6 +325,10 @@ class RenderContext {
 	private readonly values: unknown[] = []
 	/** Deduplicates identical parameters within compatible type contexts (Postgres-enum safe). */
 	private readonly paramPlaceholders = new Map<string, string>()
+	private readonly columnTimeBounds = new Map<
+		string,
+		{ readonly start: Date; readonly end: Date }
+	>()
 
 	constructor(
 		private readonly renderer: SqlRenderer,
@@ -232,6 +338,7 @@ class RenderContext {
 	render(statement: SelectStatement): CompiledStatement {
 		const r = this.renderer
 		const { select, where } = statement
+		this.collectColumnTimeBounds(where)
 		const itemAt = (index: number, clause: string): SelectItem => {
 			const item = select[index]
 			if (!item) {
@@ -244,102 +351,282 @@ class RenderContext {
 		// Explicit NULLS everywhere, at Postgres' defaults (last ascending, first descending):
 		// ClickHouse and BigQuery default otherwise, and rows sorted in JavaScript (merged scans,
 		// the row source) follow Postgres.
-		const orderTerm = ({
-			index,
-			direction,
-			nulls = direction === 'asc' ? 'last' : 'first'
-		}: {
-			index: number
-			direction: 'asc' | 'desc'
-			nulls?: 'first' | 'last' | undefined
-		}) =>
-			`${r.quote(itemAt(index, 'ORDER BY').alias)} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
+		const orderTerm = (
+			{
+				index,
+				direction,
+				nulls = direction === 'asc' ? 'last' : 'first'
+			}: {
+				index: number
+				direction: 'asc' | 'desc'
+				nulls?: 'first' | 'last' | undefined
+			},
+			qualifier?: string
+		) => {
+			const col = r.quote(itemAt(index, 'ORDER BY').alias)
+			return `${qualifier ? `${qualifier}.${col}` : col} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
+		}
 		const joins = collectJoins(
 			[...select.map((item) => item.node), ...where],
 			statement.from,
 			statement.virtualJoins,
 			where
 		)
-		const exprs = select.map((item) => this.expr(item.node))
-		const columns = select.map(
-			(item, index) => `${exprs[index]} AS ${r.quote(item.alias)}`
+
+		const hasGroupingSets = Boolean(
+			statement.groupingSets && statement.groupingSets.length > 0
 		)
-		const gid = r.quote(GROUPING_MASK_ALIAS)
+		const groupedIndexSet = new Set<number>(
+			hasGroupingSets
+				? (statement.groupingSets?.flat() ?? [])
+				: statement.groupBy
+		)
+		for (const index of groupedIndexSet) {
+			itemAt(index, hasGroupingSets ? 'GROUPING SETS' : 'GROUP BY')
+		}
 
-		let groupBy: string | undefined
-		let masked = false
-		if (statement.groupingSets && statement.groupingSets.length > 0) {
-			const indexes = [...new Set(statement.groupingSets.flat())]
-			for (const index of indexes) itemAt(index, 'GROUPING SETS')
-			if (indexes.length > 0) {
-				masked = true
-				const grouped = indexes.map((index) => exprs[index] as string)
-				const mask =
-					r.groupingMask?.(grouped) ?? `GROUPING(${grouped.join(', ')})`
-				columns.unshift(`${mask} AS ${gid}`)
+		// When the dialect supports raw compact time buckets (e.g. Postgres date/timestamp),
+		// group by the native type and format `to_char` once on the aggregated output rows.
+		const deferredBuckets = new Map<number, TimeBucketUnit>()
+		const canDeferBuckets = Boolean(
+			r.timeBucketRaw && r.formatTimeBucket && groupedIndexSet.size > 0
+		)
+		const renderSelectNode = (node: ExprNode, index: number): string => {
+			if (
+				canDeferBuckets &&
+				groupedIndexSet.has(index) &&
+				node.kind === 'timeBucket'
+			) {
+				deferredBuckets.set(index, node.unit)
+				return (r.timeBucketRaw as NonNullable<SqlRenderer['timeBucketRaw']>)(
+					node.unit,
+					this.expr(node.item),
+					node.timezone,
+					node.dateOnly,
+					this.boundsFor(node.item)
+				)
 			}
-			const sets = statement.groupingSets.map(
-				(set) => `(${set.map((index) => exprs[index]).join(', ')})`
+			return this.expr(node)
+		}
+
+		const distinctArg =
+			r.hashCountDistinct && !hasGroupingSets && !statement.comparisonUnion
+				? findSingleDistinctArg(statement, groupedIndexSet)
+				: null
+
+		const canParallelGsShape = Boolean(
+			r.parallelGroupingSets &&
+				hasGroupingSets &&
+				statement.groupingSets &&
+				statement.groupingSets.length >= 2 &&
+				(statement.parallelGroupingSets ||
+					statement.groupingSets.some(
+						(set) => set.length === groupedIndexSet.size
+					))
+		)
+		const needsReagg =
+			groupedIndexSet.size > 0 &&
+			(Boolean(statement.comparisonUnion) ||
+				canParallelGsShape ||
+				Boolean(
+					r.deferLeafLeftJoins &&
+						!distinctArg &&
+						joins.length > 0 &&
+						statement.deferrableJoins &&
+						statement.deferrableJoins.length > 0
+				))
+		const reaggregatable =
+			needsReagg && canReaggregateSelect(statement, groupedIndexSet)
+
+		const deferredJoins =
+			reaggregatable &&
+			r.deferLeafLeftJoins &&
+			!distinctArg &&
+			statement.deferrableJoins &&
+			statement.deferrableJoins.length > 0
+				? findDeferredJoins(statement, joins, groupedIndexSet)
+				: []
+
+		const canParallelGroupingSets = Boolean(
+			reaggregatable && canParallelGsShape
+		)
+
+		let lines: string[]
+		if (statement.comparisonUnion) {
+			lines = this.renderComparisonUnion(
+				statement,
+				statement.comparisonUnion,
+				joins,
+				deferredJoins,
+				groupedIndexSet,
+				renderSelectNode,
+				deferredBuckets,
+				orderTerm
 			)
-			groupBy = `GROUP BY GROUPING SETS (${sets.join(', ')})`
-		} else if (statement.groupBy.length > 0) {
-			// By position: a repeated expression would bind its parameters again, and Postgres
-			// treats `$1` in SELECT and `$3` in GROUP BY as different expressions.
-			const refs = statement.groupBy.map((index) => {
-				itemAt(index, 'GROUP BY')
-				return index + 1
-			})
-			groupBy = `GROUP BY ${refs.join(', ')}`
-		}
-
-		let lines = [
-			`SELECT ${columns.join(', ')}`,
-			`FROM ${this.tableSource(statement.from, joins)}`
-		]
-		if (where.length > 0) {
-			lines.push(`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`)
-		}
-		if (groupBy) lines.push(groupBy)
-
-		const perSet = masked ? statement.perGroupingSetLimit : undefined
-		if (perSet) {
-			const cap = Math.trunc(perSet.limit)
-			const order = perSet.orderBy.map(orderTerm)
-			if (r.limitByGroupingMask) {
-				lines.push(
-					`ORDER BY ${[`${gid} ASC`, ...order].join(', ')}`,
-					`LIMIT ${cap} BY ${gid}`
-				)
-			} else {
-				// No LIMIT BY: number each set's rows in a window and keep the first `cap`.
-				const [gs, lim, rn] = ['_gs', '_lim', '__rn'].map((name) =>
-					r.quote(name)
-				)
-				const outer = [gid, ...select.map((item) => r.quote(item.alias))]
-				const partOrder =
-					order.length > 0
-						? ` ORDER BY ${order.map((o) => `${gs}.${o}`).join(', ')}`
-						: ''
-				lines = [
-					`SELECT ${outer.map((column) => `${lim}.${column}`).join(', ')}`,
-					'FROM (',
-					`SELECT ${gs}.*, row_number() OVER (PARTITION BY ${gs}.${gid}${partOrder}) AS ${rn}`,
-					'FROM (',
-					...lines,
-					`) AS ${gs}`,
-					`) AS ${lim}`,
-					`WHERE ${lim}.${rn} <= ${cap}`
-				]
-			}
+		} else if (distinctArg) {
+			lines = this.renderHashCountDistinct(
+				statement,
+				joins,
+				groupedIndexSet,
+				distinctArg,
+				renderSelectNode,
+				deferredBuckets,
+				orderTerm
+			)
+		} else if (canParallelGroupingSets && statement.groupingSets) {
+			lines = this.renderParallelGroupingSets(
+				statement,
+				joins,
+				deferredJoins,
+				groupedIndexSet,
+				renderSelectNode,
+				deferredBuckets,
+				orderTerm
+			)
+		} else if (deferredJoins.length > 0 && !hasGroupingSets) {
+			lines = this.renderDeferredGrouped(
+				statement,
+				joins,
+				deferredJoins,
+				groupedIndexSet,
+				renderSelectNode,
+				deferredBuckets,
+				orderTerm
+			)
 		} else {
-			if (statement.orderBy.length > 0) {
-				lines.push(`ORDER BY ${statement.orderBy.map(orderTerm).join(', ')}`)
+			const exprs = select.map((item, index) =>
+				renderSelectNode(item.node, index)
+			)
+			const columns = select.map(
+				(item, index) => `${exprs[index]} AS ${r.quote(item.alias)}`
+			)
+			const gid = r.quote(GROUPING_MASK_ALIAS)
+
+			let groupBy: string | undefined
+			let masked = false
+			if (hasGroupingSets && statement.groupingSets) {
+				const indexes = [...groupedIndexSet]
+				if (indexes.length > 0) {
+					masked = true
+					const grouped = indexes.map((index) => exprs[index] as string)
+					const mask =
+						r.groupingMask?.(grouped) ?? `GROUPING(${grouped.join(', ')})`
+					columns.unshift(`${mask} AS ${gid}`)
+				}
+				const sets = statement.groupingSets.map(
+					(set) => `(${set.map((index) => exprs[index]).join(', ')})`
+				)
+				groupBy = `GROUP BY GROUPING SETS (${sets.join(', ')})`
+			} else if (statement.groupBy.length > 0) {
+				// By position: a repeated expression would bind its parameters again, and Postgres
+				// treats `$1` in SELECT and `$3` in GROUP BY as different expressions.
+				const refs = statement.groupBy.map((index) => index + 1)
+				groupBy = `GROUP BY ${refs.join(', ')}`
 			}
-			if (statement.limit !== null) {
-				lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+
+			lines = [
+				`SELECT ${columns.join(', ')}`,
+				`FROM ${this.tableSource(statement.from, joins)}`
+			]
+			if (where.length > 0) {
+				lines.push(
+					`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`
+				)
 			}
-			const offset = statement.offset ?? 0
-			if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
+			if (groupBy) lines.push(groupBy)
+
+			const formatOuter = (aliasQualifier: string): string[] => {
+				const format = r.formatTimeBucket as NonNullable<
+					SqlRenderer['formatTimeBucket']
+				>
+				const out: string[] = []
+				if (masked) out.push(`${aliasQualifier}.${gid}`)
+				for (let i = 0; i < select.length; i++) {
+					const item = select[i] as SelectItem
+					const col = r.quote(item.alias)
+					const unit = deferredBuckets.get(i)
+					out.push(
+						unit
+							? `${format(unit, `${aliasQualifier}.${col}`)} AS ${col}`
+							: `${aliasQualifier}.${col}`
+					)
+				}
+				return out
+			}
+
+			const perSet = masked ? statement.perGroupingSetLimit : undefined
+			if (perSet) {
+				const cap = Math.trunc(perSet.limit)
+				const order = perSet.orderBy.map((t) => orderTerm(t))
+				if (r.limitByGroupingMask) {
+					lines.push(
+						`ORDER BY ${[`${gid} ASC`, ...order].join(', ')}`,
+						`LIMIT ${cap} BY ${gid}`
+					)
+				} else {
+					// No LIMIT BY: number each set's rows in a window and keep the first `cap`.
+					const [gs, lim, rn] = ['_gs', '_lim', '__rn'].map((name) =>
+						r.quote(name)
+					)
+					const outer =
+						deferredBuckets.size > 0
+							? formatOuter(lim as string)
+							: [gid, ...select.map((item) => r.quote(item.alias))].map(
+									(column) => `${lim}.${column}`
+								)
+					const partOrder =
+						order.length > 0
+							? ` ORDER BY ${order.map((o) => `${gs}.${o}`).join(', ')}`
+							: ''
+					lines = [
+						`SELECT ${outer.join(', ')}`,
+						'FROM (',
+						`SELECT ${gs}.*, row_number() OVER (PARTITION BY ${gs}.${gid}${partOrder}) AS ${rn}`,
+						'FROM (',
+						...lines,
+						`) AS ${gs}`,
+						`) AS ${lim}`,
+						`WHERE ${lim}.${rn} <= ${cap}`
+					]
+				}
+			} else {
+				const offset = statement.offset ?? 0
+				if (deferredBuckets.size > 0) {
+					const b = r.quote('_b')
+					const hasLimit = statement.limit !== null || offset > 0
+					if (hasLimit && statement.orderBy.length > 0) {
+						lines.push(
+							`ORDER BY ${statement.orderBy.map((t) => orderTerm(t)).join(', ')}`
+						)
+					}
+					if (statement.limit !== null) {
+						lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+					}
+					if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
+					lines = [
+						`SELECT ${formatOuter(b).join(', ')}`,
+						'FROM (',
+						...lines,
+						`) AS ${b}`
+					]
+					if (statement.orderBy.length > 0) {
+						// Preserve exact sort order via `_b` pathkeys (zero extra sort in Postgres).
+						lines.push(
+							`ORDER BY ${statement.orderBy.map((t) => orderTerm(t, b)).join(', ')}`
+						)
+					}
+				} else {
+					if (statement.orderBy.length > 0) {
+						lines.push(
+							`ORDER BY ${statement.orderBy.map((t) => orderTerm(t)).join(', ')}`
+						)
+					}
+					if (statement.limit !== null) {
+						lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+					}
+					if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
+				}
+			}
 		}
 
 		const comment = statement.comment
@@ -350,6 +637,703 @@ class RenderContext {
 		if (comment) lines.unshift(`/* ${comment} */`)
 
 		return { text: lines.join('\n'), values: this.values }
+	}
+
+	/**
+	 * Rewrites a Postgres statement whose distinct counts share one key expression into a
+	 * 2-stage HashAggregate: inner groups by `[groupCols..., distinctKey]`, outer counts
+	 * non-null distinct keys and re-aggregates sibling sums/counts/mins/maxes/avgs.
+	 */
+	private renderHashCountDistinct(
+		statement: SelectStatement,
+		joins: readonly JoinClause[],
+		groupedIndexSet: ReadonlySet<number>,
+		distinctArg: ExprNode,
+		renderSelectNode: (node: ExprNode, index: number) => string,
+		deferredBuckets: Map<number, TimeBucketUnit>,
+		orderTerm: (
+			term: {
+				index: number
+				direction: 'asc' | 'desc'
+				nulls?: 'first' | 'last' | undefined
+			},
+			qualifier?: string
+		) => string
+	): string[] {
+		const r = this.renderer
+		const { select, where } = statement
+		const cd = r.quote('_cd')
+		const dk = r.quote('__dk')
+
+		const innerCols: string[] = []
+		const innerGroupPositions: number[] = []
+		const outerGroupExprs: string[] = []
+
+		for (let i = 0; i < select.length; i++) {
+			if (!groupedIndexSet.has(i)) continue
+			const item = select[i] as SelectItem
+			const alias = r.quote(item.alias)
+			innerCols.push(`${renderSelectNode(item.node, i)} AS ${alias}`)
+			innerGroupPositions.push(innerCols.length)
+			outerGroupExprs.push(`${cd}.${alias}`)
+		}
+
+		// Add the distinct key column to inner SELECT and GROUP BY.
+		innerCols.push(`${this.expr(distinctArg)} AS ${dk}`)
+		innerGroupPositions.push(innerCols.length)
+
+		const innerAggAliases = new Map<string, string>()
+		let aggIdx = 0
+		const addInnerAgg = (key: string, sql: string): string => {
+			const existing = innerAggAliases.get(key)
+			if (existing) return existing
+			const alias = r.quote(`__a${aggIdx++}`)
+			innerCols.push(`${sql} AS ${alias}`)
+			innerAggAliases.set(key, alias)
+			return alias
+		}
+
+		const rewriteOuter = (node: ExprNode): string => {
+			switch (node.kind) {
+				case 'param':
+					return this.expr(node)
+				case 'coalesce':
+					return `coalesce(${node.items.map(rewriteOuter).join(', ')})`
+				case 'arithmetic': {
+					const left = rewriteOuter(node.left)
+					const right = rewriteOuter(node.right)
+					return node.op === '/'
+						? r.divide(left, right)
+						: `(${left} ${node.op} ${right})`
+				}
+				case 'aggregate': {
+					const whereSql = node.where ? this.expr(node.where) : null
+					if (
+						node.fn === 'countDistinct' ||
+						node.fn === 'approxCountDistinct'
+					) {
+						if (!whereSql) {
+							return `count(*) FILTER (WHERE ${cd}.${dk} IS NOT NULL)`
+						}
+						const flag = addInnerAgg(
+							`bool_or:${whereSql}`,
+							`bool_or(${whereSql})`
+						)
+						return `count(*) FILTER (WHERE ${cd}.${dk} IS NOT NULL AND ${cd}.${flag})`
+					}
+					if (node.fn === 'count') {
+						const col = addInnerAgg(
+							`count:${whereSql ?? ''}`,
+							r.aggregate('count', null, whereSql)
+						)
+						return `coalesce(sum(${cd}.${col}), 0)`
+					}
+					const argSql = node.arg ? this.expr(node.arg) : null
+					if (node.fn === 'avg') {
+						const sumCol = addInnerAgg(
+							`sum:${argSql}:${whereSql ?? ''}`,
+							r.aggregate('sum', argSql, whereSql)
+						)
+						const cntCol = addInnerAgg(
+							`cntArg:${argSql}:${whereSql ?? ''}`,
+							`count(${argSql})${whereSql ? ` FILTER (WHERE ${whereSql})` : ''}`
+						)
+						return r.divide(`sum(${cd}.${sumCol})`, `sum(${cd}.${cntCol})`)
+					}
+					// sum, min, max
+					const col = addInnerAgg(
+						`${node.fn}:${argSql}:${whereSql ?? ''}`,
+						r.aggregate(node.fn, argSql, whereSql)
+					)
+					return `${node.fn}(${cd}.${col})`
+				}
+				default:
+					throw new CompileError(
+						`Unexpected ${node.kind} inside hashCountDistinct rewrite`
+					)
+			}
+		}
+
+		const outerCols: string[] = []
+		for (let i = 0; i < select.length; i++) {
+			const item = select[i] as SelectItem
+			const col = r.quote(item.alias)
+			if (groupedIndexSet.has(i)) {
+				const unit = deferredBuckets.get(i)
+				outerCols.push(
+					unit && r.formatTimeBucket
+						? `${r.formatTimeBucket(unit, `${cd}.${col}`)} AS ${col}`
+						: `${cd}.${col} AS ${col}`
+				)
+			} else {
+				outerCols.push(`${rewriteOuter(item.node)} AS ${col}`)
+			}
+		}
+
+		const innerLines = [
+			`SELECT ${innerCols.join(', ')}`,
+			`FROM ${this.tableSource(statement.from, joins)}`
+		]
+		if (where.length > 0) {
+			innerLines.push(
+				`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`
+			)
+		}
+		innerLines.push(`GROUP BY ${innerGroupPositions.join(', ')}`)
+
+		const lines = [
+			`SELECT ${outerCols.join(', ')}`,
+			'FROM (',
+			...innerLines,
+			`) AS ${cd}`
+		]
+		if (outerGroupExprs.length > 0) {
+			lines.push(`GROUP BY ${outerGroupExprs.join(', ')}`)
+		}
+		if (statement.orderBy.length > 0) {
+			lines.push(
+				`ORDER BY ${statement.orderBy
+					.map((t) =>
+						deferredBuckets.has(t.index) ? orderTerm(t, cd) : orderTerm(t)
+					)
+					.join(', ')}`
+			)
+		}
+		if (statement.limit !== null) {
+			lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+		}
+		const offset = statement.offset ?? 0
+		if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
+		return lines
+	}
+
+	/**
+	 * Builds a reusable inner parallelizable pre-aggregation subquery (`GROUP BY` non-deferred
+	 * grouped expressions + parent FKs for any deferred leaf `LEFT JOIN`s) together with the outer
+	 * re-aggregation expressions and outer `LEFT JOIN` clauses.
+	 */
+	private buildTwoStage(
+		statement: SelectStatement,
+		joins: readonly JoinClause[],
+		deferredJoins: readonly DeferredJoin[],
+		groupedIndexSet: ReadonlySet<number>,
+		innerAliasName: string,
+		renderSelectNode: (node: ExprNode, index: number) => string
+	): {
+		innerAlias: string
+		innerLines: string[]
+		deferredJoinClauses: string[]
+		outerGroupExprs: Map<number, string>
+		outerMeasureExprs: Map<number, string>
+	} {
+		const r = this.renderer
+		const { select, where } = statement
+		const innerAlias = r.quote(innerAliasName)
+		const deferredTables = new Set(deferredJoins.map((d) => d.join.table))
+		const innerJoins = joins.filter((j) => !deferredTables.has(j.table))
+
+		// Assign table aliases for FROM + innerJoins first.
+		const innerFrom = this.tableSource(statement.from, innerJoins)
+
+		const innerCols: string[] = []
+		const innerGroupPositions: number[] = []
+		const outerGroupExprs = new Map<number, string>()
+
+		// Non-deferred grouped select items go into inner GROUP BY.
+		for (let i = 0; i < select.length; i++) {
+			if (!groupedIndexSet.has(i)) continue
+			const item = select[i] as SelectItem
+			if (referencesAnyTable(item.node, deferredTables)) continue
+			const alias = r.quote(item.alias)
+			// On day-grain or DATE columns, group by the raw date/day inside the inner scan so
+			// `date_part` runs once per distinct day instead of once per fact row.
+			if (
+				item.node.kind === 'timePart' &&
+				(item.node.dateOnly || item.node.dayGrain)
+			) {
+				innerCols.push(`${this.expr(item.node.item)} AS ${alias}`)
+				innerGroupPositions.push(innerCols.length)
+				outerGroupExprs.set(
+					i,
+					r.timePart(
+						item.node.part,
+						`${innerAlias}.${alias}`,
+						item.node.timezone,
+						item.node.dateOnly
+					)
+				)
+				continue
+			}
+			innerCols.push(`${renderSelectNode(item.node, i)} AS ${alias}`)
+			innerGroupPositions.push(innerCols.length)
+			outerGroupExprs.set(i, `${innerAlias}.${alias}`)
+		}
+
+		// Parent FK columns for deferred leaf LEFT JOINs go into inner GROUP BY (deduplicated).
+		const fkAliases = new Map<string, string>()
+		const djFkAlias = new Map<DeferredJoin, string>()
+		let fkIdx = 0
+		for (const dj of deferredJoins) {
+			const fkKey = canonicalJson(dj.fkCol)
+			let alias = fkAliases.get(fkKey)
+			if (!alias) {
+				alias = r.quote(`__fk${fkIdx++}`)
+				fkAliases.set(fkKey, alias)
+				innerCols.push(`${this.expr(dj.fkCol)} AS ${alias}`)
+				innerGroupPositions.push(innerCols.length)
+			}
+			djFkAlias.set(dj, alias)
+		}
+
+		// Register inner aggregates with deduplication (e.g. `sum` shared with `avg`).
+		const innerAggAliases = new Map<string, string>()
+		let aggIdx = 0
+		const addInnerAgg = (key: string, sql: string): string => {
+			const existing = innerAggAliases.get(key)
+			if (existing) return existing
+			const alias = r.quote(`__a${aggIdx++}`)
+			innerCols.push(`${sql} AS ${alias}`)
+			innerAggAliases.set(key, alias)
+			return alias
+		}
+
+		const rewriteOuter = (node: ExprNode): string => {
+			switch (node.kind) {
+				case 'param':
+					return this.expr(node)
+				case 'coalesce':
+					return `coalesce(${node.items.map(rewriteOuter).join(', ')})`
+				case 'arithmetic': {
+					const left = rewriteOuter(node.left)
+					const right = rewriteOuter(node.right)
+					return node.op === '/'
+						? r.divide(left, right)
+						: `(${left} ${node.op} ${right})`
+				}
+				case 'aggregate': {
+					const whereSql = node.where ? this.expr(node.where) : null
+					if (node.fn === 'count') {
+						const col = addInnerAgg(
+							`count:${whereSql ?? ''}`,
+							r.aggregate('count', null, whereSql)
+						)
+						return `coalesce(sum(${innerAlias}.${col}), 0)`
+					}
+					const argSql = node.arg ? this.expr(node.arg) : null
+					if (node.fn === 'avg') {
+						const sumCol = addInnerAgg(
+							`sum:${argSql}:${whereSql ?? ''}`,
+							r.aggregate('sum', argSql, whereSql)
+						)
+						const cntCol = addInnerAgg(
+							`cntArg:${argSql}:${whereSql ?? ''}`,
+							`count(${argSql})${whereSql ? ` FILTER (WHERE ${whereSql})` : ''}`
+						)
+						return r.divide(
+							`sum(${innerAlias}.${sumCol})`,
+							`sum(${innerAlias}.${cntCol})`
+						)
+					}
+					const col = addInnerAgg(
+						`${node.fn}:${argSql}:${whereSql ?? ''}`,
+						r.aggregate(node.fn, argSql, whereSql)
+					)
+					return `${node.fn}(${innerAlias}.${col})`
+				}
+				default:
+					throw new CompileError(
+						`Unexpected ${node.kind} inside two-stage aggregate rewrite`
+					)
+			}
+		}
+
+		const outerMeasureExprs = new Map<number, string>()
+		for (let i = 0; i < select.length; i++) {
+			if (groupedIndexSet.has(i)) continue
+			const item = select[i] as SelectItem
+			outerMeasureExprs.set(i, rewriteOuter(item.node))
+		}
+
+		const innerLines = [`SELECT ${innerCols.join(', ')}`, `FROM ${innerFrom}`]
+		if (where.length > 0) {
+			innerLines.push(
+				`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`
+			)
+		}
+		innerLines.push(`GROUP BY ${innerGroupPositions.join(', ')}`)
+
+		// Register deferred table aliases and build outer LEFT JOIN clauses before rendering
+		// outer group expressions that reference those deferred tables.
+		const deferredJoinClauses: string[] = []
+		for (const dj of deferredJoins) {
+			const tableAlias = this.quotedAlias(dj.join.table)
+			const finalSuffix = dj.join.table.final && r.supportsFinal ? ' FINAL' : ''
+			const fkAlias = djFkAlias.get(dj) as string
+			deferredJoinClauses.push(
+				`LEFT JOIN ${this.tableName(dj.join.table)} AS ${tableAlias}${finalSuffix} ON (${tableAlias}.${r.quote(dj.targetKeyCol)} = ${innerAlias}.${fkAlias})`
+			)
+		}
+
+		for (let i = 0; i < select.length; i++) {
+			if (!groupedIndexSet.has(i) || outerGroupExprs.has(i)) continue
+			const item = select[i] as SelectItem
+			outerGroupExprs.set(i, renderSelectNode(item.node, i))
+		}
+
+		return {
+			innerAlias,
+			innerLines,
+			deferredJoinClauses,
+			outerGroupExprs,
+			outerMeasureExprs
+		}
+	}
+
+	/**
+	 * Renders a multi-set `GROUPING SETS` statement via a parallelizable inner `GROUP BY` on the
+	 * finest grain (plus optional deferred to-one `LEFT JOIN`s), rolling up into all requested
+	 * grouping sets in the outer query.
+	 */
+	private renderParallelGroupingSets(
+		statement: SelectStatement,
+		joins: readonly JoinClause[],
+		deferredJoins: readonly DeferredJoin[],
+		groupedIndexSet: ReadonlySet<number>,
+		renderSelectNode: (node: ExprNode, index: number) => string,
+		deferredBuckets: Map<number, TimeBucketUnit>,
+		orderTerm: (
+			term: {
+				index: number
+				direction: 'asc' | 'desc'
+				nulls?: 'first' | 'last' | undefined
+			},
+			qualifier?: string
+		) => string
+	): string[] {
+		const r = this.renderer
+		const { select } = statement
+		const groupingSets =
+			statement.groupingSets as readonly (readonly number[])[]
+		const gid = r.quote(GROUPING_MASK_ALIAS)
+		const stage = this.buildTwoStage(
+			statement,
+			joins,
+			deferredJoins,
+			groupedIndexSet,
+			'_gs_in',
+			renderSelectNode
+		)
+		const perSet = statement.perGroupingSetLimit
+		const formatInline = !perSet && deferredBuckets.size > 0
+		const format = r.formatTimeBucket
+
+		const indexes = [...groupedIndexSet]
+		const groupedRaw = indexes.map(
+			(index) => stage.outerGroupExprs.get(index) as string
+		)
+		const mask =
+			r.groupingMask?.(groupedRaw) ?? `GROUPING(${groupedRaw.join(', ')})`
+		const outerCols: string[] = [`${mask} AS ${gid}`]
+
+		for (let i = 0; i < select.length; i++) {
+			const item = select[i] as SelectItem
+			const col = r.quote(item.alias)
+			if (groupedIndexSet.has(i)) {
+				const rawExpr = stage.outerGroupExprs.get(i) as string
+				const unit = deferredBuckets.get(i)
+				outerCols.push(
+					formatInline && unit && format
+						? `${format(unit, rawExpr)} AS ${col}`
+						: `${rawExpr} AS ${col}`
+				)
+			} else {
+				outerCols.push(`${stage.outerMeasureExprs.get(i)} AS ${col}`)
+			}
+		}
+
+		const sets = groupingSets.map(
+			(set) =>
+				`(${set.map((index) => stage.outerGroupExprs.get(index)).join(', ')})`
+		)
+		const fromTail =
+			stage.deferredJoinClauses.length > 0
+				? ` ${stage.deferredJoinClauses.join(' ')}`
+				: ''
+		let lines = [
+			`SELECT ${outerCols.join(', ')}`,
+			'FROM (',
+			...stage.innerLines,
+			`) AS ${stage.innerAlias}${fromTail}`,
+			`GROUP BY GROUPING SETS (${sets.join(', ')})`
+		]
+
+		if (perSet) {
+			const cap = Math.trunc(perSet.limit)
+			const order = perSet.orderBy.map((t) => orderTerm(t))
+			const [gs, lim, rn] = ['_gs', '_lim', '__rn'].map((name) => r.quote(name))
+			const outer = [`${lim}.${gid}`]
+			for (let i = 0; i < select.length; i++) {
+				const item = select[i] as SelectItem
+				const col = r.quote(item.alias)
+				const unit = deferredBuckets.get(i)
+				outer.push(
+					unit && format
+						? `${format(unit, `${lim}.${col}`)} AS ${col}`
+						: `${lim}.${col}`
+				)
+			}
+			const partOrder =
+				order.length > 0
+					? ` ORDER BY ${order.map((o) => `${gs}.${o}`).join(', ')}`
+					: ''
+			lines = [
+				`SELECT ${outer.join(', ')}`,
+				'FROM (',
+				`SELECT ${gs}.*, row_number() OVER (PARTITION BY ${gs}.${gid}${partOrder}) AS ${rn}`,
+				'FROM (',
+				...lines,
+				`) AS ${gs}`,
+				`) AS ${lim}`,
+				`WHERE ${lim}.${rn} <= ${cap}`
+			]
+		}
+		return lines
+	}
+
+	/**
+	 * Renders a single-period grouped statement with deferred to-one leaf `LEFT JOIN`s so the fact
+	 * table aggregates in parallel by parent FK before joining dimension labels.
+	 */
+	private renderDeferredGrouped(
+		statement: SelectStatement,
+		joins: readonly JoinClause[],
+		deferredJoins: readonly DeferredJoin[],
+		groupedIndexSet: ReadonlySet<number>,
+		renderSelectNode: (node: ExprNode, index: number) => string,
+		deferredBuckets: Map<number, TimeBucketUnit>,
+		orderTerm: (
+			term: {
+				index: number
+				direction: 'asc' | 'desc'
+				nulls?: 'first' | 'last' | undefined
+			},
+			qualifier?: string
+		) => string
+	): string[] {
+		const r = this.renderer
+		const { select } = statement
+		const stage = this.buildTwoStage(
+			statement,
+			joins,
+			deferredJoins,
+			groupedIndexSet,
+			'_pre',
+			renderSelectNode
+		)
+		const outerCols = select.map((item, i) => {
+			const col = r.quote(item.alias)
+			const expr = groupedIndexSet.has(i)
+				? (stage.outerGroupExprs.get(i) as string)
+				: (stage.outerMeasureExprs.get(i) as string)
+			return `${expr} AS ${col}`
+		})
+		const refs = statement.groupBy.map((index) => index + 1)
+		let lines = [
+			`SELECT ${outerCols.join(', ')}`,
+			'FROM (',
+			...stage.innerLines,
+			`) AS ${stage.innerAlias} ${stage.deferredJoinClauses.join(' ')}`,
+			`GROUP BY ${refs.join(', ')}`
+		]
+
+		const offset = statement.offset ?? 0
+		if (deferredBuckets.size > 0 && r.formatTimeBucket) {
+			const format = r.formatTimeBucket
+			const b = r.quote('_b')
+			const hasLimit = statement.limit !== null || offset > 0
+			if (hasLimit && statement.orderBy.length > 0) {
+				lines.push(
+					`ORDER BY ${statement.orderBy.map((t) => orderTerm(t)).join(', ')}`
+				)
+			}
+			if (statement.limit !== null) {
+				lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+			}
+			if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
+			const formatted = select.map((item, i) => {
+				const col = r.quote(item.alias)
+				const unit = deferredBuckets.get(i)
+				return unit ? `${format(unit, `${b}.${col}`)} AS ${col}` : `${b}.${col}`
+			})
+			lines = [
+				`SELECT ${formatted.join(', ')}`,
+				'FROM (',
+				...lines,
+				`) AS ${b}`
+			]
+			if (statement.orderBy.length > 0) {
+				lines.push(
+					`ORDER BY ${statement.orderBy.map((t) => orderTerm(t, b)).join(', ')}`
+				)
+			}
+		} else {
+			if (statement.orderBy.length > 0) {
+				lines.push(
+					`ORDER BY ${statement.orderBy.map((t) => orderTerm(t)).join(', ')}`
+				)
+			}
+			if (statement.limit !== null) {
+				lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+			}
+			if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
+		}
+		return lines
+	}
+
+	/**
+	 * Renders an adjacent grouped comparison (+ optional additive grand totals) as one materialized
+	 * CTE scan followed by `UNION ALL` branches for current top-N (`__part = 0`), previous top-N
+	 * (`__part = 1`), and optional grand totals (`__part = 2, 3`).
+	 */
+	private renderComparisonUnion(
+		statement: SelectStatement,
+		spec: NonNullable<SelectStatement['comparisonUnion']>,
+		joins: readonly JoinClause[],
+		deferredJoins: readonly DeferredJoin[],
+		groupedIndexSet: ReadonlySet<number>,
+		renderSelectNode: (node: ExprNode, index: number) => string,
+		deferredBuckets: Map<number, TimeBucketUnit>,
+		orderTerm: (
+			term: {
+				index: number
+				direction: 'asc' | 'desc'
+				nulls?: 'first' | 'last' | undefined
+			},
+			qualifier?: string
+		) => string
+	): string[] {
+		const r = this.renderer
+		const { select, where } = statement
+		const cmp = r.quote('_cmp')
+		const part = r.quote(COMPARISON_PART_ALIAS)
+		const ctes: string[] = []
+
+		if (deferredJoins.length > 0) {
+			const stage = this.buildTwoStage(
+				statement,
+				joins,
+				deferredJoins,
+				groupedIndexSet,
+				'_pre',
+				renderSelectNode
+			)
+			const cmpCols = select.map((item, i) => {
+				const col = r.quote(item.alias)
+				const expr = groupedIndexSet.has(i)
+					? (stage.outerGroupExprs.get(i) as string)
+					: (stage.outerMeasureExprs.get(i) as string)
+				return `${expr} AS ${col}`
+			})
+			const refs = statement.groupBy.map((index) => index + 1)
+			ctes.push(`${stage.innerAlias} AS (\n${stage.innerLines.join('\n')}\n)`)
+			ctes.push(
+				`${cmp} AS MATERIALIZED (\nSELECT ${cmpCols.join(', ')}\nFROM ${stage.innerAlias} ${stage.deferredJoinClauses.join(' ')}\nGROUP BY ${refs.join(', ')}\n)`
+			)
+		} else {
+			const exprs = select.map((item, i) => renderSelectNode(item.node, i))
+			const cmpCols = select.map(
+				(item, i) => `${exprs[i]} AS ${r.quote(item.alias)}`
+			)
+			const refs = statement.groupBy.map((index) => index + 1)
+			const cmpLines = [
+				`SELECT ${cmpCols.join(', ')}`,
+				`FROM ${this.tableSource(statement.from, joins)}`
+			]
+			if (where.length > 0) {
+				cmpLines.push(
+					`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`
+				)
+			}
+			cmpLines.push(`GROUP BY ${refs.join(', ')}`)
+			ctes.push(`${cmp} AS MATERIALIZED (\n${cmpLines.join('\n')}\n)`)
+		}
+
+		const format = r.formatTimeBucket
+		const groupOut = spec.groupIndexes.map((gi) => {
+			const item = select[gi] as SelectItem
+			const col = r.quote(item.alias)
+			const unit = deferredBuckets.get(gi)
+			return unit && format
+				? `${format(unit, `${cmp}.${col}`)} AS ${col}`
+				: `${cmp}.${col}`
+		})
+		const currCountCol = `${cmp}.${r.quote((select[spec.currentCountIndex] as SelectItem).alias)}`
+		const prevCountCol = `${cmp}.${r.quote((select[spec.previousCountIndex] as SelectItem).alias)}`
+		const cap = Math.trunc(spec.limit)
+
+		const currMeasures = spec.measurePairs.map((p) => {
+			const alias = r.quote((select[p.currentIndex] as SelectItem).alias)
+			return `${cmp}.${alias}`
+		})
+		const prevMeasures = spec.measurePairs.map((p) => {
+			const currAlias = r.quote((select[p.currentIndex] as SelectItem).alias)
+			const prevAlias = r.quote((select[p.previousIndex] as SelectItem).alias)
+			return `${cmp}.${prevAlias} AS ${currAlias}`
+		})
+
+		const currOrder =
+			spec.currentOrderBy.length > 0
+				? ` ORDER BY ${spec.currentOrderBy.map((t) => orderTerm(t, cmp)).join(', ')}`
+				: ''
+		const prevOrder =
+			spec.previousOrderBy.length > 0
+				? ` ORDER BY ${spec.previousOrderBy.map((t) => orderTerm(t, cmp)).join(', ')}`
+				: ''
+
+		const branches = [
+			`(SELECT 0 AS ${part}, ${[...groupOut, ...currMeasures].join(', ')} FROM ${cmp} WHERE ${currCountCol} > 0${currOrder} LIMIT ${cap})`,
+			`(SELECT 1 AS ${part}, ${[...groupOut, ...prevMeasures].join(', ')} FROM ${cmp} WHERE ${prevCountCol} > 0${prevOrder} LIMIT ${cap})`
+		]
+
+		if (spec.includeTotals) {
+			const nullGroups = spec.groupIndexes.map((gi) => {
+				const alias = r.quote((select[gi] as SelectItem).alias)
+				return `NULL AS ${alias}`
+			})
+			const reagg = (
+				rollup: 'count' | 'sum' | 'min' | 'max' | 'null',
+				src: string,
+				outAlias: string
+			) => {
+				switch (rollup) {
+					case 'count':
+						return `coalesce(sum(${src}), 0) AS ${outAlias}`
+					case 'sum':
+						return `sum(${src}) AS ${outAlias}`
+					case 'min':
+						return `min(${src}) AS ${outAlias}`
+					case 'max':
+						return `max(${src}) AS ${outAlias}`
+					case 'null':
+						return `NULL AS ${outAlias}`
+				}
+			}
+			const currTotals = spec.measurePairs.map((p) => {
+				const alias = r.quote((select[p.currentIndex] as SelectItem).alias)
+				return reagg(p.rollup, `${cmp}.${alias}`, alias)
+			})
+			const prevTotals = spec.measurePairs.map((p) => {
+				const currAlias = r.quote((select[p.currentIndex] as SelectItem).alias)
+				const prevAlias = r.quote((select[p.previousIndex] as SelectItem).alias)
+				return reagg(p.rollup, `${cmp}.${prevAlias}`, currAlias)
+			})
+			branches.push(
+				`(SELECT 2 AS ${part}, ${[...nullGroups, ...currTotals].join(', ')} FROM ${cmp} WHERE ${currCountCol} > 0)`,
+				`(SELECT 3 AS ${part}, ${[...nullGroups, ...prevTotals].join(', ')} FROM ${cmp} WHERE ${prevCountCol} > 0)`
+			)
+		}
+
+		return [`WITH ${ctes.join(',\n')}`, branches.join('\nUNION ALL\n')]
 	}
 
 	private quotedAlias(ref: TableRef): string {
@@ -392,12 +1376,23 @@ class RenderContext {
 	 * aliases are assigned in reading order.
 	 */
 	private existsSubquery(table: TableRef, where: ExprNode): string {
-		const from = this.tableSource(table, collectJoins([where], table, []))
+		const from = this.tableSource(
+			table,
+			collectJoins([where], table, [], [where])
+		)
 
 		return `SELECT 1 FROM ${from} WHERE ${this.expr(where)}`
 	}
 
-	private param(value: ParamValue, stringContext = 'literal'): string {
+	private param(
+		value: ParamValue,
+		stringContext = 'literal',
+		inline?: boolean
+	): string {
+		if (inline) {
+			const rendered = this.renderer.param(value, this.values.length + 1, true)
+			if ('literal' in rendered) return rendered.literal
+		}
 		// Dates, booleans, numbers and nulls share a single SQL type across positions.
 		// Strings are scoped by column context so Postgres never conflates an enum column
 		// parameter with a plain text literal.
@@ -415,7 +1410,7 @@ class RenderContext {
 		const existing = this.paramPlaceholders.get(dedupeKey)
 		if (existing !== undefined) return existing
 
-		const rendered = this.renderer.param(value, this.values.length + 1)
+		const rendered = this.renderer.param(value, this.values.length + 1, inline)
 		if ('literal' in rendered) return rendered.literal
 		this.values.push(rendered.value)
 		this.paramPlaceholders.set(dedupeKey, rendered.placeholder)
@@ -430,6 +1425,64 @@ class RenderContext {
 		return 'literal'
 	}
 
+	private collectColumnTimeBounds(where: readonly ExprNode[]): void {
+		const raw = new Map<string, { startMs: number; endMs: number }>()
+		const visit = (node: ExprNode): void => {
+			if (node.kind === 'logical' && node.op === 'and') {
+				for (const item of node.items) visit(item)
+				return
+			}
+			if (
+				node.kind !== 'compare' ||
+				node.left.kind !== 'column' ||
+				node.right.kind !== 'param' ||
+				!(node.right.value instanceof Date)
+			) {
+				return
+			}
+			const ms = node.right.value.getTime()
+			const key = `${canonicalJson(node.left.table)}.${node.left.column}`
+			let entry = raw.get(key)
+			if (!entry) {
+				entry = { startMs: -Infinity, endMs: Infinity }
+				raw.set(key, entry)
+			}
+			if (node.op === '>=' || node.op === '>') {
+				if (ms > entry.startMs) entry.startMs = ms
+			} else if (node.op === '<') {
+				if (ms < entry.endMs) entry.endMs = ms
+			} else if (node.op === '<=') {
+				if (ms + 1 < entry.endMs) entry.endMs = ms + 1
+			}
+		}
+		for (const node of where) visit(node)
+		const MAX_SPAN_MS = 800 * 86_400_000
+		for (const [key, { startMs, endMs }] of raw) {
+			if (
+				Number.isFinite(startMs) &&
+				Number.isFinite(endMs) &&
+				endMs > startMs &&
+				endMs - startMs <= MAX_SPAN_MS
+			) {
+				this.columnTimeBounds.set(key, {
+					start: new Date(startMs),
+					end: new Date(endMs)
+				})
+			}
+		}
+	}
+
+	private boundsFor(
+		node: ExprNode
+	): { readonly start: Date; readonly end: Date } | undefined {
+		if (node.kind !== 'column' || this.columnTimeBounds.size === 0) {
+			return undefined
+		}
+		return this.columnTimeBounds.get(
+			`${canonicalJson(node.table)}.${node.column}`
+		)
+	}
+
 	private expr(node: ExprNode, stringContext = 'literal'): string {
 		const r = this.renderer
 
@@ -437,7 +1490,7 @@ class RenderContext {
 			case 'column':
 				return `${this.quotedAlias(node.table)}.${r.quote(node.column)}`
 			case 'param':
-				return this.param(node.value, stringContext)
+				return this.param(node.value, stringContext, node.inline)
 			case 'minutesAgo':
 				return this.param(new Date(this.now.getTime() - node.minutes * 60_000))
 			case 'compare': {
@@ -459,10 +1512,24 @@ class RenderContext {
 				if (node.values.length === 0)
 					return node.negated ? '(1 = 1)' : '(1 = 0)'
 				const ctx = this.columnContext(node.item)
+				const itemSql = this.expr(node.item)
+				if (r.inList) {
+					const raw = extractUniformPrimitives(node.values)
+					if (raw) {
+						const compact = r.inList(
+							itemSql,
+							raw,
+							node.negated,
+							(v) => this.param(v, `array:${ctx}`),
+							(v) => this.param(v, ctx)
+						)
+						if (compact !== null) return compact
+					}
+				}
 				const values = node.values
 					.map((value) => this.expr(value, ctx))
 					.join(', ')
-				return `(${this.expr(node.item)} ${node.negated ? 'NOT IN' : 'IN'} (${values}))`
+				return `(${itemSql} ${node.negated ? 'NOT IN' : 'IN'} (${values}))`
 			}
 			case 'case': {
 				const branches = node.branches
@@ -541,17 +1608,265 @@ class RenderContext {
 					node.unit,
 					this.expr(node.item),
 					node.timezone,
-					node.dateOnly
+					node.dateOnly,
+					this.boundsFor(node.item)
 				)
 			case 'timePart':
 				return r.timePart(
 					node.part,
 					this.expr(node.item),
 					node.timezone,
-					node.dateOnly
+					node.dateOnly,
+					this.boundsFor(node.item)
 				)
 		}
 	}
+}
+
+type DeferredJoin = {
+	readonly join: JoinClause
+	readonly fkCol: ExprNode
+	readonly targetKeyCol: string
+}
+
+function referencesTable(node: ExprNode, target: TableRef): boolean {
+	let found = false
+	walk(node, (inner) => {
+		if (!found && inner.kind === 'column' && inner.table === target) {
+			found = true
+		}
+	})
+	return found
+}
+
+function referencesAnyTable(
+	node: ExprNode,
+	targets: ReadonlySet<TableRef>
+): boolean {
+	if (targets.size === 0) return false
+	let found = false
+	walk(node, (inner) => {
+		if (!found && inner.kind === 'column' && targets.has(inner.table)) {
+			found = true
+		}
+	})
+	return found
+}
+
+function onlyReferencesTable(node: ExprNode, target: TableRef): boolean {
+	let ok = true
+	walk(node, (inner) => {
+		if (inner.kind === 'column' && inner.table !== target) ok = false
+		if (inner.kind === 'exists') ok = false
+	})
+	return ok
+}
+
+/**
+ * True when every non-grouped select expression can be losslessly re-aggregated in two stages
+ * (`count`, `sum`, `avg`, `min`, `max` plus `coalesce` / `arithmetic` / `param`).
+ */
+function canReaggregateSelect(
+	statement: SelectStatement,
+	groupedIndexSet: ReadonlySet<number>
+): boolean {
+	let ok = true
+	const inspect = (node: ExprNode): void => {
+		if (!ok) return
+		switch (node.kind) {
+			case 'param':
+				return
+			case 'coalesce':
+				for (const item of node.items) inspect(item)
+				return
+			case 'arithmetic':
+				inspect(node.left)
+				inspect(node.right)
+				return
+			case 'aggregate':
+				if (
+					node.fn !== 'count' &&
+					node.fn !== 'sum' &&
+					node.fn !== 'avg' &&
+					node.fn !== 'min' &&
+					node.fn !== 'max'
+				) {
+					ok = false
+				}
+				return
+			default:
+				ok = false
+		}
+	}
+	for (let i = 0; i < statement.select.length; i++) {
+		if (groupedIndexSet.has(i)) continue
+		const item = statement.select[i]
+		if (item) inspect(item.node)
+	}
+	return ok
+}
+
+/**
+ * Finds proven to-one leaf `LEFT JOIN`s (listed in `statement.deferrableJoins`) that are only
+ * referenced by grouped select items and can be deferred until after inner aggregation.
+ */
+function findDeferredJoins(
+	statement: SelectStatement,
+	joins: readonly JoinClause[],
+	groupedIndexSet: ReadonlySet<number>
+): DeferredJoin[] {
+	const allowed = new Set(statement.deferrableJoins ?? [])
+	if (allowed.size === 0 || joins.length === 0) return []
+	const deferred: DeferredJoin[] = []
+
+	for (const join of joins) {
+		if (join.type !== 'left' || !allowed.has(join.table) || !join.table.join) {
+			continue
+		}
+		const parent = join.table.join.parent
+		const on = join.on
+		if (on.kind !== 'compare' || on.op !== '=') continue
+		let targetKeyCol: string | null = null
+		let fkCol: ExprNode | null = null
+		if (
+			on.left.kind === 'column' &&
+			on.left.table === join.table &&
+			on.right.kind === 'column' &&
+			on.right.table === parent
+		) {
+			targetKeyCol = on.left.column
+			fkCol = on.right
+		} else if (
+			on.right.kind === 'column' &&
+			on.right.table === join.table &&
+			on.left.kind === 'column' &&
+			on.left.table === parent
+		) {
+			targetKeyCol = on.right.column
+			fkCol = on.left
+		}
+		if (!targetKeyCol || !fkCol) continue
+
+		// Must be a leaf join: no other join depends on `join.table`.
+		if (
+			joins.some(
+				(other) =>
+					other !== join &&
+					(other.table.join?.parent === join.table ||
+						referencesTable(other.on, join.table))
+			)
+		) {
+			continue
+		}
+		// Must not be referenced in WHERE.
+		if (statement.where.some((w) => referencesTable(w, join.table))) continue
+
+		// Must not be referenced in non-grouped select items, and any grouped select item
+		// referencing it must only reference columns of `join.table`.
+		let usedInGroup = false
+		let safe = true
+		for (let i = 0; i < statement.select.length; i++) {
+			const item = statement.select[i]
+			if (!item || !referencesTable(item.node, join.table)) continue
+			if (!groupedIndexSet.has(i)) {
+				safe = false
+				break
+			}
+			if (!onlyReferencesTable(item.node, join.table)) {
+				safe = false
+				break
+			}
+			usedInGroup = true
+		}
+		if (!safe || !usedInGroup) continue
+		deferred.push({ join, fkCol, targetKeyCol })
+	}
+
+	return deferred
+}
+
+/**
+ * Extracts uniform non-null `string` or finite `number` values from `IN (...)` operands, or
+ * returns `null` if any operand is not a primitive param or mixes types.
+ */
+function extractUniformPrimitives(
+	nodes: readonly ExprNode[]
+): (string | number)[] | null {
+	if (nodes.length === 0) return null
+	const first = nodes[0]
+	if (first?.kind !== 'param') return null
+	const kind = typeof first.value
+	if (kind !== 'string' && kind !== 'number') return null
+	const out: (string | number)[] = []
+	for (const n of nodes) {
+		if (n.kind !== 'param' || typeof n.value !== kind) return null
+		if (kind === 'number' && !Number.isFinite(n.value as number)) return null
+		out.push(n.value as string | number)
+	}
+	return out
+}
+
+/**
+ * Returns the shared distinct argument `ExprNode` if `statement` has one or more
+ * `countDistinct`/`approxCountDistinct` aggregates over the exact same expression, zero
+ * ordered-set percentiles, and only re-aggregatable non-grouped select expressions.
+ */
+function findSingleDistinctArg(
+	statement: SelectStatement,
+	groupedIndexSet: ReadonlySet<number>
+): ExprNode | null {
+	let distinctArg: ExprNode | null = null
+	let distinctKey: string | null = null
+	let eligible = true
+
+	const inspect = (node: ExprNode): void => {
+		if (!eligible) return
+		switch (node.kind) {
+			case 'param':
+				return
+			case 'coalesce':
+				for (const item of node.items) inspect(item)
+				return
+			case 'arithmetic':
+				inspect(node.left)
+				inspect(node.right)
+				return
+			case 'aggregate': {
+				if (
+					node.fn === 'median' ||
+					node.fn === 'percentile' ||
+					node.fn === 'approxPercentile'
+				) {
+					eligible = false
+					return
+				}
+				if (node.fn === 'countDistinct' || node.fn === 'approxCountDistinct') {
+					if (!node.arg) {
+						eligible = false
+						return
+					}
+					const key = canonicalJson(node.arg)
+					if (distinctKey === null) {
+						distinctKey = key
+						distinctArg = node.arg
+					} else if (distinctKey !== key) {
+						eligible = false
+					}
+				}
+				return
+			}
+			default:
+				eligible = false
+		}
+	}
+
+	for (let i = 0; i < statement.select.length; i++) {
+		if (groupedIndexSet.has(i)) continue
+		const item = statement.select[i]
+		if (item) inspect(item.node)
+	}
+
+	return eligible ? distinctArg : null
 }
 
 /**

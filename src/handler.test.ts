@@ -18,7 +18,7 @@ function analyticsWith(slowMs = 0, signals: AbortSignal[] = []) {
 			main: {
 				dialect: base.dialect,
 				execute: async (statement, options) => {
-					if (statement.text.includes('avg('))
+					if (statement.text.includes('"amount"'))
 						throw new Error('connection reset')
 					if (statement.text.includes('"regions"')) {
 						if (options?.signal) signals.push(options.signal)

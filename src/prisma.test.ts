@@ -249,7 +249,7 @@ describe('prismaSource', () => {
 		expect(calls[0]?.sql).toBe('SET TRANSACTION READ ONLY')
 		expect(calls[1]?.sql).toBe('SET LOCAL statement_timeout = 5000')
 		// Default timestamps: 'utc' strips T/Z for Postgres `timestamp without time zone`
-		expect(calls[2]?.values).toContain('2026-10-01 00:00:00.000')
+		expect(calls[2]?.sql).toContain("'2026-10-01 00:00:00.000'")
 	})
 
 	test('readOnly: false skips $transaction for single round trip on analytics DB roles', async () => {
@@ -454,8 +454,9 @@ describe('prismaTables and assertPrismaSchema', () => {
 		expect(sql).toContain(
 			'LEFT JOIN "app"."venues" AS "venues" ON ("venues"."id" = "bookings"."venue_id")'
 		)
+		expect(sql).toContain('"venues"."country_id"')
 		expect(sql).toContain(
-			'LEFT JOIN "shared"."countries" AS "countries" ON ("countries"."id" = "venues"."country_id")'
+			'LEFT JOIN "shared"."countries" AS "countries" ON ("countries"."id" = "_pre"."__fk0")'
 		)
 		expect(sql).toContain(
 			'LEFT JOIN "app"."_BookingToLabel" AS "_BookingToLabel" ON ("_BookingToLabel"."A" = "bookings"."id")'
@@ -464,7 +465,7 @@ describe('prismaTables and assertPrismaSchema', () => {
 			'LEFT JOIN "app"."labels" AS "labels" ON ("labels"."id" = "_BookingToLabel"."B")'
 		)
 		expect(sql).toContain('"bookings"."organization_id" = $')
-		expect(sql).toContain('"bookings"."created_at" >= $')
+		expect(sql).toContain('"bookings"."created_at" >= \'')
 
 		// Reverse alphabetical implicit M2M (Post -> Category -> `_CategoryToPost`, Post is "B", Category is "A")
 		type Post = { id: string }

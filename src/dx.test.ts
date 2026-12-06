@@ -85,7 +85,7 @@ describe('fluent expressions', () => {
 			scope: order
 				.col('amount')
 				.between(1, 1000)
-				.and(order.col('status').notIn(['OPEN']))
+				.and(order.col('status').notIn(['OPEN', 'PAID']))
 				.and(notExists(refund, (r) => r.col('orderId').eq(order.col('id')))),
 			time: { created: { column: order.col('createdAt'), label: 'Created' } },
 			measures: { orders: measure.count({ label: 'Orders' }) },

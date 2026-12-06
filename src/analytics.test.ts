@@ -30,6 +30,7 @@ import {
 	type Order,
 	type Refund,
 	maintenance,
+	orderTables,
 	orders,
 	sales
 } from './fixtures/orders.js'
@@ -575,9 +576,8 @@ describe('partitionDate and lookupPeriod', () => {
 
 		// Copenhagen days: from 2026-09-30T22:00Z up to 2026-10-03T22:00Z.
 		expect(statement?.text).toContain(
-			'("events"."day" >= $4) AND ("events"."day" <= $5)'
+			'("events"."day" >= \'2026-09-29\') AND ("events"."day" <= \'2026-10-04\')'
 		)
-		expect(statement?.values.slice(3)).toEqual(['2026-09-29', '2026-10-04'])
 	})
 
 	test('a comparison and a batch bound the partitions by the span they read', async () => {
@@ -600,12 +600,13 @@ describe('partitionDate and lookupPeriod', () => {
 		)
 
 		for (const statement of statements) {
-			expect(statement.text).toContain('"events"."day" >= $')
-			expect(statement.text).toContain('"events"."day" <= $')
+			expect(statement.text).toContain('"events"."day" >= \'')
+			expect(statement.text).toContain('"events"."day" <= \'')
 		}
 		// The comparison reads 2026-09-28 to 2026-10-03 in Copenhagen.
 		const compared = statements.find((s) => s.text.includes('"p_events"'))
-		expect(compared?.values.slice(-2)).toEqual(['2026-09-26', '2026-10-04'])
+		expect(compared?.text).toContain('"events"."day" >= \'2026-09-26\'')
+		expect(compared?.text).toContain('"events"."day" <= \'2026-10-04\'')
 	})
 
 	test('explain and explainRows show the partition bounds query and rows run with', async () => {
@@ -628,17 +629,17 @@ describe('partitionDate and lookupPeriod', () => {
 		) => statements.map(({ text, values }) => ({ text, values: [...values] }))
 
 		const queried = await ran(() => sql.query(grouped, ctx))
-		expect(queried[0]?.text).toContain('"events"."day" >= $')
+		expect(queried[0]?.text).toContain('"events"."day" >= \'')
 		expect(shown(await sql.explain(grouped, ctx))).toEqual(queried)
 
 		const rowsQuery = { dataset: 'events', period } as const
 		const listed = await ran(() => sql.rows(rowsQuery, ctx))
-		expect(listed[0]?.text).toContain('"events"."day" >= $')
+		expect(listed[0]?.text).toContain('"events"."day" >= \'')
 		expect(shown(await sql.explainRows(rowsQuery, ctx))).toEqual(listed)
 	})
 
 	const lookupsOver = (dataset: typeof events) => {
-		const lookups: unknown[][] = []
+		const lookups: { text: string; values: unknown[] }[] = []
 		const analytics = createAnalytics({
 			datasets: [dataset],
 			sources: {
@@ -646,7 +647,10 @@ describe('partitionDate and lookupPeriod', () => {
 					dialect: postgresDialect(),
 					execute: async (statement) => {
 						if (!statement.text.includes('AS "label"')) return []
-						lookups.push([...statement.values])
+						lookups.push({
+							text: statement.text,
+							values: [...statement.values]
+						})
 						return [{ key: 'u1', label: 'Front desk' }]
 					}
 				}
@@ -715,13 +719,13 @@ describe('partitionDate and lookupPeriod', () => {
 		const lookups = texts.filter((text) => text.includes('AS "label"'))
 		expect(lookups).toHaveLength(2)
 		for (const text of lookups) {
-			expect(text).toContain('"events"."at" >= $')
-			expect(text).toContain('"events"."day" >= $')
+			expect(text).toContain('"events"."at" >= \'')
+			expect(text).toContain('"events"."day" >= \'')
 		}
 		// The last 7 Copenhagen days: 1 to 7 October.
-		expect(values[0]).toContain('2026-09-29')
-		expect(values[0]).toContain(
-			new Date('2026-09-30T22:00:00.000Z').toISOString()
+		expect(lookups[0]).toContain("'2026-09-29'")
+		expect(lookups[0]).toContain(
+			`'${new Date('2026-09-30T22:00:00.000Z').toISOString()}'`
 		)
 	})
 
@@ -1176,9 +1180,12 @@ describe('query options', () => {
 		groupBy: ['region']
 	} as const
 
-	test('totals: false skips the totals statement and leaves totals out', async () => {
+	test('totals: false skips the totals branches and leaves totals out', async () => {
 		const { analytics, statements } = recording({
-			rows: [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
+			rows: [
+				{ __part: 0, g_region: 'r1', g_region__label: 'North', m_orders: 2 },
+				{ __part: 1, g_region: 'r1', g_region__label: 'North', m_orders: 1 }
+			]
 		})
 
 		const result = await analytics.query(
@@ -1186,10 +1193,12 @@ describe('query options', () => {
 			ctx
 		)
 
-		expect(statements).toHaveLength(2)
+		expect(statements).toHaveLength(1)
+		expect(statements[0]).not.toContain('2 AS "__part"')
 		expect('totals' in result).toBe(false)
 		expect('totals' in result.previous).toBe(false)
 		expect(result.rows[0]?.orders).toBe(2)
+		expect(result.previous.rows[0]?.orders).toBe(1)
 		// @ts-expect-error a result without totals says so in its type
 		void result.totals
 	})
@@ -1208,9 +1217,14 @@ describe('query options', () => {
 		expect(result.previous.rows).toEqual([{ orders: 1 }])
 	})
 
-	test('a grouped comparison reads the totals of both periods in one statement', async () => {
+	test('an unbounded grouped comparison reads rows and totals of both periods in one CTE statement', async () => {
 		const { analytics, statements } = recording({
-			rows: [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
+			rows: [
+				{ __part: 0, g_region: 'r1', g_region__label: 'North', m_orders: 2 },
+				{ __part: 1, g_region: 'r1', g_region__label: 'North', m_orders: 1 },
+				{ __part: 2, g_region: null, g_region__label: null, m_orders: 3 },
+				{ __part: 3, g_region: null, g_region__label: null, m_orders: 1 }
+			]
 		})
 
 		const result = await analytics.query(
@@ -1218,7 +1232,7 @@ describe('query options', () => {
 			ctx
 		)
 
-		expect(statements).toHaveLength(3)
+		expect(statements).toHaveLength(1)
 		expect(result.totals).toEqual({ orders: 3 })
 		expect(result.previous.totals).toEqual({ orders: 1 })
 	})
@@ -1282,7 +1296,7 @@ describe('query options', () => {
 		await ordersWith('PAID')
 
 		expect(statements[0]).not.toContain('"status"')
-		expect(statements[1]).toContain('"orders"."status" IN')
+		expect(statements[1]).toContain('"orders"."status" =')
 		// A model is not offered the shortcut.
 		expect(
 			analytics.querySchema().safeParse({
@@ -1403,7 +1417,7 @@ describe('query options', () => {
 		})
 
 		await Promise.all(
-			[1, 2, 3].map((days) =>
+			[1, 2, 3, 4].map((days) =>
 				analytics.query(
 					{ ...byRegion, period: { last: { days } }, compareToPrevious: true },
 					ctx
@@ -1411,8 +1425,8 @@ describe('query options', () => {
 			)
 		)
 
-		// Per query: the rows of each period, and one totals statement for both.
-		expect(statements).toHaveLength(9)
+		// Each adjacent grouped comparison runs in one CTE statement.
+		expect(statements).toHaveLength(4)
 		expect(most).toBe(2)
 	})
 
@@ -2010,7 +2024,7 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		await analytics.listValues('items', 'location', { locations: ['l1'] })
 		expect(seenSql[0]).toContain('FROM "locations"')
 		expect(seenSql[0]).not.toContain('FROM "items"')
-		expect(seenSql[0]).toContain('"locations"."id" IN')
+		expect(seenSql[0]).toContain('"locations"."id" =')
 
 		// A rowScope on a column scopeColumns does not map, or with a subquery, reads the items
 		for (const ctx of [{ itemId: 'i1' }, { withLocation: true }]) {
@@ -2396,5 +2410,102 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		expect(chStmts).toHaveLength(1)
 		expect(chStmts[0]?.text).toContain('GROUP BY GROUPING SETS')
 		expect(chStmts[0]?.text).toContain('LIMIT 26 BY `__gid`')
+	})
+
+	test('fast query parser and cache validator stay strictly equivalent to Zod schemas', async () => {
+		const store = new Map<string, string>()
+		let execs = 0
+		const base = memorySource(orderTables)
+		const app = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: base.dialect,
+					execute: async (stmt, opts) => {
+						execs++
+						return base.execute(stmt, opts)
+					}
+				}
+			},
+			tenant: () => 'A',
+			now: () => new Date('2026-10-07T10:00:00Z'),
+			cache: {
+				get: async (key) => {
+					const raw = store.get(key)
+					return raw ? JSON.parse(raw) : undefined
+				},
+				set: async (key, value) => {
+					store.set(key, JSON.stringify(value))
+				}
+			}
+		})
+
+		// Valid query exercises fastParseQuery and populates cache, then hits fast isValidCachedResult
+		const q = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'averageAmount'] as const,
+			groupBy: ['status'] as const,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['PAID' as const]
+				}
+			],
+			period: { last: { days: 30 } },
+			sort: { by: 'orders' as const, direction: 'desc' as const },
+			limit: 10
+		}
+		const first = await app.query(q, {})
+		const second = await app.query(q, {})
+		expect(second).toEqual(first)
+		expect(execs).toBe(1)
+
+		// Corrupt cached entry (missing rows array) is rejected by isValidCachedResult and recomputed
+		for (const key of store.keys()) {
+			store.set(key, JSON.stringify({ dataset: 'orders', broken: true }))
+		}
+		const third = await app.query(q, {})
+		expect(third).toEqual(first)
+		expect(execs).toBe(2)
+
+		// Malformed queries fall back to Zod and reject cleanly with invalid_query
+		for (const bad of [
+			{ dataset: 'orders', measures: ['nonexistent'] },
+			{ dataset: 'orders', measures: ['orders'], limit: -5 },
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { last: { days: 0 } }
+			},
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'status', op: 'bogus', values: ['PAID'] }]
+			},
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['status'],
+				groupingSets: Array.from({ length: 33 }, () => ['status'])
+			}
+		]) {
+			await expect(app.query(bad as never, {})).rejects.toMatchObject({
+				code: 'invalid_query'
+			})
+		}
+
+		// Valid groupingSets query uses fastParseQuery + fast cache validation cleanly
+		const gsQuery = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			groupBy: ['status'] as const,
+			groupingSets: [['status'] as const, [] as const],
+			period: { last: { days: 30 } }
+		}
+		const gs1 = await app.query(gsQuery, {})
+		const gs2 = await app.query(gsQuery, {})
+		expect(gs2).toEqual(gs1)
+		expect(gs1.groupingSets).toHaveLength(2)
 	})
 })

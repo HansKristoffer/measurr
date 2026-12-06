@@ -16,13 +16,14 @@
  *    scan without widening the scanned row set.
  */
 import {
+	COMPARISON_PART_ALIAS,
 	type Dialect,
 	GROUPING_MASK_ALIAS,
 	type SelectStatement,
 	collectJoins
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
-import { type ExprNode, hasExists } from './expr.js'
+import { type ExprNode, hasExists, walk } from './expr.js'
 import type { ResolvedPeriod } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
@@ -36,16 +37,21 @@ import {
 	baseWhere,
 	canonicalJson,
 	columnAlias,
+	currencyCarrierMap,
+	deferrableRelationTables,
 	groupColumns,
 	groupingSets,
 	isOnePass,
+	isRollupAdditive,
 	maxPossibleGroups,
 	measureColumns,
 	measureNode,
 	moneyLeafMeasures,
 	planComparison,
+	planComparisonUnion,
 	planQuery,
 	previousRow,
+	rollupRawTotals,
 	sortRawRows,
 	timeBound,
 	timeFieldOf,
@@ -85,6 +91,10 @@ export type BatchRequest = {
 	grouped: boolean
 	/** Leaf SQL measures required by this statement. */
 	measures: readonly string[]
+	/** True when grouped rows must include hidden `avg`/`share` rollup helper columns. */
+	rollupHelpers?: boolean | undefined
+	/** True when `alone()` is a standalone CTE `comparisonUnion` statement (never merged with standard slots). */
+	comparisonUnion?: boolean | undefined
 	metric?: string | undefined
 	commentTags?: boolean | undefined
 	signal: AbortSignal | undefined
@@ -106,9 +116,19 @@ type Span = { startMs: number; endMs: number }
 type Projection = Map<string, string>
 
 const MAX_GROUPING_SET_ROWS = 1000
+const PIVOT_ALIAS = '__pivot'
 
-/** Stable identifier for the join tables a request's statement pulls in. */
-function requestJoinSignature(req: BatchRequest): string {
+const joinListCache = new WeakMap<
+	BatchRequest,
+	readonly { readonly key: string; readonly type: 'left' | 'inner' }[]
+>()
+const joinSignatureCache = new WeakMap<BatchRequest, string>()
+
+function requestJoinList(
+	req: BatchRequest
+): readonly { readonly key: string; readonly type: 'left' | 'inner' }[] {
+	const cached = joinListCache.get(req)
+	if (cached !== undefined) return cached
 	const groups = groupColumns(req.dataset, req.query.groupBy, req.timezone)
 	const nodes: ExprNode[] = [
 		...req.filterNodes,
@@ -128,13 +148,70 @@ function requestJoinSignature(req: BatchRequest): string {
 		...baseWhere(req.dataset, req.tenant, null, req.rowScope),
 		...req.filterNodes
 	]
-	return collectJoins(nodes, req.dataset.from, groups.virtualJoins, where)
-		.map(
-			(join) =>
-				`${join.type}:${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`
-		)
+	const list = collectJoins(
+		nodes,
+		req.dataset.from,
+		groups.virtualJoins,
+		where
+	).map((join) => ({
+		key: `${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`,
+		type: join.type
+	}))
+	joinListCache.set(req, list)
+	return list
+}
+
+/** Stable identifier for the join tables a request's statement pulls in. */
+function requestJoinSignature(req: BatchRequest): string {
+	const cached = joinSignatureCache.get(req)
+	if (cached !== undefined) return cached
+	const sig = requestJoinList(req)
+		.map((join) => `${join.type}:${join.key}`)
 		.sort()
 		.join('|')
+	joinSignatureCache.set(req, sig)
+	return sig
+}
+
+/**
+ * Classifies a multi-pass request for deduplication/coalescing:
+ * - Requests whose only multi-pass aggregates are `countDistinct`/`approxCountDistinct` over one
+ *   shared expression (no ordered-set percentiles or `exists`) coalesce onto one 2-stage hash scan.
+ * - Other multi-pass requests (percentiles, `exists` measures, multi-key distincts) still deduplicate
+ *   when their measure sets match identically.
+ */
+function multiPassSignature(req: BatchRequest): string {
+	let distinctKey: string | null = null
+	let hashEligible = true
+	for (const m of req.measures) {
+		walk(measureNode(req.dataset, m), (node) => {
+			if (!hashEligible) return
+			if (node.kind === 'exists') {
+				hashEligible = false
+				return
+			}
+			if (node.kind !== 'aggregate') return
+			if (
+				node.fn === 'median' ||
+				node.fn === 'percentile' ||
+				node.fn === 'approxPercentile'
+			) {
+				hashEligible = false
+				return
+			}
+			if (node.fn === 'countDistinct' || node.fn === 'approxCountDistinct') {
+				if (!node.arg) {
+					hashEligible = false
+					return
+				}
+				const key = canonicalJson(node.arg)
+				if (distinctKey === null) distinctKey = key
+				else if (distinctKey !== key) hashEligible = false
+			}
+		})
+	}
+	if (hashEligible && distinctKey !== null) return `distinct:${distinctKey}`
+	return `exact:${[...req.measures].sort().join(',')}`
 }
 
 function spanOf(req: BatchRequest): Span {
@@ -195,20 +272,58 @@ function sliceOf(
 function addSlice(
 	columns: ReturnType<typeof measureColumns>,
 	measures: readonly string[],
-	slice: Slice
+	slice: Slice,
+	includeRollupHelpers = false
 ): Projection {
 	const projection: Projection = new Map()
 	const add = (where: ExprNode | null, previous: boolean) => {
-		for (const read of [
+		const reads = [
 			columns.measures(measures, where, previous, slice.whole),
 			columns.currencies(measures, where, previous, slice.whole)
-		]) {
+		]
+		if (includeRollupHelpers) {
+			reads.push(columns.rollupHelpers(measures, where, previous, slice.whole))
+		}
+		for (const read of reads) {
 			for (const [alias, column] of read) projection.set(alias, column)
 		}
 	}
 	add(slice.current.length > 0 ? and(slice.current) : null, false)
 	if (slice.previous) add(and(slice.previous), true)
 	return projection
+}
+
+/** Copies deduplicated carrier currency aliases onto any sibling money measure alias in `rows`. */
+function expandCurrencyAliases(
+	dataset: AnyDataset,
+	measures: readonly string[],
+	rows: readonly Row[],
+	hasPrevious: boolean
+): readonly Row[] {
+	if (!dataset.currencyColumn || rows.length === 0) return rows
+	const carriers = currencyCarrierMap(dataset, measures)
+	const pairs: [string, string][] = []
+	for (const [m, carrier] of carriers) {
+		if (m === carrier) continue
+		pairs.push(
+			[columnAlias.currencyMin(m), columnAlias.currencyMin(carrier)],
+			[columnAlias.currencyMax(m), columnAlias.currencyMax(carrier)]
+		)
+		if (hasPrevious) {
+			pairs.push(
+				[columnAlias.prevCurrencyMin(m), columnAlias.prevCurrencyMin(carrier)],
+				[columnAlias.prevCurrencyMax(m), columnAlias.prevCurrencyMax(carrier)]
+			)
+		}
+	}
+	if (pairs.length === 0) return rows
+	return rows.map((row) => {
+		const copy: Row = { ...row }
+		for (const [alias, src] of pairs) {
+			if (!(alias in copy) && src in copy) copy[alias] = copy[src]
+		}
+		return copy
+	})
 }
 
 function project(row: Row, projection: Projection): Row {
@@ -537,15 +652,23 @@ export class BatchPlanner {
 
 	private planPartition(entries: PendingEntry[]): void {
 		// A measure that is not one pass for the dialect costs as much in a shared statement as
-		// alone, and alone it runs side by side with the rest.
+		// alone, and alone it runs side by side with the rest — but identical or shared-distinct
+		// multi-pass requests still deduplicate/coalesce in `multiPassPool`.
 		const coalesceable: PendingEntry[] = []
+		const comparisonUnionEntries: PendingEntry[] = []
+		const multiPassPool: PendingEntry[] = []
 		const mixed: {
 			entry: PendingEntry
 			onePass: string[]
 			multiPass: string[]
 		}[] = []
 		for (const entry of entries) {
-			const { dataset, dialect, measures, grouped } = entry.request
+			const { dataset, dialect, measures, grouped, comparisonUnion } =
+				entry.request
+			if (comparisonUnion) {
+				comparisonUnionEntries.push(entry)
+				continue
+			}
 			const onePass = measures.filter((m) => isOnePass(dataset, m, dialect))
 			if (onePass.length === measures.length) {
 				coalesceable.push(entry)
@@ -553,16 +676,17 @@ export class BatchPlanner {
 				const multiPass = measures.filter((m) => !onePass.includes(m))
 				mixed.push({ entry, onePass, multiPass })
 			} else {
-				runSolo(entry)
+				multiPassPool.push(entry)
 			}
 		}
 		// The one-pass half of a mixed ungrouped query can join a one-pass sibling's statement
-		// (and give a grouping-sets scan its second set); without a sibling, splitting only adds
-		// a statement.
-		const canShare = coalesceable.length > 0
+		// (and give a grouping-sets or comparison-union scan its totals); without a sibling,
+		// splitting only adds a statement.
+		const canShare =
+			coalesceable.length > 0 || comparisonUnionEntries.length > 0
 		for (const { entry, onePass, multiPass } of mixed) {
 			if (!canShare) {
-				runSolo(entry)
+				multiPassPool.push(entry)
 				continue
 			}
 			const [onePassEntry, multiPassEntry] = splitEntry(entry, [
@@ -570,14 +694,22 @@ export class BatchPlanner {
 				multiPass
 			])
 			if (onePassEntry) coalesceable.push(onePassEntry)
-			if (multiPassEntry) runSolo(multiPassEntry)
+			if (multiPassEntry) multiPassPool.push(multiPassEntry)
 		}
-		if (coalesceable.length < 2) {
+
+		if (multiPassPool.length > 0) {
+			this.coalesceMultiPass(multiPassPool)
+		}
+
+		if (coalesceable.length + comparisonUnionEntries.length < 2) {
 			for (const entry of coalesceable) runSolo(entry)
+			for (const entry of comparisonUnionEntries) runSolo(entry)
 			return
 		}
 
-		// Grouped queries over the same groups, sort, filters and period share a statement.
+		// Grouped queries over the same groups, filters and period share a statement. When every
+		// possible group fits within `limit` (no truncation), callers with different sorts also
+		// share one scan and sort independently in JS.
 		const groupedBuckets = new Map<string, PendingEntry[]>()
 		const ungroupedEntries: PendingEntry[] = []
 		for (const entry of coalesceable) {
@@ -586,11 +718,15 @@ export class BatchPlanner {
 				ungroupedEntries.push(entry)
 				continue
 			}
+			const bounded =
+				!hasManyToMany(req) && groupBounds(req).perPeriod <= req.query.limit
 			const key = JSON.stringify([
 				req.period && [req.period.start.getTime(), req.period.end.getTime()],
 				req.previous?.start.getTime() ?? null,
 				req.query.groupBy,
-				req.query.sort && [req.query.sort.by, req.query.sort.direction],
+				bounded
+					? null
+					: req.query.sort && [req.query.sort.by, req.query.sort.direction],
 				sortedFilterKey(req.filterKeys)
 			])
 			pushTo(groupedBuckets, key, entry)
@@ -615,6 +751,14 @@ export class BatchPlanner {
 			this.runGroupedSlot(slot)
 		}
 
+		if (comparisonUnionEntries.length > 0) {
+			this.coalesceComparisonUnions(
+				comparisonUnionEntries,
+				ungroupedEntries,
+				usedUngrouped
+			)
+		}
+
 		const remainingUngrouped = ungroupedEntries.filter(
 			(entry) => !usedUngrouped.has(entry)
 		)
@@ -624,8 +768,215 @@ export class BatchPlanner {
 	}
 
 	/**
+	 * Absorbs compatible same-span, same-filter ungrouped additive KPIs into a sibling
+	 * `comparisonUnion` CTE's totals branches (`__part = 2, 3`), avoiding a duplicate scan.
+	 */
+	private coalesceComparisonUnions(
+		cuEntries: PendingEntry[],
+		ungroupedEntries: PendingEntry[],
+		usedUngrouped: Set<PendingEntry>
+	): void {
+		for (const cuEntry of cuEntries) {
+			const cu = cuEntry.request
+			if (!cu.period || !cu.previous) {
+				runSolo(cuEntry)
+				continue
+			}
+			const cuPeriod = cu.period
+			const cuPrevious = cu.previous
+			const cuFilters = sortedFilterKey(cu.filterKeys)
+			const cuJoins = requestJoinList(cu)
+			const cuJoinMap = new Map(cuJoins.map((j) => [j.key, j.type]))
+
+			const absorbed: PendingEntry[] = []
+			for (const uEntry of ungroupedEntries) {
+				if (usedUngrouped.has(uEntry)) continue
+				const u = uEntry.request
+				if (!u.period) continue
+				const samePeriod =
+					u.period.start.getTime() === cuPeriod.start.getTime() &&
+					u.period.end.getTime() === cuPeriod.end.getTime()
+				const samePrev =
+					!u.previous ||
+					u.previous.start.getTime() === cuPrevious.start.getTime()
+				if (!samePeriod || !samePrev) continue
+				if (sortedFilterKey(u.filterKeys) !== cuFilters) continue
+				if (
+					!u.measures.every(
+						(m) =>
+							isOnePass(u.dataset, m, u.dialect) &&
+							isRollupAdditive(u.dataset, m)
+					)
+				) {
+					continue
+				}
+				// Every join `u` needs must match in `cu`, and any extra joins `cu` adds for its
+				// `groupBy` must be `left` joins (preserving row count and multiplicity).
+				const uJoins = requestJoinList(u)
+				const uJoinKeys = new Set(uJoins.map((j) => j.key))
+				const uSubsetOfCu = uJoins.every((j) => cuJoinMap.get(j.key) === j.type)
+				const extraAreLeft = cuJoins.every(
+					(j) => uJoinKeys.has(j.key) || j.type === 'left'
+				)
+				if (!uSubsetOfCu || !extraAreLeft) continue
+				absorbed.push(uEntry)
+			}
+
+			if (absorbed.length === 0) {
+				runSolo(cuEntry)
+				continue
+			}
+
+			for (const uEntry of absorbed) usedUngrouped.add(uEntry)
+			const allMeasures = new Set<string>(cu.measures)
+			for (const uEntry of absorbed) {
+				for (const m of uEntry.request.measures) allMeasures.add(m)
+			}
+			const mergedMeasures = definitionOrder(cu.dataset, allMeasures)
+			const planned = planComparisonUnion(
+				cu.dataset,
+				{ ...cu.query, measures: mergedMeasures },
+				{
+					tenant: cu.tenant,
+					timezone: cu.timezone,
+					period: cuPeriod,
+					now: cu.now,
+					resolvedValues: new Map(),
+					rowScope: cu.rowScope
+				},
+				cuPrevious,
+				true
+			)
+			// Reuse `cu`'s pre-built `filterNodes` so lookup-resolved FK pruning is preserved.
+			const statement = withComment(
+				{
+					...planned,
+					where: [
+						...baseWhere(
+							cu.dataset,
+							cu.tenant,
+							{
+								time: cu.query.time,
+								start: cuPrevious.start,
+								end: cuPeriod.end,
+								timezone: cu.timezone
+							},
+							cu.rowScope
+						),
+						...cu.filterNodes
+					]
+				},
+				[cuEntry, ...absorbed].some((e) => e.request.commentTags),
+				cu.dataset.key,
+				[cuEntry, ...absorbed].map((e) => e.request.metric)
+			)
+
+			runShared(
+				[cuEntry, ...absorbed],
+				(signal) =>
+					cu
+						.execute(statement, signal)
+						.then((rows) =>
+							expandCurrencyAliases(cu.dataset, mergedMeasures, rows, true)
+						),
+				(entry, rows) => {
+					if (entry === cuEntry) return rows
+					const u = entry.request
+					let currTot: Row | undefined
+					let prevTot: Row | undefined
+					for (const row of rows) {
+						const part = u.dialect.decodeNumber(row[COMPARISON_PART_ALIAS])
+						if (part === 2) currTot = row
+						else if (part === 3) prevTot = row
+					}
+					const out: Row = rollupRawTotals(
+						u.dataset,
+						u.measures,
+						currTot ? [currTot] : [],
+						u.dialect
+					)
+					if (u.previous) {
+						const prev = rollupRawTotals(
+							u.dataset,
+							u.measures,
+							prevTot ? [prevTot] : [],
+							u.dialect
+						)
+						for (const [k, v] of Object.entries(prev)) {
+							if (k.startsWith('m_')) out[`p_${k.slice(2)}`] = v
+							else if (k.startsWith('__cur_min_')) {
+								out[`__pcur_min_${k.slice(10)}`] = v
+							} else if (k.startsWith('__cur_max_')) {
+								out[`__pcur_max_${k.slice(10)}`] = v
+							}
+						}
+					}
+					return [out]
+				}
+			)
+		}
+	}
+
+	/**
+	 * Deduplicates identical multi-pass statements and coalesces multi-pass statements sharing the
+	 * same `count(DISTINCT expr)` key, window, groups, filters and join footprint into one scan.
+	 */
+	private coalesceMultiPass(entries: PendingEntry[]): void {
+		if (entries.length === 1) {
+			runSolo(entries[0] as PendingEntry)
+			return
+		}
+		const buckets = new Map<string, PendingEntry[]>()
+		for (const entry of entries) {
+			const req = entry.request
+			const bounded =
+				!req.grouped ||
+				(!hasManyToMany(req) && groupBounds(req).perPeriod <= req.query.limit)
+			const key = JSON.stringify([
+				req.period && [req.period.start.getTime(), req.period.end.getTime()],
+				req.previous?.start.getTime() ?? null,
+				req.grouped ? req.query.groupBy : null,
+				bounded
+					? null
+					: req.query.sort && [req.query.sort.by, req.query.sort.direction],
+				sortedFilterKey(req.filterKeys),
+				requestJoinSignature(req),
+				multiPassSignature(req)
+			])
+			pushTo(buckets, key, entry)
+		}
+		for (const bucket of buckets.values()) {
+			const first = bucket[0]?.request
+			if (!first) continue
+			if (bucket.length === 1) {
+				runSolo(bucket[0] as PendingEntry)
+				continue
+			}
+			if (first.grouped) {
+				this.runGroupedSlot(bucket)
+				continue
+			}
+			const measures = new Set<string>()
+			for (const { request } of bucket) {
+				for (const m of request.measures) measures.add(m)
+			}
+			const statement = withComment(
+				plannedStatement(first, definitionOrder(first.dataset, measures)),
+				bucket.some((e) => e.request.commentTags),
+				first.dataset.key,
+				bucket.map((e) => e.request.metric)
+			)
+			runShared(
+				bucket,
+				(signal) => first.execute(statement, signal),
+				(_entry, rows) => rows
+			)
+		}
+	}
+
+	/**
 	 * Runs exact-match grouped callers as one statement with every caller's measures at
-	 * `max(limit) + 1`, slicing per caller so different limits still share it.
+	 * `max(limit) + 1`, slicing (and sorting when bounded callers have distinct sorts) per caller.
 	 */
 	private runGroupedSlot(entries: PendingEntry[]): void {
 		const first = entries[0]?.request
@@ -636,34 +987,59 @@ export class BatchPlanner {
 		}
 		const measures = new Set<string>()
 		let maxLimit = first.query.limit
+		const firstSortKey = first.query.sort
+			? `${first.query.sort.by}:${first.query.sort.direction}`
+			: ''
+		let sameSort = true
 		for (const { request } of entries) {
 			maxLimit = Math.max(maxLimit, request.query.limit)
 			for (const m of request.measures) measures.add(m)
+			const sortKey = request.query.sort
+				? `${request.query.sort.by}:${request.query.sort.direction}`
+				: ''
+			if (sortKey !== firstSortKey) sameSort = false
 		}
+		const mergedMeasures = definitionOrder(first.dataset, measures)
+		const needsHelpers = entries.some((e) => e.request.rollupHelpers)
 		const statement = withComment(
-			plannedStatement(
-				first,
-				definitionOrder(first.dataset, measures),
-				maxLimit
-			),
+			plannedStatement(first, mergedMeasures, maxLimit, needsHelpers),
 			entries.some((e) => e.request.commentTags),
 			first.dataset.key,
 			entries.map((e) => e.request.metric)
 		)
 		runShared(
 			entries,
-			(signal) => first.execute(statement, signal),
-			(entry, rows) =>
-				entry.request.previous
-					? rows
-					: rows.slice(0, entry.request.query.limit + 1)
+			(signal) =>
+				first
+					.execute(statement, signal)
+					.then((rows) =>
+						expandCurrencyAliases(
+							first.dataset,
+							mergedMeasures,
+							rows,
+							Boolean(first.previous)
+						)
+					),
+			(entry, rows) => {
+				if (entry.request.previous) return rows
+				if (!sameSort) {
+					return sortRawRows(
+						entry.request.dataset,
+						entry.request.query,
+						[...rows],
+						entry.request.dialect
+					).slice(0, entry.request.query.limit + 1)
+				}
+				return rows.slice(0, entry.request.query.limit + 1)
+			}
 		)
 	}
 
 	/**
 	 * Combines compatible bounded grouped slots + ungrouped KPIs (uncompared OR compared over the
 	 * same period window, base filters and join footprint, no many-to-many) into a single
-	 * `GROUP BY GROUPING SETS (...)` scan, absorbing filtered/sub-period KPIs into the `()` set.
+	 * `GROUP BY GROUPING SETS (...)` scan, absorbing filtered and sub-period bounded grouped slots
+	 * and ungrouped KPIs via per-slice `FILTER (WHERE ...)` projections and row-count guards.
 	 */
 	private coalesceGroupingSets(
 		groupedSlots: PendingEntry[][],
@@ -676,7 +1052,6 @@ export class BatchPlanner {
 			lead: BatchRequest
 			maxGroups: number
 		}
-		const setKey = (c: Candidate) => c.lead.query.groupBy.join(',')
 
 		const byScan = new Map<string, Candidate[]>()
 		const addCandidate = (candidate: Candidate) => {
@@ -710,22 +1085,45 @@ export class BatchPlanner {
 			addCandidate({ entries: [entry], lead: entry.request, maxGroups: 1 })
 		}
 
-		for (const candidates of byScan.values()) {
-			if (new Set(candidates.map(setKey)).size < 2) continue
-			const lead = candidates[0]?.lead
-			if (!lead) continue
+		// Widest spans and fewest filters first so unfiltered anchors absorb filtered/sub-period
+		// grouped slots (e.g. `order.byStatus` absorbing `revenueTrend` + `byChannel` + `byWeekday`).
+		const width = (span: Span) => span.endMs - span.startMs
+		const orderedScans = [...byScan.values()].sort((a, b) => {
+			const la = a[0]?.lead
+			const lb = b[0]?.lead
+			if (!la || !lb) return 0
+			return (
+				width(spanOf(lb)) - width(spanOf(la)) ||
+				la.filterKeys.length - lb.filterKeys.length
+			)
+		})
 
-			// Take candidates while the grouping columns and bounded rows fit.
+		for (const rawCandidates of orderedScans) {
+			const candidates = rawCandidates.filter((c) =>
+				c.lead.grouped
+					? !usedGroupedSlots.has(c.entries)
+					: !c.entries.some((e) => usedUngrouped.has(e))
+			)
+			// Require at least one grouped candidate; pure ungrouped scans use `coalesceUngrouped`.
+			const anchor = candidates.find((c) => c.lead.grouped)?.lead
+			if (!anchor) continue
+
+			// Take exact-scan candidates while the grouping columns and bounded rows fit.
 			const groupDims: string[] = []
 			let columnCount = 0
 			let rowCount = 0
 			const picked: Candidate[] = []
+			const pickedEntries = new Set<PendingEntry>()
+			const pickedSlots = new Set<PendingEntry[]>()
 			for (const candidate of candidates) {
 				const added = candidate.lead.query.groupBy.filter(
 					(d) => !groupDims.includes(d)
 				)
-				const addedColumns = groupColumns(lead.dataset, added, lead.timezone)
-					.select.length
+				const addedColumns = groupColumns(
+					anchor.dataset,
+					added,
+					anchor.timezone
+				).select.length
 				if (
 					columnCount + addedColumns > MAX_GROUPING_SET_COLUMNS ||
 					rowCount + candidate.maxGroups > MAX_GROUPING_SET_ROWS
@@ -736,22 +1134,77 @@ export class BatchPlanner {
 				columnCount += addedColumns
 				rowCount += candidate.maxGroups
 				picked.push(candidate)
+				if (candidate.lead.grouped) pickedSlots.add(candidate.entries)
+				for (const e of candidate.entries) pickedEntries.add(e)
 			}
-			if (new Set(picked.map(setKey)).size < 2) continue
+			if (!picked.some((c) => c.lead.grouped)) continue
 
-			// Also absorb ungrouped KPIs whose rows this scan already reads, as slices of `()`.
+			const lead = anchor
 			const span = spanOf(lead)
 			const shared = new Set(lead.filterKeys)
 			const joinSig = requestJoinSignature(lead)
-			const absorbed: {
+
+			const MAX_PARALLEL_GS_PRODUCT = 4096
+			const productFor = (dims: readonly string[]) =>
+				dims.length === 0
+					? 1
+					: groupBounds({
+							...lead,
+							query: { ...lead.query, groupBy: [...dims] }
+						}).total
+
+			// Absorb filtered bounded grouped slots over the exact same time span (differing only
+			// in extra filters, e.g. `order.byStatus` absorbing `revenueTrend` + `byChannel`).
+			const absorbedGrouped: {
+				slot: PendingEntry[]
+				lead: BatchRequest
+				slice: Slice
+			}[] = []
+			for (const slot of groupedSlots) {
+				if (usedGroupedSlots.has(slot) || pickedSlots.has(slot)) continue
+				const req = slot[0]?.request
+				if (!req || hasManyToMany(req)) continue
+				const reqSpan = spanOf(req)
+				if (reqSpan.startMs !== span.startMs || reqSpan.endMs !== span.endMs) {
+					continue
+				}
+				if (requestJoinSignature(req) !== joinSig) continue
+				if (![...shared].every((key) => req.filterKeys.includes(key))) continue
+				const extra = extraFilters(req, shared)
+				if (extra.some(hasExists)) continue
+				const ownBounds = groupBounds(req)
+				if (slot.some((e) => ownBounds.perPeriod > e.request.query.limit)) {
+					continue
+				}
+				const overAnchor = groupBounds({
+					...req,
+					period: lead.period,
+					previous: lead.previous
+				})
+				const added = req.query.groupBy.filter((d) => !groupDims.includes(d))
+				const addedColumns = groupColumns(lead.dataset, added, lead.timezone)
+					.select.length
+				if (
+					columnCount + addedColumns > MAX_GROUPING_SET_COLUMNS ||
+					rowCount + overAnchor.total > MAX_GROUPING_SET_ROWS
+				) {
+					continue
+				}
+				const slice = sliceOf(req, extra, span)
+				groupDims.push(...added)
+				columnCount += addedColumns
+				rowCount += overAnchor.total
+				absorbedGrouped.push({ slot, lead: req, slice })
+			}
+
+			// Also absorb ungrouped KPIs whose rows this scan already reads, as slices of `()`.
+			const absorbedUngrouped: {
 				entry: PendingEntry
 				slice: Slice
 			}[] = []
 			for (const entry of ungroupedEntries) {
-				if (usedUngrouped.has(entry)) continue
-				if (picked.some((c) => c.entries.includes(entry))) continue
+				if (usedUngrouped.has(entry) || pickedEntries.has(entry)) continue
 				const req = entry.request
-				if (!lead.previous && req.previous) continue
 				const reqSpan = spanOf(req)
 				if (reqSpan.startMs < span.startMs || reqSpan.endMs > span.endMs) {
 					continue
@@ -761,9 +1214,16 @@ export class BatchPlanner {
 				const extra = extraFilters(req, shared)
 				if (extra.some(hasExists)) continue
 				const slice = sliceOf(req, extra, span)
-				if (slice.current.length > 0 || slice.previous) {
-					absorbed.push({ entry, slice })
-				}
+				absorbedUngrouped.push({ entry, slice })
+			}
+
+			// Need at least 2 slots/entries sharing this scan; otherwise let `runGroupedSlot` run it
+			// cleanly without GROUPING SETS overhead.
+			if (
+				picked.length + absorbedGrouped.length + absorbedUngrouped.length <
+				2
+			) {
+				continue
 			}
 
 			const groups = groupColumns(lead.dataset, groupDims, lead.timezone)
@@ -784,6 +1244,9 @@ export class BatchPlanner {
 				}
 			}
 			const ordered = definitionOrder(lead.dataset, measures)
+			const pickedNeedsHelpers = picked.some((c) =>
+				c.entries.some((e) => e.request.rollupHelpers)
+			)
 			if (lead.previous && lead.period) {
 				addComparisonColumns(
 					columns,
@@ -791,16 +1254,50 @@ export class BatchPlanner {
 					timeFieldOf(lead.dataset, lead.query.time),
 					lead.period.start,
 					lead.timezone,
-					picked.some((c) => c.lead.grouped)
+					picked.some((c) => c.lead.grouped),
+					pickedNeedsHelpers
 				)
 			} else {
 				columns.measures(ordered, null)
 				columns.currencies(ordered, null)
+				if (pickedNeedsHelpers) columns.rollupHelpers(ordered, null)
 			}
 
 			const projections = new Map<PendingEntry, Projection>()
-			const emptyGid = absorbed.length > 0 ? sets.register([]) : -1
-			for (const { entry, slice } of absorbed) {
+			const sliceCounts = new Map<
+				PendingEntry,
+				{ current: string | null; previous: string | null }
+			>()
+			for (const { slot, lead: req, slice } of absorbedGrouped) {
+				usedGroupedSlots.add(slot)
+				const gid = sets.register(req.query.groupBy)
+				const currentCount =
+					slice.current.length > 0
+						? columns.countWhere(and(slice.current))
+						: null
+				const previousCount = slice.previous
+					? columns.countWhere(and(slice.previous))
+					: null
+				for (const entry of slot) {
+					gidOf.set(entry, gid)
+					projections.set(
+						entry,
+						addSlice(
+							columns,
+							entry.request.measures,
+							slice,
+							Boolean(entry.request.rollupHelpers)
+						)
+					)
+					sliceCounts.set(entry, {
+						current: currentCount,
+						previous: previousCount
+					})
+				}
+			}
+
+			const emptyGid = absorbedUngrouped.length > 0 ? sets.register([]) : -1
+			for (const { entry, slice } of absorbedUngrouped) {
 				usedUngrouped.add(entry)
 				gidOf.set(entry, emptyGid)
 				projections.set(entry, addSlice(columns, entry.request.measures, slice))
@@ -811,8 +1308,13 @@ export class BatchPlanner {
 
 			const allEntries = [
 				...picked.flatMap((c) => c.entries),
-				...absorbed.map((s) => s.entry)
+				...absorbedGrouped.flatMap((a) => a.slot),
+				...absorbedUngrouped.map((s) => s.entry)
 			]
+			const deferrableJoins = deferrableRelationTables(lead.dataset)
+			const parallelGroupingSets =
+				sets.sets.length >= 2 &&
+				productFor(groupDims) <= MAX_PARALLEL_GS_PRODUCT
 			const statement = withComment(
 				{
 					from: lead.dataset.from,
@@ -836,7 +1338,9 @@ export class BatchPlanner {
 					groupingSets: sets.sets,
 					orderBy: [],
 					limit: null,
-					now: lead.now
+					now: lead.now,
+					...(deferrableJoins.length > 0 && { deferrableJoins }),
+					...(parallelGroupingSets && { parallelGroupingSets: true })
 				},
 				allEntries.some((e) => e.request.commentTags),
 				lead.dataset.key,
@@ -845,17 +1349,70 @@ export class BatchPlanner {
 
 			runShared(
 				allEntries,
-				(signal) => lead.execute(statement, signal),
+				(signal) =>
+					lead
+						.execute(statement, signal)
+						.then((rows) =>
+							expandCurrencyAliases(
+								lead.dataset,
+								ordered,
+								rows,
+								Boolean(lead.previous)
+							)
+						),
 				(entry, rows) => {
 					const gid = gidOf.get(entry)
 					const matched = rows.filter(
 						(row) => lead.dialect.decodeNumber(row[GROUPING_MASK_ALIAS]) === gid
 					)
 					const req = entry.request
+					const projection = projections.get(entry)
 					if (!req.grouped) {
 						const row = matched[0] ?? {}
-						const projection = projections.get(entry)
 						return [projection ? project(row, projection) : row]
+					}
+					const counts = sliceCounts.get(entry)
+					if (projection && counts) {
+						const groupAliases = req.query.groupBy.flatMap((key) => [
+							columnAlias.groupKey(key),
+							columnAlias.groupLabel(key)
+						])
+						const out: Row[] = []
+						for (const row of matched) {
+							if (req.previous) {
+								const cc = counts.current
+									? (req.dialect.decodeNumber(row[counts.current]) ?? 0)
+									: 1
+								const pc = counts.previous
+									? (req.dialect.decodeNumber(row[counts.previous]) ?? 0)
+									: 0
+								if (cc <= 0 && pc <= 0) continue
+								const projected = project(row, projection)
+								for (const ga of groupAliases) {
+									if (ga in row) projected[ga] = row[ga]
+								}
+								projected[GROUPING_CURRENT_COUNT] = cc
+								projected[GROUPING_PREVIOUS_COUNT] = pc
+								out.push(projected)
+							} else {
+								if (
+									counts.current &&
+									(req.dialect.decodeNumber(row[counts.current]) ?? 0) <= 0
+								) {
+									continue
+								}
+								const projected = project(row, projection)
+								for (const ga of groupAliases) {
+									if (ga in row) projected[ga] = row[ga]
+								}
+								out.push(projected)
+							}
+						}
+						if (req.previous) return out
+						return sortRawRows(req.dataset, req.query, out, req.dialect).slice(
+							0,
+							req.query.limit + 1
+						)
 					}
 					// Compared grouped entries are split + sorted by `splitGroupedComparisonRows`.
 					if (req.previous) return matched
@@ -872,7 +1429,8 @@ export class BatchPlanner {
 
 	/**
 	 * Coalesces ungrouped one-pass requests by span containment and filter pushing
-	 * (`FILTER (WHERE ...)` / `-If`), never widening the scanned row set.
+	 * (`FILTER (WHERE ...)` / `-If`), never widening the scanned row set, and pivots sibling
+	 * clusters differing only on a scalar `EXISTS`-based computed dimension into one `GROUP BY`.
 	 */
 	private coalesceUngrouped(entries: PendingEntry[]): void {
 		const infos = entries.map((entry) => {
@@ -943,13 +1501,167 @@ export class BatchPlanner {
 			}
 		}
 
+		// Pivot sibling clusters differing only by a single scalar value on the same EXISTS-based
+		// computed dimension into one `GROUP BY <dimExpr>` scan so the EXISTS subquery runs once.
+		const pivoted = new Set<UngroupedCluster>()
+		const pivotGroups = new Map<
+			string,
+			{
+				dimExpr: ExprNode
+				sharedKeys: readonly string[]
+				members: {
+					cluster: UngroupedCluster
+					pivotKey: string
+					pivotValue: string
+				}[]
+			}
+		>()
 		for (const cluster of clusters) {
+			const candidate = extractExistsPivot(cluster)
+			if (!candidate) continue
+			let group = pivotGroups.get(candidate.groupKey)
+			if (!group) {
+				group = {
+					dimExpr: candidate.dimExpr,
+					sharedKeys: candidate.sharedKeys,
+					members: []
+				}
+				pivotGroups.set(candidate.groupKey, group)
+			}
+			group.members.push({
+				cluster,
+				pivotKey: candidate.pivotKey,
+				pivotValue: candidate.pivotValue
+			})
+		}
+		for (const group of pivotGroups.values()) {
+			if (group.members.length < 2) continue
+			for (const member of group.members) pivoted.add(member.cluster)
+			this.runPivotedCluster(group.dimExpr, group.sharedKeys, group.members)
+		}
+
+		for (const cluster of clusters) {
+			if (pivoted.has(cluster)) continue
 			if (cluster.entries.length === 1) {
 				runSolo(cluster.entries[0] as PendingEntry)
 			} else {
 				this.runUngroupedCluster(cluster)
 			}
 		}
+	}
+
+	/**
+	 * Executes sibling EXISTS-dimension clusters in a single `GROUP BY <dimExpr>` statement so
+	 * Postgres evaluates the correlated EXISTS expression once per row instead of once per KPI.
+	 */
+	private runPivotedCluster(
+		dimExpr: ExprNode,
+		sharedKeys: readonly string[],
+		members: readonly {
+			cluster: UngroupedCluster
+			pivotKey: string
+			pivotValue: string
+		}[]
+	): void {
+		const firstCluster = members[0]?.cluster
+		const anchor = firstCluster?.entries[0]?.request
+		if (!firstCluster || !anchor) return
+		const { dataset } = anchor
+		const { span } = firstCluster
+
+		const where = baseWhere(
+			dataset,
+			anchor.tenant,
+			Number.isFinite(span.startMs)
+				? {
+						time: anchor.query.time,
+						start: new Date(span.startMs),
+						end: new Date(span.endMs),
+						timezone: anchor.timezone
+					}
+				: null,
+			anchor.rowScope
+		)
+		for (const key of sharedKeys) {
+			const node = anchor.filterNodes[anchor.filterKeys.indexOf(key)]
+			if (node) where.push(node)
+		}
+
+		const columns = measureColumns(dataset, [
+			{ alias: PIVOT_ALIAS, node: dimExpr }
+		])
+		const allEntries: PendingEntry[] = []
+		const entryMeta = new Map<
+			PendingEntry,
+			{ pivotValue: string; projection: Projection }
+		>()
+		const entrySlices: {
+			entry: PendingEntry
+			pivotValue: string
+			slice: Slice
+		}[] = []
+		const measures = new Set<string>()
+		for (const { cluster, pivotValue } of members) {
+			for (const entry of cluster.entries) {
+				allEntries.push(entry)
+				const extra = extraFilters(entry.request, cluster.commonKeys)
+				entrySlices.push({
+					entry,
+					pivotValue,
+					slice: sliceOf(entry.request, extra, span)
+				})
+				for (const m of entry.request.measures) measures.add(m)
+			}
+		}
+		for (const item of entrySlices) {
+			entryMeta.set(item.entry, {
+				pivotValue: item.pivotValue,
+				projection: new Map()
+			})
+		}
+		for (const m of definitionOrder(dataset, measures)) {
+			for (const { entry, slice } of entrySlices) {
+				if (!entry.request.measures.includes(m)) continue
+				const meta = entryMeta.get(entry)
+				if (!meta) continue
+				for (const [alias, col] of addSlice(columns, [m], slice)) {
+					meta.projection.set(alias, col)
+				}
+			}
+		}
+		if (columns.select.length === 1) columns.select.push(ROW_COUNT)
+
+		const statement = withComment(
+			{
+				from: dataset.from,
+				virtualJoins: [],
+				where,
+				select: columns.select,
+				groupBy: [0],
+				orderBy: [],
+				limit: null,
+				now: anchor.now
+			},
+			allEntries.some((e) => e.request.commentTags),
+			dataset.key,
+			allEntries.map((e) => e.request.metric)
+		)
+
+		runShared(
+			allEntries,
+			(signal) => anchor.execute(statement, signal),
+			(entry, rows) => {
+				const meta = entryMeta.get(entry)
+				if (!meta) return [{}]
+				const matched = rows.find(
+					(r) =>
+						r[PIVOT_ALIAS] !== null &&
+						r[PIVOT_ALIAS] !== undefined &&
+						String(r[PIVOT_ALIAS]) === meta.pivotValue
+				)
+				return [project(matched ?? {}, meta.projection)]
+			}
+		)
 	}
 
 	private runUngroupedCluster({
@@ -1040,6 +1752,66 @@ type UngroupedCluster = {
 	entries: PendingEntry[]
 }
 
+/**
+ * Extracts a single-value positive `IN` filter over an `EXISTS`-bearing expression from a
+ * cluster's shared filters so sibling clusters over other values of the same expression can
+ * pivot into one `GROUP BY <expr>` scan.
+ */
+function extractExistsPivot(cluster: UngroupedCluster): {
+	groupKey: string
+	dimExpr: ExprNode
+	pivotKey: string
+	pivotValue: string
+	sharedKeys: string[]
+} | null {
+	const anchor = cluster.entries[0]?.request
+	if (!anchor?.dialect.capabilities?.pivotExistsFilters) return null
+	let found: {
+		pivotKey: string
+		dimExpr: ExprNode
+		pivotValue: string
+	} | null = null
+	for (const key of cluster.commonKeys) {
+		const idx = anchor.filterKeys.indexOf(key)
+		const node = idx >= 0 ? anchor.filterNodes[idx] : undefined
+		if (!node || !hasExists(node)) continue
+		if (
+			node.kind === 'in' &&
+			!node.negated &&
+			node.values.length === 1 &&
+			node.values[0]?.kind === 'param' &&
+			(typeof node.values[0].value === 'string' ||
+				typeof node.values[0].value === 'number') &&
+			hasExists(node.item)
+		) {
+			if (found) return null // Ambiguous: multiple EXISTS-based scalar filters.
+			found = {
+				pivotKey: key,
+				dimExpr: node.item,
+				pivotValue: String(node.values[0].value)
+			}
+		}
+	}
+	if (!found) return null
+	const sharedKeys = [...cluster.commonKeys]
+		.filter((k) => k !== found.pivotKey)
+		.sort()
+	const groupKey = JSON.stringify([
+		cluster.span.startMs,
+		cluster.span.endMs,
+		cluster.joinSig,
+		canonicalJson(found.dimExpr),
+		sharedKeys
+	])
+	return {
+		groupKey,
+		dimExpr: found.dimExpr,
+		pivotKey: found.pivotKey,
+		pivotValue: found.pivotValue,
+		sharedKeys
+	}
+}
+
 function hasManyToMany({ dataset, query }: BatchRequest): boolean {
 	return query.groupBy.some(
 		(key) => dataset.dimensions[key]?.kind === 'manyToMany'
@@ -1118,7 +1890,8 @@ function simplifyDisjunction(predicates: readonly ExprNode[]): ExprNode | null {
 function plannedStatement(
 	req: BatchRequest,
 	measures: readonly string[],
-	limit = req.query.limit
+	limit = req.query.limit,
+	includeRollupHelpers = Boolean(req.rollupHelpers)
 ): SelectStatement {
 	const context: PlanContext = {
 		tenant: req.tenant,
@@ -1131,7 +1904,8 @@ function plannedStatement(
 	const query: NormalizedQuery = {
 		...req.query,
 		measures: [...measures],
-		limit
+		limit,
+		totals: includeRollupHelpers || req.query.totals
 	}
 	return req.previous && req.period
 		? planComparison(
