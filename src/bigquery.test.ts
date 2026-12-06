@@ -1,7 +1,7 @@
 /**
- * The BigQuery dialect and source: compiled statements, the source over a fake client, and the
- * sprays fixture against the BigQuery emulator when ANALYTICS_TEST_BIGQUERY_URL is set (it
- * creates its own tables in dataset `measurr`):
+ * The BigQuery dialect and source: compiled statements, the source over a fake client, and
+ * partition bounds against the BigQuery emulator when ANALYTICS_TEST_BIGQUERY_URL is set (it
+ * creates its own tables in dataset `measurr`; engines.integration.test.ts runs the rest):
  *
  *   docker run -p 9050:9050 ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
  *   ANALYTICS_TEST_BIGQUERY_URL=http://localhost:9050 bun test
@@ -23,18 +23,15 @@ import { queryBatch } from './handler.js'
 import {
 	type AnalyticsSource,
 	type AnalyticsStatementEvent,
-	type CompiledStatement,
 	contains,
 	createAnalytics,
 	defineDataset,
 	dimension,
 	duration,
 	eq,
-	hierarchySets,
 	measure,
 	table
 } from './index.js'
-import { assertDatasetContract } from './testing.js'
 
 const NOW = new Date('2026-10-07T10:00:00Z')
 
@@ -56,14 +53,6 @@ function analyticsOn(source: AnalyticsSource, timezone = 'UTC') {
 	})
 }
 
-const render = (statements: CompiledStatement[]) =>
-	statements
-		.map(
-			(statement) =>
-				`${statement.text}\n-- values: ${JSON.stringify(statement.values)}`
-		)
-		.join('\n\n')
-
 const ctx = { tenantId: 'A' }
 
 describe('bigquery compiler', () => {
@@ -71,57 +60,6 @@ describe('bigquery compiler', () => {
 		{ dialect: bigqueryDialect(), execute: async () => [] },
 		'Europe/Copenhagen'
 	)
-
-	test('measures over a period', async () => {
-		expect(
-			render(
-				await analytics.explain(
-					{
-						dataset: 'sprays',
-						measures: ['sprays', 'units', 'medianBattery', 'lowLiquidShare'],
-						period: { last: { days: 30 } }
-					},
-					ctx
-				)
-			)
-		).toMatchSnapshot()
-	})
-
-	test('grouped by placement and week, filtered by unit and battery', async () => {
-		expect(
-			render(
-				await analytics.explain(
-					{
-						dataset: 'sprays',
-						measures: ['sprays', 'spraysPerUnit', 'averageBattery'],
-						groupBy: ['week', 'placement'],
-						filters: [
-							{ dimension: 'unit', op: 'notIn', values: ['u9'] },
-							{ dimension: 'battery', op: 'between', from: 10, to: 90 }
-						],
-						period: { preset: 'lastMonth' }
-					},
-					ctx
-				)
-			)
-		).toMatchSnapshot()
-	})
-
-	test('weekday and hour', async () => {
-		expect(
-			render(
-				await analytics.explain(
-					{
-						dataset: 'sprays',
-						measures: ['sprays'],
-						groupBy: ['weekday', 'hour'],
-						filters: [{ dimension: 'placement', op: 'in', values: ['OFFICE'] }]
-					},
-					ctx
-				)
-			)
-		).toMatchSnapshot()
-	})
 
 	test('parameters are named and typed for the client, and a null is inline', async () => {
 		const [statement] = await analytics.explain(
@@ -212,22 +150,6 @@ describe('bigquery compiler', () => {
 			"SELECT (GROUPING(CAST(DATE_TRUNC(DATE(`statuses`.`createdAt`, 'UTC'), ISOWEEK) AS STRING)) * 2 + GROUPING(`units`.`placementType`)) AS `__gid`"
 		)
 		expect(texts[0]).toContain('GROUP BY GROUPING SETS (')
-	})
-
-	test('a limit on grouping sets caps each set with row_number() over its mask', async () => {
-		const [statement] = await analytics.explain(
-			{
-				dataset: 'sprays',
-				measures: ['sprays'],
-				groupBy: ['placement', 'day'],
-				groupingSets: hierarchySets(['placement', 'day']),
-				limit: 2,
-				sort: { by: 'sprays', direction: 'desc' }
-			},
-			ctx
-		)
-
-		expect(statement?.text).toMatchSnapshot()
 	})
 
 	test('text matching, durations, percentiles and buckets', async () => {
@@ -426,7 +348,7 @@ describe('bigquerySource', () => {
 
 const url = process.env.ANALYTICS_TEST_BIGQUERY_URL
 
-describe.skipIf(!url)('bigquery integration', () => {
+describe.skipIf(!url)('bigquery partitions', () => {
 	const bigquery = new BigQuery({
 		projectId: 'test',
 		apiEndpoint: url ?? 'http://localhost:9050'
@@ -448,252 +370,41 @@ describe.skipIf(!url)('bigquery integration', () => {
 			})
 	}
 	const source = bigquerySource(emulated, { defaultDataset: 'measurr' })
-	const analytics = analyticsOn(source)
 	const tenantA = { tenantId: 'A' }
-	// The emulator answers in tens of milliseconds a query; the comparison and the contract run
-	// dozens. Its tables live in memory and go with the container, so nothing drops them after.
 	const SLOW = 60_000
 	const run = (query: string) =>
 		bigquery.query({ query, defaultDataset: { datasetId: 'measurr' } })
 
+	// The emulator panics dropping a table once it holds several, and its tables go with the
+	// container: so empty them instead, and leave them after.
 	beforeAll(async () => {
-		await run('DROP TABLE IF EXISTS statuses')
-		await run('DROP TABLE IF EXISTS units')
 		await run(
-			'CREATE TABLE statuses (unitId STRING, createdAt TIMESTAMP, reportedOn DATE, sprays INT64, batteryLevel INT64, liquidLow INT64)'
+			'CREATE TABLE IF NOT EXISTS partitioned_statuses (unitId STRING, createdAt TIMESTAMP, reportedOn DATE, sprays INT64)'
 		)
 		await run(
-			'CREATE TABLE units (unitId STRING, organizationId STRING, placementType STRING, name STRING)'
+			'CREATE TABLE IF NOT EXISTS partitioned_units (unitId STRING, organizationId STRING, name STRING)'
 		)
+		await run('DELETE FROM partitioned_statuses WHERE TRUE')
+		await run('DELETE FROM partitioned_units WHERE TRUE')
 		await run(
-			"INSERT INTO units (unitId, organizationId, placementType, name) VALUES ('u1', 'A', 'OFFICE', 'Front desk'), ('u2', 'A', NULL, 'Back room'), ('u3', 'B', 'TOILET', 'Toilet')"
+			"INSERT INTO partitioned_units (unitId, organizationId, name) VALUES ('u1', 'A', 'Front desk'), ('u2', 'A', 'Back room'), ('u3', 'B', 'Toilet')"
 		)
-		// UTC. 11:30 on 1 October is 00:30 on 2 October in Auckland. `reportedOn` is the
-		// Copenhagen day, as a table partitioned by a local day holds it.
-		await run(`INSERT INTO statuses (unitId, createdAt, reportedOn, sprays, batteryLevel, liquidLow) VALUES
-			('u1', TIMESTAMP '2026-10-01 11:30:00+00', DATE '2026-10-01', 10, 80, 0),
-			('u1', TIMESTAMP '2026-10-02 08:00:00+00', DATE '2026-10-02', 5, 70, 1),
-			('u2', TIMESTAMP '2026-10-03 23:30:00+00', DATE '2026-10-04', 7, 50, 0),
-			('u2', TIMESTAMP '2026-09-20 12:00:00+00', DATE '2026-09-20', 3, 40, 1),
-			('u3', TIMESTAMP '2026-10-02 08:00:00+00', DATE '2026-10-02', 100, 90, 0),
-			('u9', TIMESTAMP '2026-10-02 08:00:00+00', DATE '2026-10-02', 1, 10, 0)`)
+		// `reportedOn` is the Copenhagen day, as a table partitioned by a local day holds it.
+		await run(`INSERT INTO partitioned_statuses (unitId, createdAt, reportedOn, sprays) VALUES
+			('u1', TIMESTAMP '2026-10-01 11:30:00+00', DATE '2026-10-01', 10),
+			('u1', TIMESTAMP '2026-10-02 08:00:00+00', DATE '2026-10-02', 5),
+			('u2', TIMESTAMP '2026-10-03 23:30:00+00', DATE '2026-10-04', 7),
+			('u2', TIMESTAMP '2026-09-20 12:00:00+00', DATE '2026-09-20', 3),
+			('u3', TIMESTAMP '2026-10-02 08:00:00+00', DATE '2026-10-02', 100)`)
 	}, SLOW)
-
-	test(
-		'totals are the tenant’s rows only',
-		async () => {
-			const result = await analytics.query(
-				{
-					dataset: 'sprays',
-					measures: ['sprays', 'units', 'medianBattery', 'lowLiquidShare']
-				},
-				tenantA
-			)
-
-			expect(result.totals as Record<string, unknown>).toEqual({
-				sprays: 25,
-				units: 2,
-				medianBattery: 60,
-				lowLiquidShare: 0.5
-			})
-		},
-		SLOW
-	)
-
-	test(
-		'a median interpolates within each group, as in Postgres',
-		async () => {
-			const result = await analytics.query(
-				{
-					dataset: 'sprays',
-					measures: ['sprays', 'medianBattery'],
-					groupBy: ['placement']
-				},
-				tenantA
-			)
-
-			expect(result.rows).toEqual([
-				{
-					placement: { key: 'OFFICE', label: 'Office' },
-					sprays: 15,
-					medianBattery: 75
-				},
-				{
-					placement: { key: null, label: 'No placement' },
-					sprays: 10,
-					medianBattery: 45
-				}
-			])
-		},
-		SLOW
-	)
-
-	test(
-		'an empty group is null, not zero or NaN',
-		async () => {
-			const result = await analytics.query(
-				{
-					dataset: 'sprays',
-					measures: ['sprays', 'averageBattery', 'medianBattery', 'reports'],
-					period: { from: '2026-01-01', to: '2026-01-31' }
-				},
-				tenantA
-			)
-
-			expect(result.totals).toEqual({
-				sprays: null,
-				averageBattery: null,
-				medianBattery: null,
-				reports: 0
-			})
-		},
-		SLOW
-	)
-
-	test(
-		'day buckets, weekdays and hours follow the tenant timezone',
-		async () => {
-			const auckland = analyticsOn(source, 'Pacific/Auckland')
-			const period = { from: '2026-10-01', to: '2026-10-05' } as const
-			const days = await auckland.query(
-				{ dataset: 'sprays', measures: ['sprays'], groupBy: ['day'], period },
-				tenantA
-			)
-			const parts = await auckland.query(
-				{
-					dataset: 'sprays',
-					measures: ['sprays'],
-					groupBy: ['weekday', 'hour'],
-					period
-				},
-				tenantA
-			)
-
-			expect(days.rows.map((row) => [row.day.key, row.sprays])).toEqual([
-				['2026-10-02', 15],
-				['2026-10-04', 7]
-			])
-			// 1 October 2026 is a Thursday: 00:30 on Friday 2 October in Auckland (UTC+13).
-			expect(
-				parts.rows.map((row) => [row.weekday.key, row.hour.key, row.sprays])
-			).toEqual([
-				[5, 0, 10],
-				[5, 21, 5],
-				[7, 12, 7]
-			])
-		},
-		SLOW
-	)
-
-	test(
-		'a comparison counts what each period counts on its own',
-		async () => {
-			const period = { from: '2026-09-25', to: '2026-10-07' } as const
-			const before = { from: '2026-09-12', to: '2026-09-24' } as const
-
-			for (const measures of [
-				['sprays', 'reports', 'units', 'averageBattery'],
-				['medianBattery', 'lowLiquidShare', 'spraysPerUnit']
-			] as const) {
-				for (const groupBy of [[], ['placement']] as const) {
-					const query = { dataset: 'sprays', measures, groupBy } as const
-					const [compared, current, previous] = await Promise.all([
-						analytics.query(
-							{ ...query, period, compareToPrevious: true },
-							tenantA
-						),
-						analytics.query({ ...query, period }, tenantA),
-						analytics.query({ ...query, period: before }, tenantA)
-					])
-
-					expect(compared.rows).toEqual(current.rows)
-					expect(compared.totals).toEqual(current.totals)
-					expect(compared.previous.rows).toEqual(previous.rows)
-					expect(compared.previous.totals).toEqual(previous.totals)
-				}
-			}
-		},
-		SLOW
-	)
-
-	test(
-		'a limit on grouping sets caps each set',
-		async () => {
-			const result = await analytics.query(
-				{
-					dataset: 'sprays',
-					measures: ['sprays'],
-					groupBy: ['placement', 'day'],
-					groupingSets: hierarchySets(['placement', 'day']),
-					limit: 1,
-					sort: { by: 'sprays', direction: 'desc' },
-					period: { from: '2026-09-20', to: '2026-10-07' }
-				},
-				tenantA
-			)
-
-			expect(
-				result.groupingSets.map((set) => ({
-					groupBy: set.groupBy,
-					rows: set.rows.map((row) => row.sprays)
-				}))
-			).toEqual([
-				{ groupBy: ['placement', 'day'], rows: [10] },
-				{ groupBy: ['placement'], rows: [15] },
-				{ groupBy: [], rows: [25] }
-			])
-		},
-		SLOW
-	)
-
-	test(
-		'queries of a batch share one GROUPING SETS scan and count what they count alone',
-		async () => {
-			const texts: string[] = []
-			const counting = analyticsOn({
-				dialect: source.dialect,
-				execute: (statement, options) => {
-					texts.push(statement.text)
-					return source.execute(statement, options)
-				}
-			})
-			const period = { from: '2026-09-25', to: '2026-10-07' } as const
-			const queries = {
-				volume: { dataset: 'sprays', measures: ['sprays', 'reports'], period },
-				median: { dataset: 'sprays', measures: ['medianBattery'], period },
-				byPlacement: {
-					dataset: 'sprays',
-					measures: ['sprays'],
-					groupBy: ['placement'],
-					period
-				},
-				byDay: {
-					dataset: 'sprays',
-					measures: ['sprays', 'units'],
-					groupBy: ['day'],
-					period
-				}
-			} as const
-
-			const { results, errors } = await queryBatch(counting, queries, tenantA)
-
-			expect(errors).toEqual({})
-			expect(texts.some((text) => text.includes('GROUPING SETS'))).toBe(true)
-			expect(texts.length).toBeLessThan(Object.keys(queries).length)
-			for (const [key, query] of Object.entries(queries)) {
-				expect(results[key as keyof typeof queries]).toEqual(
-					await analytics.query(query, tenantA)
-				)
-			}
-		},
-		SLOW
-	)
 
 	test(
 		'a partition column bounds the scan, and the lookup period bounds name lookups',
 		async () => {
-			const status = table<Status & { reportedOn: string }>('statuses')
-			const unit = status.leftJoin(table<Unit>('units'), (u) =>
+			const status = table<Status & { reportedOn: string }>(
+				'partitioned_statuses'
+			)
+			const unit = status.leftJoin(table<Unit>('partitioned_units'), (u) =>
 				eq(u.col('unitId'), status.col('unitId'))
 			)
 			const partitioned = defineDataset({
@@ -767,19 +478,6 @@ describe.skipIf(!url)('bigquery integration', () => {
 				source: 'main',
 				outcome: 'success',
 				stats: { id: expect.any(String) }
-			})
-		},
-		SLOW
-	)
-
-	test(
-		'the dataset contract holds',
-		async () => {
-			await assertDatasetContract({
-				dataset: sprays,
-				source,
-				tenant: 'A',
-				now: () => NOW
 			})
 		},
 		SLOW
