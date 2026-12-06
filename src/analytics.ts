@@ -66,6 +66,7 @@ import {
 	previousRow,
 	resolvedSort,
 	periodOnField,
+	perDayValues,
 	resultNotes,
 	rollupRawTotals,
 	shapeMeasures,
@@ -336,7 +337,13 @@ type MeasureAccess<
 									readonly uses: readonly (infer U extends keyof M)[]
 								}
 							? MeasureAccess<M, U, Seen | K>
-							: never)
+							: M[K] extends {
+										readonly kind: 'perDay'
+										readonly of: infer O extends keyof M
+										readonly per: infer P
+									}
+								? MeasureAccess<M, O | Extract<P, keyof M>, Seen | K>
+								: never)
 
 /**
  * The measure, dimension and row-column keys of `D` that require `authorizeField` (marked
@@ -2076,7 +2083,10 @@ export function createAnalytics<
 		const filters = resolvedFilters(query, resolvedValues)
 		const plan = planOf(prepared, metric, resolvedValues)
 
-		/** Fills each resolved measure into `rows`, shaped from `kept`, and into `totals` if given. */
+		/**
+		 * Finishes what the database cannot compute in `rows` (shaped from `kept`) and `totals` if
+		 * given: divides each per-day measure by its days, and fills each resolved measure.
+		 */
 		const resolveMeasures = async (
 			target: ResolvedPeriod | null,
 			groupBy: readonly string[],
@@ -2085,6 +2095,15 @@ export function createAnalytics<
 			rawTotals: Row,
 			totals: Row | undefined
 		) => {
+			perDayValues(
+				dataset,
+				query.measures,
+				query.time,
+				groupBy,
+				target,
+				rows,
+				totals
+			)
 			for (const key of query.measures) {
 				const entry: AnyMeasure | undefined = dataset.measures[key]
 				if (entry?.kind !== 'resolved') continue
@@ -4060,6 +4079,12 @@ function restrictedFields(dataset: AnyDataset): RestrictedField[] {
 				return [...own, ...entry.refs.flatMap(accessOf)]
 			case 'resolved':
 				return [...own, ...entry.uses.flatMap(accessOf)]
+			case 'perDay':
+				return [
+					...own,
+					...accessOf(entry.of),
+					...(entry.per === undefined ? [] : accessOf(entry.per))
+				]
 			default:
 				return own
 		}

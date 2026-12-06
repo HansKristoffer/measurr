@@ -37,7 +37,16 @@ export const usageDaily = defineDataset({
 		sprays: measure.sum(days.col('sprays'), { label: 'Sprays' }),
 		rows: measure.count({ label: 'Unit days' }),
 		units: measure.countDistinct(days.col('unitId'), { label: 'Units' }),
-		employees: measure.sum(days.col('employees'), { label: 'Employees' })
+		employees: measure.sum(days.col('employees'), { label: 'Employees' }),
+		spraysPerDay: measure.perDay('sprays', { label: 'Sprays per day' }),
+		spraysPerUnitPerDay: measure.perDay('sprays', {
+			per: 'units',
+			label: 'Sprays per unit per day'
+		}),
+		spraysPerEmployeePerDay: measure.perDay('sprays', {
+			per: 'employees',
+			label: 'Sprays per employee per day'
+		})
 	},
 	dimensions: (d) => ({
 		unit: d.relation({
@@ -79,7 +88,16 @@ export const usageDates = defineDataset({
 		sprays: measure.sum(dates.col('sprays'), { label: 'Sprays' }),
 		rows: measure.count({ label: 'Unit days' }),
 		units: measure.countDistinct(dates.col('unitId'), { label: 'Units' }),
-		employees: measure.sum(dates.col('employees'), { label: 'Employees' })
+		employees: measure.sum(dates.col('employees'), { label: 'Employees' }),
+		spraysPerDay: measure.perDay('sprays', { label: 'Sprays per day' }),
+		spraysPerUnitPerDay: measure.perDay('sprays', {
+			per: 'units',
+			label: 'Sprays per unit per day'
+		}),
+		spraysPerEmployeePerDay: measure.perDay('sprays', {
+			per: 'employees',
+			label: 'Sprays per employee per day'
+		})
 	},
 	dimensions: (d) => ({
 		unit: d.relation({

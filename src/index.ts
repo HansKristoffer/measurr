@@ -91,6 +91,7 @@ export {
 	type MinorUnits,
 	type MoneyUnit,
 	measure,
+	type PerDayMeasure,
 	type Ratio,
 	type ResolvedMeasure,
 	type RowColumn,

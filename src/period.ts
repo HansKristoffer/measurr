@@ -652,6 +652,24 @@ function nextBucketKey(bucketKey: string, unit: TimeBucketUnit): string {
 	}
 }
 
+/**
+ * The days of the `unit` bucket starting at `key` that fall within days `from` to `to`: whole
+ * days for a day or longer bucket (a week starting before `from` counts only its days from
+ * `from` on), and 1/24 for an hour.
+ */
+export function bucketDaysWithin(
+	key: string,
+	unit: TimeBucketUnit,
+	from: string,
+	to: string
+): number {
+	if (unit === 'hour') return 1 / 24
+	const last = addDays(nextBucketKey(key, unit), -1)
+	const start = key > from ? key : from
+	const end = last < to ? last : to
+	return Math.max(0, daysBetween(start, end) + 1)
+}
+
 function bucketStartInstant(
 	bucketKey: string,
 	unit: TimeBucketUnit,

@@ -4,12 +4,13 @@ import type {
 	SelectItem,
 	SelectStatement
 } from './compile.js'
-import type {
-	AnyDataset,
-	AnyDimension,
-	AnyMeasure,
-	FormulaExpr,
-	TimeField
+import {
+	type AnyDataset,
+	type AnyDimension,
+	type AnyMeasure,
+	type FormulaExpr,
+	type TimeField,
+	finestTimeBucket
 } from './dataset.js'
 import {
 	AGGREGATES,
@@ -27,6 +28,7 @@ import {
 	type ResolvedPeriod,
 	addDays,
 	bucketCount,
+	bucketDaysWithin,
 	bucketFilterBound,
 	localDate,
 	periodIn,
@@ -311,6 +313,17 @@ export function measureNode(dataset: AnyDataset, key: string): ExprNode {
 			}
 		case 'formula':
 			return formulaNode(dataset, entry.expr)
+		case 'perDay':
+			// What the database can give: `of` per `per`. The days divide it after the query, and
+			// a sort by it is only allowed where every row has as many days.
+			return entry.per === undefined
+				? measureNode(dataset, entry.of)
+				: {
+						kind: 'arithmetic',
+						op: '/',
+						left: measureNode(dataset, entry.of),
+						right: measureNode(dataset, entry.per)
+					}
 		case 'resolved':
 			throw new Error(
 				`Dataset ${dataset.key}: measure ${key} is resolved by the app, not the database`
@@ -406,6 +419,14 @@ export function sqlMeasures(
 				}
 				for (const ref of entry.refs) add(ref)
 				return
+			case 'perDay':
+				if (key === groupedSortBy) {
+					result.add(key)
+					if (!includeDerivedLeaves) return
+				}
+				add(entry.of)
+				if (entry.per !== undefined) add(entry.per)
+				return
 			case 'resolved':
 				for (const used of entry.uses) add(used)
 				return
@@ -467,6 +488,11 @@ function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
 			)
 		case 'formula':
 			return entry.refs.every((ref) => isRollupAdditive(dataset, ref))
+		case 'perDay':
+			return (
+				isRollupAdditive(dataset, entry.of) &&
+				(entry.per === undefined || isRollupAdditive(dataset, entry.per))
+			)
 		case 'resolved':
 			return entry.uses.every((used) => isRollupAdditive(dataset, used))
 		case 'share':
@@ -1283,6 +1309,7 @@ export function planGroupingSets(
 	const setGids = requestedSets.map(sqlSets.register)
 	const totalsGid = includeTotals ? sqlSets.register([]) : null
 
+	// Per set, time buckets order first, so a per-day measure only ranks rows with as many days.
 	const firstSqlMeasure =
 		query.measures.find((key) => measureOf(dataset, key).kind !== 'resolved') ??
 		sqlMeasures(dataset, query.measures)[0]
@@ -1988,6 +2015,7 @@ function measureWhereNode(
 				: entry.numerator
 		case 'ratio':
 		case 'formula':
+		case 'perDay':
 			return null
 		case 'resolved':
 			throw new Error(
@@ -2272,6 +2300,14 @@ function evalMeasureValue(
 		value = num === null || den === null || den === 0 ? null : num / den
 	} else if (entry.kind === 'formula') {
 		value = evalFormulaValue(dataset, entry.expr, raw, dialect, memo)
+	} else if (entry.kind === 'perDay') {
+		// `of` per `per`; `perDayValues` divides it by the row's days.
+		const of = evalMeasureValue(dataset, entry.of, raw, dialect, memo)
+		const per =
+			entry.per === undefined
+				? 1
+				: evalMeasureValue(dataset, entry.per, raw, dialect, memo)
+		value = of === null || per === null || per === 0 ? null : of / per
 	} else {
 		value = entry.result === 'count' ? 0 : null
 	}
@@ -2333,6 +2369,54 @@ export function shapeRows(
 	})
 
 	return { rows, kept, truncated }
+}
+
+/**
+ * Divides each per-day measure of `rows` and `totals` (shaped, holding `of / per`) by its days:
+ * the period's, or a row's time bucket's days within it. All time has no days, so null.
+ */
+export function perDayValues(
+	dataset: AnyDataset,
+	measures: readonly string[],
+	time: string,
+	groupBy: readonly string[],
+	period: ResolvedPeriod | null,
+	rows: readonly Record<string, unknown>[],
+	totals: Record<string, unknown> | undefined
+): void {
+	const keys = measures.filter(
+		(key) => measureOf(dataset, key).kind === 'perDay'
+	)
+	if (keys.length === 0) return
+	const bucket = finestTimeBucket(dataset, time, groupBy)
+	const divide = (
+		target: Record<string, unknown>,
+		days: number | null
+	): void => {
+		for (const key of keys) {
+			const value = target[key]
+			target[key] =
+				typeof value === 'number' && days !== null && days > 0
+					? value / days
+					: null
+		}
+	}
+	for (const row of rows) {
+		const cell = bucket ? row[bucket.key] : undefined
+		const start =
+			typeof cell === 'object' && cell !== null && 'key' in cell
+				? cell.key
+				: null
+		divide(
+			row,
+			!period
+				? null
+				: bucket && typeof start === 'string'
+					? bucketDaysWithin(start, bucket.unit, period.from, period.to)
+					: period.days
+		)
+	}
+	if (totals) divide(totals, period?.days ?? null)
 }
 
 /** Notes a reader needs to read the numbers right. */

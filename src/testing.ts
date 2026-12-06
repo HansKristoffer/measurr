@@ -190,6 +190,44 @@ export async function checkDatasetContract(
 		})
 	}
 
+	// What a period's days are; the same count in any timezone.
+	const days =
+		'all' in period
+			? null
+			: await analytics.period(period, { tenant: options.tenant })
+	for (const [key, entry] of sqlMeasures) {
+		if (entry.kind !== 'perDay') continue
+		await check(`per-day ${key} times its days`, async () => {
+			const leaves = [entry.of, ...(entry.per === undefined ? [] : [entry.per])]
+			const measures = [key, ...leaves]
+			const rate = (values: Record<string, unknown>, length: number | null) => {
+				const of = values[entry.of]
+				const per = entry.per === undefined ? 1 : values[entry.per]
+				return typeof of === 'number' &&
+					typeof per === 'number' &&
+					per !== 0 &&
+					length
+					? of / per / length
+					: null
+			}
+			const { totals } = await run({ measures })
+			const expected = rate(totals, days?.days ?? null)
+			if (!numbersMatch(totals[key], expected)) {
+				return `the total is ${totals[key]}; ${leaves.join(' / ')} / ${days?.days ?? 'no'} days is ${expected}`
+			}
+			const time = dataset.defaultTime
+			if (!time || !days) return undefined
+			// A day bucket has one day.
+			const byDay = await run({ measures, groupBy: [dayKey(time)], time })
+			for (const row of byDay.rows) {
+				if (!numbersMatch(row[key], rate(row, 1))) {
+					return `a day bucket gives ${row[key]}, ${leaves.join(' / ')} is ${rate(row, 1)}`
+				}
+			}
+			return undefined
+		})
+	}
+
 	const dimensions = Object.entries<AnyDimension>(dataset.dimensions)
 	for (const [key, entry] of dimensions) {
 		if (entry.groupable) {
@@ -340,10 +378,6 @@ export async function checkDatasetContract(
 	// A day-grain field's days are its own: callers a day apart (Auckland and Honolulu) must
 	// read the same rows for each date. A check in one timezone passes even when every day is
 	// filed a day early, since its buckets and its periods shift alike.
-	const days =
-		'all' in period
-			? null
-			: await analytics.period(period, { tenant: options.tenant })
 	for (const [time, field] of Object.entries(dataset.time)) {
 		if (field.grain !== 'day' || !days) continue
 		const zones = ['Pacific/Auckland', 'Pacific/Honolulu'] as const

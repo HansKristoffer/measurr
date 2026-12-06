@@ -613,19 +613,57 @@ const [orders, revenue] = await Promise.all([
 
 `analytics.explain` shows the statements a query runs on its own.
 
+## Per-day measures
+
+"Sprays per unit per day" is a sum over a count over the days of the period, and no one SQL
+aggregate knows the days. `measure.perDay` divides by them:
+
+```ts
+measures: {
+	sprays: measure.sum(usage.col('sprays'), { label: 'Sprays' }),
+	unitsReporting: measure.countDistinct(usage.col('unitId'), { label: 'Units reporting' }),
+	spraysPerDay: measure.perDay('sprays', { label: 'Sprays per day' }),
+	spraysPerUnitPerDay: measure.perDay('sprays', { per: 'unitsReporting', label: 'Sprays per unit per day' })
+}
+```
+
+The value is `of / per / days`. The database reads `of` and `per` like any other measures, and
+the division happens after the query, as for `ratio`, so shared statements, comparisons,
+grouping sets and rollups work as they do for the measures it divides.
+
+- `days` is the calendar length of the period. In a row grouped by a time bucket of the query's
+  time field it is the days of that bucket inside the period: a period from a Wednesday makes
+  its first week five days long. With several buckets the finest counts; a bucket of another
+  time field does not clip the period, and neither does a weekday.
+- Filters do not shrink `days`: with a filter to weekdays, a week still divides by seven.
+- Each period of a comparison divides by its own days: a leap February by 29, the one a year
+  before by 28.
+- A period ending today counts today as a whole day, so its per-day values read lower until the
+  day ends. A dashboard that wants settled numbers ends its period yesterday.
+- All time has no length, so the value is null; so it is when `per` is zero.
+- `per` is an aggregate (`count`, `countDistinct`, `sum`) or a formula, not a ratio or a share:
+  sprays per employee per day divides by `sum(employees)`. `of` is any measure but a resolved or per-day one, and `ratio`,
+  `formula` and `resolved` cannot build on a per-day measure.
+- Of a `money` measure, it is money in the same unit, with the same currency checks.
+- It needs the access of `of` and `per`. It sorts like `of / per` where every row has as many
+  days (no bucket of the time field, or day or hour buckets), and sorting by it is refused for
+  rows of weeks, months, quarters or years, whose lengths differ.
+- It reads a rollup when `of` and `per` can, and the contract kit checks that each per-day value
+  times its days is `of / per`.
+
 ## Resolved measures
 
 Some numbers one statement cannot give: sprays per employee when the employees live in another
-database, an average per day of the period, a forecast. Declare such a measure with
-`measure.resolved` and give the code to `createAnalytics`. It stays a measure like any other:
-it is in the catalog and the schema, checked for access, scoped to the tenant and cached.
+database, a forecast. Declare such a measure with `measure.resolved` and give the code to
+`createAnalytics`. It stays a measure like any other: it is in the catalog and the schema,
+checked for access, scoped to the tenant and cached.
 
 ```ts
 const sprays = defineDataset({
 	// ...
 	measures: {
 		sprays: measure.sum(status.col('sprays'), { label: 'Sprays' }),
-		spraysPerDay: measure.resolved({ label: 'Sprays per day', result: 'number', uses: ['sprays'] })
+		spraysPerEmployee: measure.resolved({ label: 'Sprays per employee', result: 'number', uses: ['sprays'] })
 	}
 })
 
@@ -633,11 +671,11 @@ createAnalytics({
 	// ...
 	resolvers: {
 		sprays: {
-			spraysPerDay: ({ rows, totals, period }) => {
-				const days = 'all' in period ? null : daysBetween(period.from, period.to)
-				const perDay = (value: number | null) =>
-					value === null || days === null ? null : value / days
-				return { rows: rows.map(({ values }) => perDay(values.sprays)), totals: perDay(totals.sprays) }
+			spraysPerEmployee: async ({ rows, totals, tenant }) => {
+				const employees = await hr.employeeCount(tenant)
+				const perEmployee = (value: number | null) =>
+					value === null || employees === 0 ? null : value / employees
+				return { rows: rows.map(({ values }) => perEmployee(values.sprays)), totals: perEmployee(totals.sprays) }
 			}
 		}
 	}
@@ -656,7 +694,7 @@ createAnalytics({
   is null, and a `count` result is 0 instead.
 - A resolved measure needs the access of the measures it uses, like a ratio. It cannot be sorted
   by (the database limits the rows before the value exists), and `ratio` and `uses` cannot name
-  one.
+  one, nor a per-day measure.
 - The contract kit leaves resolved measures out: they are app code, so test them with it.
 
 ## Money and multi-currency safety
@@ -822,7 +860,7 @@ before any statement runs; a narrower scope is never ignored. `listDatasets(ctx)
 | Concept | What it is |
 | --- | --- |
 | Dataset | One fact table: tenant column (or `null`), optional scope, time fields (or `null`, each with an optional partition column, and a `grain: 'day'` with its `timezone` for a column of whole days), default period, lookup period, measures, dimensions, source. |
-| Measure | `count`, `countWhere`, `countDistinct`, `sum`, `avg`, `median`, `share` (one condition over another), `ratio` (one measure over another, after aggregation) or `resolved` (computed by the app after the query runs). Optionally restricted with `access`. |
+| Measure | `count`, `countWhere`, `countDistinct`, `sum`, `avg`, `median`, `share` (one condition over another), `ratio` (one measure over another, after aggregation), `perDay` (a measure per day of the period, optionally per another measure) or `resolved` (computed by the app after the query runs). Optionally restricted with `access`. |
 | Dimension | `enum`, `computed` (closed value sets), `relation` (to-one), `manyToMany`, `number`, `timeBucket` (day, ISO week, month), `timePart` (ISO weekday, hour). Optionally restricted with `access`. |
 | Query | `dataset`, 1-4 `measures`, 0-2 `groupBy`, `filters`, `period`, `time`, `compareToPrevious`, `sort` (by an asked measure or grouped dimension), `limit` (1-100 or `maxLimit`, default 20), and for app code `totals`. |
 | Result | `{ period, rows, totals, previous?, notes, truncated, fields }`; `period` is `{ from, to, timezone }` or `{ all: true, timezone }`. `previous` is typed as present when the query says `compareToPrevious: true`. |

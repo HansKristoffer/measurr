@@ -10,7 +10,8 @@ import {
 	type MeasureResult,
 	type MeasureValue,
 	type MoneyUnit,
-	type SqlMeasureKey
+	type SqlMeasureKey,
+	perDaySortable
 } from './dataset.js'
 import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
 import {
@@ -891,6 +892,23 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 						['sort', 'by'],
 						`${by} is computed after the query runs and cannot be sorted by`
 					)
+				}
+				// Weeks, months, quarters and years have different numbers of days, so the database
+				// cannot order their rows by a value it divides by days afterwards.
+				if (dataset.measures[by]?.kind === 'perDay') {
+					const time =
+						(query as { time?: string | undefined }).time ??
+						dataset.defaultTime ??
+						''
+					const uneven = [groupBy, ...(groupingSets ?? [])].find(
+						(dims) => !perDaySortable(dataset, time, dims)
+					)
+					if (uneven) {
+						issue(
+							['sort', 'by'],
+							`${by} is per day, and rows grouped by ${uneven.join(', ')} have different numbers of days, so it cannot be sorted by`
+						)
+					}
 				}
 			}
 
