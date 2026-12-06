@@ -1557,6 +1557,21 @@ export function rowSource(
 		const batchState = getBatchState(exec.batch)
 
 		// 1. Per-batch cache (always consulted, even during a bypassCache refresh).
+		/** Keeps `value` for the batch and passes its dependencies to the caller. */
+		const remember = (value: unknown, resourceDeps: ReadonlySet<string>) => {
+			batchState.entries.set(cacheKey, {
+				kind: 'resource',
+				name,
+				tenantKey: tKey,
+				resourceDeps,
+				value,
+				createdSeq: mutationSeq,
+				loadedColumns: null
+			})
+			recordDeps(parentDeps, name, resourceDeps)
+			return value
+		}
+
 		const fromBatch = batchState.entries.get(cacheKey)
 		if (fromBatch && !invalidatedSince(fromBatch, fromBatch.createdSeq)) {
 			recordDeps(parentDeps, name, fromBatch.resourceDeps)
@@ -1575,34 +1590,11 @@ export function rowSource(
 			if (extCache) {
 				const hit = readExternalCache(extCache, extKey)
 				if (hit.hit) {
-					const deps = hit.meta?.resourceDeps ?? new Set<string>()
-					batchState.entries.set(cacheKey, {
-						kind: 'resource',
-						name,
-						tenantKey: tKey,
-						resourceDeps: deps,
-						value: hit.value,
-						createdSeq: mutationSeq,
-						loadedColumns: null
-					})
-					recordDeps(parentDeps, name, deps)
-					return hit.value
+					return remember(hit.value, hit.meta?.resourceDeps ?? new Set())
 				}
 			} else if (ttl !== undefined && ttl > 0) {
 				const hit = readInternalCache(cacheKey)
-				if (hit) {
-					batchState.entries.set(cacheKey, {
-						kind: 'resource',
-						name,
-						tenantKey: tKey,
-						resourceDeps: hit.resourceDeps,
-						value: hit.value,
-						createdSeq: mutationSeq,
-						loadedColumns: null
-					})
-					recordDeps(parentDeps, name, hit.resourceDeps)
-					return hit.value
-				}
+				if (hit) return remember(hit.value, hit.resourceDeps)
 			}
 		}
 
@@ -1660,17 +1652,7 @@ export function rowSource(
 			signal
 		)
 		const finalDeps = existingDeps ?? childDeps
-		if (!batchState.entries.has(cacheKey)) {
-			batchState.entries.set(cacheKey, {
-				kind: 'resource',
-				name,
-				tenantKey: tKey,
-				resourceDeps: finalDeps,
-				value,
-				createdSeq: mutationSeq,
-				loadedColumns: null
-			})
-		}
+		if (!batchState.entries.has(cacheKey)) return remember(value, finalDeps)
 		recordDeps(parentDeps, name, finalDeps)
 		return value
 	}
@@ -2135,6 +2117,25 @@ export function rowSource(
 			? resolveExternalCache(await getClient(exec.signal), exec.tenant)
 			: resolveExternalCache(undefined, exec.tenant)
 
+		/** Keeps rows another load gave for the batch. */
+		const remember = (
+			key: string,
+			rows: readonly Row[],
+			resourceDeps: ReadonlySet<string>,
+			loadedColumns: ReadonlySet<string> | null
+		) => {
+			batchState.entries.set(key, {
+				kind: 'table',
+				name: raw.table,
+				tenantKey: tKey,
+				resourceDeps,
+				value: rows,
+				createdSeq: mutationSeq,
+				loadedColumns
+			})
+			return rows
+		}
+
 		if (!exec.bypassCache && ttl !== 0) {
 			const tryTtl = (
 				key: string,
@@ -2146,16 +2147,8 @@ export function rowSource(
 					const rows = hit.value as readonly Row[]
 					const loadedCols = hit.meta ? hit.meta.loadedColumns : null
 					if (!rowsCoverColumns(rows, loadedCols, raw.columns)) return undefined
-					batchState.entries.set(key, {
-						kind: 'table',
-						name: raw.table,
-						tenantKey: tKey,
-						resourceDeps: hit.meta?.resourceDeps ?? new Set<string>(),
-						value: rows,
-						createdSeq: mutationSeq,
-						loadedColumns: loadedCols
-					})
-					return rows
+					const deps = hit.meta?.resourceDeps ?? new Set<string>()
+					return remember(key, rows, deps, loadedCols)
 				}
 				if (ttl !== undefined && ttl > 0) {
 					const hit = readInternalCache(key)
@@ -2164,16 +2157,7 @@ export function rowSource(
 					if (!rowsCoverColumns(rows, hit.loadedColumns, raw.columns)) {
 						return undefined
 					}
-					batchState.entries.set(key, {
-						kind: 'table',
-						name: raw.table,
-						tenantKey: tKey,
-						resourceDeps: hit.resourceDeps,
-						value: rows,
-						createdSeq: mutationSeq,
-						loadedColumns: hit.loadedColumns
-					})
-					return rows
+					return remember(key, rows, hit.resourceDeps, hit.loadedColumns)
 				}
 				return undefined
 			}
@@ -2247,18 +2231,8 @@ export function rowSource(
 				start,
 				exec.signal
 			)) as readonly Row[]
-			if (!batchState.entries.has(targetCacheKey)) {
-				batchState.entries.set(targetCacheKey, {
-					kind: 'table',
-					name: raw.table,
-					tenantKey: tKey,
-					resourceDeps: sharedDeps ?? new Set<string>(),
-					value: rows,
-					createdSeq: mutationSeq,
-					loadedColumns: sharedCols
-				})
-			}
-			return rows
+			if (batchState.entries.has(targetCacheKey)) return rows
+			return remember(targetCacheKey, rows, sharedDeps ?? new Set(), sharedCols)
 		}
 
 		if (canShareFlight(flightKey)) {
