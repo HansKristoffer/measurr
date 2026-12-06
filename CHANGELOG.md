@@ -1,5 +1,43 @@
 # Changelog
 
+## [1.0.0](https://github.com/HansKristoffer/measurr/compare/v0.12.0...v1.0.0) (2026-12-06)
+
+
+### ⚠ BREAKING CHANGES
+
+* add fail-closed rowScope, money safety, groupingSets, row drill-down, and declarative rollups ([#26](https://github.com/HansKristoffer/measurr/issues/26))
+
+### Features
+
+* add fail-closed rowScope, money safety, groupingSets, row drill-down, and declarative rollups ([#26](https://github.com/HansKristoffer/measurr/issues/26)) ([057c5ed](https://github.com/HansKristoffer/measurr/commit/057c5edd9d7595349a31dbd411da42f795fec32f))
+* day-grain time fields with a declared timezone ([e6d09a2](https://github.com/HansKristoffer/measurr/commit/e6d09a2371d3cd3022c99050b7035bf8d4c0114d))
+* day-grain time fields with a declared timezone ([1f8223f](https://github.com/HansKristoffer/measurr/commit/1f8223f94e06eae7f9dbf4624d392772357a2882))
+* describe datasets for a model, export the period conversion, and document lessons from a hand-rolled engine ([38d4a4a](https://github.com/HansKristoffer/measurr/commit/38d4a4a51bc89f4bcf6d73a653939ee0396c19c8))
+* describe datasets for a model, export the period conversion, and document migrating a metrics engine ([6cb7b73](https://github.com/HansKristoffer/measurr/commit/6cb7b7336def4db656f44556dcae1352448d9059))
+* measure.perDay for rates per day of the period ([3706188](https://github.com/HansKristoffer/measurr/commit/37061888e8f609c8c0727fb01099a1503e77d290))
+* multi-measure time series, pivot totals from grouping sets, and distinct counts on rollups ([c52c910](https://github.com/HansKristoffer/measurr/commit/c52c910196f8ecf0a1155f6c795c04e44b281b94))
+
+
+### Bug Fixes
+
+* a mixed query without a one-pass sibling keeps one statement per period ([e03e95f](https://github.com/HansKristoffer/measurr/commit/e03e95f066f823330f3bd69b481094adcdde6ff2))
+* a week rollup no longer serves month, quarter or year buckets ([af29c38](https://github.com/HansKristoffer/measurr/commit/af29c383b12433ea2e603dd91c9641b3d8362c97))
+* **bigquery:** bucket a DATE column without a timezone ([bdcf3dd](https://github.com/HansKristoffer/measurr/commit/bdcf3dd33272f2466e37738964bf1c0891f417c8))
+* ClickHouse now rejects an exists() inside a joined table's ON clause, ([5ee0d53](https://github.com/HansKristoffer/measurr/commit/5ee0d5399ce632762867bc2954791864236dfc57))
+* don't cache rows a row source loaded while their table was invalidated ([ce87844](https://github.com/HansKristoffer/measurr/commit/ce878445c7a6937b5c3072ec3b5191a4af5a1d62))
+* explain partition bounds for grouping sets and rows, and key cached lookups by timezone ([0031895](https://github.com/HansKristoffer/measurr/commit/0031895e5d742ae9e70b071013cf29ec4eb1e319))
+* keep partition bounds when a rowScope bounds the time column ([9e1b111](https://github.com/HansKristoffer/measurr/commit/9e1b111d137d7955a9fbf143cbb76c7ccda30889))
+* key a label lookup by timezone only when its period depends on it ([9c65e69](https://github.com/HansKristoffer/measurr/commit/9c65e6936a8131ee6416c2a6cb648916b52e83f3))
+* order empty groups the same on every engine ([5445108](https://github.com/HansKristoffer/measurr/commit/5445108a115c00d7814e46992767c75bda180176))
+* **period:** return no buckets for a period that is not zero-padded ([53189a8](https://github.com/HansKristoffer/measurr/commit/53189a8c7cc745ea259ede7fd8c87cf61d38dec9))
+* **prisma:** check every column a dataset reads, from one datasetExpressions walk ([c7455d4](https://github.com/HansKristoffer/measurr/commit/c7455d4553b621dcfc87e3eabde723f78841eaef))
+* **rows:** keep unwrap's per-shape overloads so it unwraps in generic code ([56e2133](https://github.com/HansKristoffer/measurr/commit/56e21336a9f412217219b8d10607b75e5b1b9001))
+
+
+### Performance Improvements
+
+* one statement per grouped comparison, two-stage distinct counts, faster query parsing ([#34](https://github.com/HansKristoffer/measurr/issues/34)) ([65b0ffa](https://github.com/HansKristoffer/measurr/commit/65b0ffac6aeb96f4715b1dfe0a8c853fe7329a2c))
+
 ## [0.12.0](https://github.com/HansKristoffer/measurr/compare/v0.11.0...v0.12.0) (2026-12-01)
 
 
