@@ -630,7 +630,7 @@ export function buildPeriodSchema(maxPeriodDays: number = MAX_PERIOD_DAYS) {
 }
 
 /** How the schema names a dataset's default period, so a model knows what omitting it means. */
-function describePeriod(period: PeriodInput): string {
+export function describePeriod(period: PeriodInput): string {
 	if ('all' in period) return 'all time (no time filter)'
 	if ('last' in period) return `the last ${period.last.days} days`
 	if ('from' in period) return `${period.from} to ${period.to}`

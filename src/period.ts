@@ -357,6 +357,25 @@ function periodFromDays(
 	return periodFromDaysUnchecked(from, to, timezone)
 }
 
+/**
+ * The local days in `timezone` that a request's `from` and `to` instants cover, as the
+ * `{ from, to }` period `analytics.query` takes, so an app's own engine counts the days the
+ * metric registry does: `from` alone counts up to today (`now`'s day), neither gives null (no
+ * period), and `to` without `from` is refused with a `PeriodError`.
+ */
+export function periodFromInstants(
+	range: { from?: Date | null | undefined; to?: Date | null | undefined },
+	timezone: string,
+	now: Date = new Date()
+): { from: IsoDate; to: IsoDate } | null {
+	const { from, to } = range
+	if (!from) {
+		if (to) throw new PeriodError('A range with an end needs a start (from)')
+		return null
+	}
+	return { from: localDate(from, timezone), to: localDate(to ?? now, timezone) }
+}
+
 /** `period`'s days in `timezone`: the same calendar dates, starting and ending at its midnights. */
 export function periodIn(
 	period: ResolvedPeriod,

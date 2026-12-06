@@ -24,6 +24,7 @@ export {
 	type CellPredicate,
 	type CurrencyScope,
 	createAnalytics,
+	describeDatasets,
 	type DatasetCatalogEntry,
 	type DatasetsWithRows,
 	type DimensionValueOption,
@@ -160,7 +161,7 @@ export type {
 	ResolvedPeriod,
 	TimeBucketKey
 } from './period.js'
-export { localDate } from './period.js'
+export { localDate, PeriodError, periodFromInstants } from './period.js'
 export {
 	allRows,
 	allTenants,

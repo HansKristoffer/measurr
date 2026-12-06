@@ -157,6 +157,19 @@ With them:
   once per set of datasets and fields, so `querySchemaFor(ctx)` returns the same object as
   `querySchema({ datasets })` when `ctx` may use every field of the allowed set: cache a tool
   built from it by the keys of what it offers.
+- `analytics.describe(ctx)` is a short overview of the same datasets, one markdown line each:
+  key, label, the first sentence of its description and its default period. Put it in a tool's
+  description for a model to read first, and leave the fields to the schema, which already
+  describes each of them. It is `describeDatasets(await analytics.listDatasets(ctx))`, and
+  empty when nothing is allowed. A description built once at startup and shown to everyone
+  (a route whose description is evaluated at module load) takes the datasets instead:
+  `describeDatasets({ datasets, excludeRestricted: true })` leaves out every field marked with
+  `access` and the datasets left with no measure, so it never advertises staff-only data.
+
+  ```ts
+  description: `Counts and sums over these datasets:\n${await analytics.describe(ctx)}`
+  // - `orders` (Orders): One row per order. Default period: the last 30 days.
+  ```
 - `analytics.query` checks all three again on every call, so a schema offered too widely still
   cannot leak a dataset or a field. Naming a field `ctx` may not use (as a measure, in
   `groupBy` or `sort`, or in a filter) fails with `AnalyticsError('forbidden')`, which names
@@ -199,8 +212,10 @@ onStatement: (event) => metrics.record('bytes', event.stats?.bytesProcessed ?? 0
 ```
 
 Each measure in `listDatasets` has a `valueType`: `count` (a whole number, never null),
-`ratio` (0-1, from `share` and `ratio`) or `number` (sums, averages, medians), so a UI knows
-to format a share as a percentage. A resolved measure has the `result` it declares.
+`ratio` (0-1, from `share` and `ratio`), `money` (with its `moneyUnit`) or `number` (sums,
+averages, medians, per-day rates), so a UI knows to format a share as a percentage. A resolved
+measure has the `result` it declares. Each entry also has its `defaultPeriod`, and each time
+field its `grain` and `timezone` when it holds whole days.
 
 ## Query options
 
@@ -477,7 +492,10 @@ const paid = await metrics.one('orders.trend', { filters: { status: 'PAID' } }, 
   tenant's timezone can still ask for "the last 7 days". Or it sends `from` and `to` as
   instants, counted as the local days they fall on; `from` alone counts up to today. `to`
   without `from`, or `period` with either, rejects with `invalid_period`. Without any, a metric
-  counts all time; a snapshot always does.
+  counts all time; a snapshot always does. An app that calls `analytics.query` from its own
+  engine counts the same days with `periodFromInstants({ from, to }, await
+  analytics.timezone(ctx))`, which gives the `{ from, to }` period (or null for none) and throws
+  a `PeriodError` for `to` without `from`.
 - Every result carries the `period` it counted: `{ from, to, timezone }` or `{ all: true,
   timezone }`, so a chart can mark today without a second request.
 - `query` returns the query without `period` or `compareToPrevious`. The registry also fills
@@ -492,8 +510,9 @@ const paid = await metrics.one('orders.trend', { filters: { status: 'PAID' } }, 
   days, week up to 90, else month) picks `run.bucket`: `'hour' | 'day' | 'week' | 'month'`;
   `hour` draws `'hour'` (DST-accurate in the caller's timezone) and `quarter` and `year` draw
   `'month'`, and the output's `granularity` says which. Name time-bucket dimensions after them
-  so `groupBy: [bucket]` works; a daily-only dataset can fall back explicitly
-  (`bucket === 'hour' ? 'day' : bucket`).
+  so `groupBy: [bucket]` works. A metric whose query reads a [day-grain time
+  field](#the-model) gets `run.bucket: 'day'` when asked for hours, so a "today" dashboard that
+  asks every widget for hours still draws its daily charts.
 - When caching `resolve` metrics on an analytics instance that uses `rowScope`, pass
   `rowScopeKey(ctx)` to `createMetricRegistry` (startup throws otherwise) so cached results
   never leak across row scopes. Resolved currencies from `analytics.currency(ctx)` are hashed
@@ -554,6 +573,33 @@ A job that reports for one organization (a monthly PDF, an email) is a caller to
 `ctx` scoped to that organization, the same one a member of it would get, rather than a staff
 context with every tenant. A metric that forgets a scope then counts too little, never another
 customer's rows.
+
+The same holds for an app that runs its own metric engine on top of `analytics.query`: give
+each metric a `ctx` scoped like the caller that asked for it. A shared "metric" context that
+passes `authorize` and `authorizeField` lets every metric, a customer-facing one included,
+read the fields marked for staff.
+
+### Moving off a hand-rolled metrics engine
+
+An app that already has its own engine (Prisma or SQL per metric, a role list, a cache TTL)
+moves one metric at a time. What maps to what:
+
+| Hand-rolled | measurr |
+| --- | --- |
+| A role list per metric (`allowedRoles`) | An extra definition field from `metricDefiner<typeof analytics, { allowedRoles }>()`, read by `canRun` |
+| An average per unit or per order (`metric: 'AVG'`) | `measure.formula` or `measure.ratio` over a sum and a count |
+| Per unit per day | `measure.perDay(of, { per })` |
+| A rate per granularity bucket | `measure.perDay`, or a ratio over a count of buckets |
+| Catalog and filter metadata | Extra definition fields, listed by `registry.available(ctx)` |
+| A cache TTL per metric | `cache.set` choosing the time to live from `entry.metric` |
+| A KPI with a small chart | Two metrics, drawn together by the client |
+| Prisma or SQL in each metric | `query` + `shape`; `resolve` for forecasts, other databases and API data |
+| Converting `from`/`to` to days | `periodFromInstants`, or the registry's own request schema |
+
+Compare the old and new numbers before switching a metric over. Two differences are expected:
+a daily summary table counts whole days, where raw events can start a period at any instant
+(see "Daily rollups cannot see part of a day" under [The model](#the-model)), and a per-day
+average counts today as a whole day.
 
 ## Serving queries
 
@@ -1030,6 +1076,21 @@ grouping (the same dataset, filters, period and tenant scope) are read in one st
 holds the counts, sums and averages of all of them, and the totals of a grouped query join it
 too. Six such numbers of a dashboard over one dataset, each compared with the previous period,
 are one statement instead of six. More on this under [Shared statements](#shared-statements).
+
+**Put the tenant on the fact row when an entity moves between tenants.** A usage table that
+reaches its organization through `unit.organizationId` files a unit's whole history under its
+current organization: usage from before the unit moved follows it to the new customer. Store
+the organization on each usage row when it is written, and history stays with the customer
+where it happened.
+
+**Summary tables store sums and counts, never averages.** An average of daily averages weights
+a quiet day like a busy one. Keep `batteryLevelSum` and `statusCount` on the daily row and
+declare the average as `measure.ratio('batteryLevelSum', 'statusCount')` (or a rollup's
+`{ sum, count }`): it then adds up correctly over any period and any grouping.
+
+**Daily tables declare their timezone.** A table of UTC days read as plain timestamps files
+every row a day early for a tenant west of UTC, and nothing fails: declare the field
+`grain: 'day', timezone: 'UTC'` (see Day-grain time fields above).
 
 **Daily rollups cannot see part of a day.** A dataset over a table with one row per day (usage
 per unit per day) counts whole local days. It cannot start a unit at the hour it joined or end a

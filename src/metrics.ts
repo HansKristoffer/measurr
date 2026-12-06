@@ -23,9 +23,10 @@ import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
 import {
 	type IsoDate,
 	type PeriodInput,
+	PeriodError,
 	type ResolvedPeriod,
 	comparisonPeriod,
-	localDate
+	periodFromInstants
 } from './period.js'
 import type { Tenant } from './plan.js'
 import type { BatchPlanner, BatchSlot } from './planner.js'
@@ -913,24 +914,20 @@ export function createMetricRegistry<
 			)
 		}
 		if (period) return analytics.period(period, ctx)
-		if (!from) {
-			if (to)
-				throw new AnalyticsError(
-					'invalid_period',
-					'A range with an end needs a start (from)'
-				)
-			return null
+		// Today by the analytics clock, needed only for a range without an end.
+		const today =
+			from && !to
+				? (await analytics.period({ preset: 'today' }, ctx))?.start
+				: undefined
+		let days: ReturnType<typeof periodFromInstants>
+		try {
+			days = periodFromInstants({ from, to }, timezone, today ?? from)
+		} catch (error) {
+			if (error instanceof PeriodError)
+				throw new AnalyticsError('invalid_period', error.message)
+			throw error
 		}
-		const last = to
-			? localDate(to, timezone)
-			: (await analytics.period({ preset: 'today' }, ctx))?.to
-		return analytics.period(
-			{
-				from: localDate(from, timezone),
-				to: last ?? localDate(from, timezone)
-			},
-			ctx
-		)
+		return days && analytics.period(days, ctx)
 	}
 
 	/** The request's period, its granularity and bucket, and the comparison it asks for. */
