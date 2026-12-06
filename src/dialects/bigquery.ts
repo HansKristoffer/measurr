@@ -25,10 +25,13 @@ const stringLiteral = (value: string) => backslashQuoted(value, "'")
  * array; prefer `approxPercentile` over large groups.
  */
 export function bigqueryDialect(): Dialect {
-	const local = (expr: string, timezone: string) =>
-		`DATETIME(${expr}, ${stringLiteral(timezone)})`
-	const localDate = (expr: string, timezone: string) =>
-		`DATE(${expr}, ${stringLiteral(timezone)})`
+	// A DATE column already holds the local day; only a TIMESTAMP takes a timezone.
+	const local = (expr: string, timezone: string, dateOnly?: boolean) =>
+		dateOnly
+			? `DATETIME(${expr})`
+			: `DATETIME(${expr}, ${stringLiteral(timezone)})`
+	const localDate = (expr: string, timezone: string, dateOnly?: boolean) =>
+		dateOnly ? expr : `DATE(${expr}, ${stringLiteral(timezone)})`
 
 	const renderer: SqlRenderer = {
 		name: 'bigquery',
@@ -94,25 +97,26 @@ export function bigqueryDialect(): Dialect {
 			}
 			return `(${values.map((v) => `(${v} IN UNNEST(${item}))`).join(' OR ')})`
 		},
-		timeBucket(unit, expr, timezone) {
+		timeBucket(unit, expr, timezone, dateOnly) {
+			const day = localDate(expr, timezone, dateOnly)
 			switch (unit) {
 				case 'hour':
-					return `FORMAT_DATETIME('%Y-%m-%dT%H:00', ${local(expr, timezone)})`
+					return `FORMAT_DATETIME('%Y-%m-%dT%H:00', ${local(expr, timezone, dateOnly)})`
 				case 'day':
-					return `CAST(${localDate(expr, timezone)} AS STRING)`
+					return `CAST(${day} AS STRING)`
 				case 'week':
-					return `CAST(DATE_TRUNC(${localDate(expr, timezone)}, ISOWEEK) AS STRING)`
+					return `CAST(DATE_TRUNC(${day}, ISOWEEK) AS STRING)`
 				case 'month':
 				case 'quarter':
 				case 'year':
-					return `CAST(DATE_TRUNC(${localDate(expr, timezone)}, ${unit.toUpperCase()}) AS STRING)`
+					return `CAST(DATE_TRUNC(${day}, ${unit.toUpperCase()}) AS STRING)`
 			}
 		},
-		timePart: (part, expr, timezone) =>
+		timePart: (part, expr, timezone, dateOnly) =>
 			part === 'isodow'
 				? // DAYOFWEEK counts from Sunday = 1; ISO counts from Monday = 1.
-					`(MOD(EXTRACT(DAYOFWEEK FROM ${local(expr, timezone)}) + 5, 7) + 1)`
-				: `EXTRACT(HOUR FROM ${local(expr, timezone)})`
+					`(MOD(EXTRACT(DAYOFWEEK FROM ${local(expr, timezone, dateOnly)}) + 5, 7) + 1)`
+				: `EXTRACT(HOUR FROM ${local(expr, timezone, dateOnly)})`
 	}
 
 	return {
