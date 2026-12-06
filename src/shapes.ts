@@ -8,7 +8,6 @@ import type { TimeBucketUnit } from './expr.js'
 import { type TimeBucketKey, bucketStarts } from './period.js'
 import type { ResultFields } from './query.js'
 
-type BucketUnit = TimeBucketUnit
 type DimensionValue = { key: string | number | null; label: string }
 type Measures = Record<string, number | null>
 type Key = string | number | null
@@ -251,7 +250,7 @@ export type SeriesPoint = {
 
 export type TimeseriesShape<Compared extends boolean = boolean> = {
 	kind: 'timeseries'
-	unit: BucketUnit
+	unit: TimeBucketUnit
 	series: ({
 		key: string | number | null
 		label: string
@@ -350,7 +349,7 @@ export function toTimeseries<
 		 * What one bucket is. Read from the result's `fields` when omitted; only a result built
 		 * by hand, without `fields`, needs it.
 		 */
-		unit?: BucketUnit | undefined
+		unit?: TimeBucketUnit | undefined
 		measure: MeasureOf<R>
 		series?: S
 		/** Series to draw even without rows (zero lanes), first. */
@@ -580,8 +579,8 @@ export function toLeaderboard<R extends AnyResult>(
 function bucketUnit(
 	result: AnyResult,
 	bucket: string,
-	unit: BucketUnit | undefined
-): BucketUnit {
+	unit: TimeBucketUnit | undefined
+): TimeBucketUnit {
 	const known =
 		unit ?? result.fields?.groupBy.find((field) => field.key === bucket)?.unit
 	if (known) return known
@@ -774,13 +773,7 @@ function moneyScaling(
 // Presentation: what a dashboard draws. Keys are strings, a missing value is 0, a share is
 // 0-100, and labels, units and chart types are the caller's to choose.
 
-export type TimeGranularity =
-	| 'hour'
-	| 'day'
-	| 'week'
-	| 'month'
-	| 'quarter'
-	| 'year'
+export type TimeGranularity = TimeBucketUnit
 
 /** Scalar values a series or a leaderboard row can carry along. */
 export type ScalarMeta = Record<string, string | number | boolean | null>
@@ -887,11 +880,13 @@ export type PivotOutput = {
 	values: number[][]
 	/** Same shape as `values`; empty strings for cells without one. */
 	cellTooltips?: string[][] | undefined
-	totals?: {
-		rowTotals?: number[] | undefined
-		columnTotals?: number[] | undefined
-		grandTotal?: number | undefined
-	}
+	totals?:
+		| {
+				rowTotals?: number[] | undefined
+				columnTotals?: number[] | undefined
+				grandTotal?: number | undefined
+		  }
+		| undefined
 	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
 	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`. */
@@ -1108,7 +1103,9 @@ export function presentTimeseries<
 	}
 ): TimeSeriesOutput {
 	const { divisor, meta } = moneyScaling(result, options.measure, options.scale)
-	const shape = toTimeseries(result, {
+	// The previous period is drawn by its own call, as `shape` is in a metric.
+	const { previous: _, ...current } = result
+	const shape = toTimeseries(current as R, {
 		bucket: options.bucket,
 		measure: options.measure,
 		series: options.series,
@@ -1116,46 +1113,19 @@ export function presentTimeseries<
 	})
 	const keys = options.keys as Renames | undefined
 	const labels = options.labels as Renames | undefined
-	// Parse each unique bucket date or hour to epoch ms once across all series.
+	// Each bucket date or hour parsed once across all series.
 	const bucketMs = new Map<string, number>()
 	const tsOf = (bucket: string) => {
 		let ms = bucketMs.get(bucket)
 		if (ms === undefined) {
-			if (
-				bucket.length === 10 &&
-				bucket.charCodeAt(4) === 45 &&
-				bucket.charCodeAt(7) === 45
-			) {
-				ms = Date.UTC(
-					(bucket.charCodeAt(0) - 48) * 1000 +
-						(bucket.charCodeAt(1) - 48) * 100 +
-						(bucket.charCodeAt(2) - 48) * 10 +
-						(bucket.charCodeAt(3) - 48),
-					(bucket.charCodeAt(5) - 48) * 10 + (bucket.charCodeAt(6) - 48) - 1,
-					(bucket.charCodeAt(8) - 48) * 10 + (bucket.charCodeAt(9) - 48)
-				)
-			} else if (
-				bucket.length === 16 &&
-				bucket.charCodeAt(4) === 45 &&
-				bucket.charCodeAt(7) === 45 &&
-				bucket.charCodeAt(10) === 84 &&
-				bucket.charCodeAt(13) === 58
-			) {
-				ms = Date.UTC(
-					(bucket.charCodeAt(0) - 48) * 1000 +
-						(bucket.charCodeAt(1) - 48) * 100 +
-						(bucket.charCodeAt(2) - 48) * 10 +
-						(bucket.charCodeAt(3) - 48),
-					(bucket.charCodeAt(5) - 48) * 10 + (bucket.charCodeAt(6) - 48) - 1,
-					(bucket.charCodeAt(8) - 48) * 10 + (bucket.charCodeAt(9) - 48),
-					(bucket.charCodeAt(11) - 48) * 10 + (bucket.charCodeAt(12) - 48),
-					(bucket.charCodeAt(14) - 48) * 10 + (bucket.charCodeAt(15) - 48)
-				)
-			} else {
-				ms = bucket.includes('T')
-					? Date.parse(`${bucket}:00.000Z`)
-					: Date.parse(`${bucket}T00:00:00.000Z`)
-			}
+			// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`, as UTC.
+			ms = Date.UTC(
+				Number(bucket.slice(0, 4)),
+				Number(bucket.slice(5, 7)) - 1,
+				Number(bucket.slice(8, 10)),
+				Number(bucket.slice(11, 13)),
+				Number(bucket.slice(14, 16))
+			)
 			bucketMs.set(bucket, ms)
 		}
 		return new Date(ms)
