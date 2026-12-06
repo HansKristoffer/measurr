@@ -1564,6 +1564,10 @@ describe('integrations', () => {
 				ApiUser[]
 			>()
 			expectTypeOf(await unwrap({ data: 1 })).toEqualTypeOf<number>()
+			// In generic code too.
+			expectTypeOf(
+				<T>(input: Promise<SafeResultLike<T>>): Promise<T> => unwrap(input)
+			).toBeFunction()
 			expectTypeOf(
 				await unwrap(staticApi.listUsers(), (users) => users[0]?.team)
 			).toEqualTypeOf<'a' | 'b' | undefined>()

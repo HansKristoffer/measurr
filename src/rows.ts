@@ -121,8 +121,6 @@ type Page<T> =
 	| SafeResultLike<ApiResponseLike<readonly T[]>>
 	| SafeResultLike<readonly T[]>
 
-type Wrapped = SafeResultLike<unknown> | { readonly data: unknown }
-
 /** The payload of `V`: of a `Result` (and of the response inside it) or of any `{ data }`. */
 type Unwrapped<V> = [V] extends [SafeResultLike<infer D>]
 	? D extends ApiResponseLike<infer Inner>
@@ -142,12 +140,32 @@ type Unwrapped<V> = [V] extends [SafeResultLike<infer D>]
  * const orders = await unwrap(api.safe.listOrders({ signal }), (body) => body.items)
  * ```
  */
-export function unwrap<V extends Wrapped>(
-	input: V | Promise<V>
-): Promise<Unwrapped<V>>
-export function unwrap<V extends Wrapped, R>(
-	input: V | Promise<V>,
-	select: (data: Unwrapped<V>) => R
+// One overload per wrapper shape, not one conditional type: in generic code a conditional
+// over `T` stays deferred, and `Promise<SafeResultLike<T>>` would no longer unwrap to `T`.
+export function unwrap<T>(
+	input:
+		| Promise<SafeResultLike<ApiResponseLike<T>>>
+		| SafeResultLike<ApiResponseLike<T>>
+): Promise<T>
+export function unwrap<T, R>(
+	input:
+		| Promise<SafeResultLike<ApiResponseLike<T>>>
+		| SafeResultLike<ApiResponseLike<T>>,
+	select: (data: T) => R
+): Promise<R>
+export function unwrap<T>(
+	input: Promise<SafeResultLike<T>> | SafeResultLike<T>
+): Promise<T>
+export function unwrap<T, R>(
+	input: Promise<SafeResultLike<T>> | SafeResultLike<T>,
+	select: (data: T) => R
+): Promise<R>
+export function unwrap<T>(
+	input: Promise<{ readonly data: T }> | { readonly data: T }
+): Promise<T>
+export function unwrap<T, R>(
+	input: Promise<{ readonly data: T }> | { readonly data: T },
+	select: (data: T) => R
 ): Promise<R>
 export async function unwrap(
 	input: unknown,
