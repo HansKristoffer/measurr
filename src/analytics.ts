@@ -19,6 +19,7 @@ import {
 	type ResolvedMeasure,
 	type RowsMarker,
 	type SqlMeasureKey,
+	type TimeField,
 	validateExprColumns
 } from './dataset.js'
 import { Expr, type ExprNode, type SqlType } from './expr.js'
@@ -64,6 +65,7 @@ import {
 	planRows,
 	previousRow,
 	resolvedSort,
+	periodOnField,
 	resultNotes,
 	rollupRawTotals,
 	shapeMeasures,
@@ -890,7 +892,14 @@ export type DatasetCatalogEntry<Key extends string = string> = {
 	key: Key
 	label: string
 	description: string
-	time: { key: string; label: string }[]
+	time: {
+		key: string
+		label: string
+		/** `'day'` for a field holding whole days, which offers no hour buckets. */
+		grain?: 'day' | undefined
+		/** Whose days a day-grain field holds; they are read by calendar date. */
+		timezone?: string | undefined
+	}[]
 	measures: {
 		key: string
 		label: string
@@ -1984,7 +1993,11 @@ export function createAnalytics<
 				: `mixed:${[...currencyScope.currencies].sort().join(',')}`
 			: null
 		const at = now()
-		const period = resolveIn(query.period, timezone, at)
+		const period = periodOnField(
+			dataset,
+			query.time,
+			resolveIn(query.period, timezone, at)
+		)
 		// The schema refuses compare / compareToPrevious with an all-time period.
 		const previous =
 			query.compare && period ? comparisonPeriod(period, query.compare) : null
@@ -2112,7 +2125,7 @@ export function createAnalytics<
 			}
 		}
 
-		const notes = resultNotes(dataset, query)
+		const notes = resultNotes(dataset, query, timezone, period !== null)
 		const verify = (input: {
 			grouped: boolean
 			currentRows: readonly Row[]
@@ -2829,7 +2842,11 @@ export function createAnalytics<
 		)
 		const query = normalizeQuery(dataset, parsedQuery)
 		const at = now()
-		const period = resolveIn(query.period, timezone, at)
+		const period = periodOnField(
+			dataset,
+			query.time,
+			resolveIn(query.period, timezone, at)
+		)
 
 		return {
 			dataset,
@@ -4107,12 +4124,11 @@ function catalogEntry(dataset: AnyDataset): DatasetCatalogEntry {
 		key: dataset.key,
 		label: dataset.label,
 		description: dataset.description,
-		time: Object.entries<{ label: string }>(dataset.time).map(
-			([key, field]) => ({
-				key,
-				label: field.label
-			})
-		),
+		time: Object.entries<TimeField>(dataset.time).map(([key, field]) => ({
+			key,
+			label: field.label,
+			...(field.grain && { grain: field.grain, timezone: field.timezone })
+		})),
 		measures: Object.entries<AnyMeasure>(dataset.measures).map(
 			([key, entry]) => ({
 				key,

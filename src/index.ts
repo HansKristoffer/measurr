@@ -75,6 +75,8 @@ export {
 	type Dataset,
 	type DatasetRows,
 	type DerivedMeasureHelpers,
+	type DayGrainTimeFieldInput,
+	type DayGrainUnit,
 	type DimensionHelpers,
 	type DimensionLookup,
 	type DimensionValue,
@@ -95,6 +97,8 @@ export {
 	type RowSortSpec,
 	type RowsMarker,
 	type TenantMarker,
+	type TimeField,
+	type TimeFieldInput,
 	rowColumn
 } from './dataset.js'
 export {

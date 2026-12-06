@@ -821,7 +821,7 @@ before any statement runs; a narrower scope is never ignored. `listDatasets(ctx)
 
 | Concept | What it is |
 | --- | --- |
-| Dataset | One fact table: tenant column (or `null`), optional scope, time fields (or `null`, each with an optional partition column), default period, lookup period, measures, dimensions, source. |
+| Dataset | One fact table: tenant column (or `null`), optional scope, time fields (or `null`, each with an optional partition column, and a `grain: 'day'` with its `timezone` for a column of whole days), default period, lookup period, measures, dimensions, source. |
 | Measure | `count`, `countWhere`, `countDistinct`, `sum`, `avg`, `median`, `share` (one condition over another), `ratio` (one measure over another, after aggregation) or `resolved` (computed by the app after the query runs). Optionally restricted with `access`. |
 | Dimension | `enum`, `computed` (closed value sets), `relation` (to-one), `manyToMany`, `number`, `timeBucket` (day, ISO week, month), `timePart` (ISO weekday, hour). Optionally restricted with `access`. |
 | Query | `dataset`, 1-4 `measures`, 0-2 `groupBy`, `filters`, `period`, `time`, `compareToPrevious`, `sort` (by an asked measure or grouped dimension), `limit` (1-100 or `maxLimit`, default 20), and for app code `totals`. |
@@ -911,6 +911,32 @@ Every bound a statement puts on the time column (a period, a comparison's span, 
 a `lookupPeriod`) then bounds `partitionDate` too, a day wider on each side, so it holds
 whatever timezone the partition's days are in. The time column's own bounds keep the result
 exact; the partition bounds let the database skip partitions.
+
+**Day-grain time fields.** A summary table with one row per entity per day (usage per unit per
+UTC day) holds days, not instants. Declare whose days they are:
+
+```ts
+time: {
+	day: {
+		column: usage.col('day'),
+		label: 'Day',
+		grain: 'day',
+		timezone: 'UTC',        // the table sums UTC days
+		columnType: 'timestamp' // the default: midnight in `timezone`; or 'date' for a DATE column
+	}
+}
+```
+
+A period then reads the field's days by calendar date: a caller in `Pacific/Honolulu` asking
+for 1 December gets the rows of 1 December, as one in `Pacific/Auckland` does, although their
+1 December starts 23 hours apart. Without the grain, a timestamp at UTC midnight is an instant
+like any other, and every tenant west of UTC files each row a day early. Buckets and weekdays of
+the field are its own days, comparisons shift its dates, and a rollup over it must be bucketed
+in its timezone. It has no hours: `timeBucket(field, 'hour')` and `timePart(field, 'hour')`
+fail typecheck (and `defineDataset` refuses them), and a dashboard metric asked for hours over
+it draws days, saying `granularity: 'day'`. When the caller's timezone differs, the result
+notes that the days are the field's. `listDatasets` and the generated schema state each field's
+grain and timezone.
 
 A query that names no period (or sends null) gets the dataset's `defaultPeriod`, the last 30
 days unless the dataset says otherwise. A dataset that describes current state (units,
@@ -1413,8 +1439,11 @@ It checks that every measure runs and returns a number or null, every grouping r
 groups add up to the total (except many-to-many), `isEmpty` plus `isNotEmpty` equals the total,
 open dimensions filter by label to their group's count, closed dimensions filter by value, an
 empty tenant and an empty tenant list see nothing (tenant isolation), and day buckets in a
-far-from-UTC timezone (default `Pacific/Auckland`) agree with single-day periods. Fields marked
-with `access` are checked like any other.
+far-from-UTC timezone (default `Pacific/Auckland`) agree with single-day periods. For a
+day-grain time field it also checks that callers in `Pacific/Auckland` and `Pacific/Honolulu`
+count the same rows on every date: a check in one timezone passes even when every day is filed a
+day early, since its buckets and its periods shift alike. Fields marked with `access` are
+checked like any other.
 
 A dataset without a tenant column has no tenant rows to isolate. Pass `tenant: allTenants`,
 and the kit replaces the isolation checks with one that an empty tenant and an empty tenant

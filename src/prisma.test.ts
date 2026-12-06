@@ -791,6 +791,37 @@ describe('assertPrismaSchema reads every column of a dataset', () => {
 		expect(() =>
 			assertPrismaSchema([dataset], metadata, { timestamps: 'timestamptz' })
 		).not.toThrow()
+
+		// Nor is a day-grain time field's DATE column, while a timestamp column still is.
+		const daily = (columnType: 'date' | 'timestamp') =>
+			defineDataset({
+				key: 'daily',
+				label: 'Daily',
+				description: 'Daily',
+				from: bookings,
+				tenantColumn: null,
+				time: {
+					day: {
+						column: bookings.col(columnType === 'date' ? 'day' : 'createdAt'),
+						label: 'Day',
+						grain: 'day',
+						timezone: 'UTC',
+						columnType
+					}
+				},
+				measures: { n: measure.count({ label: 'N' }) },
+				dimensions: {}
+			})
+		expect(() =>
+			assertPrismaSchema([daily('date')], metadata, {
+				timestamps: 'timestamptz'
+			})
+		).not.toThrow()
+		expect(() =>
+			assertPrismaSchema([daily('timestamp')], metadata, {
+				timestamps: 'timestamptz'
+			})
+		).not.toThrow()
 	})
 })
 

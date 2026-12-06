@@ -103,7 +103,8 @@ function passOrThrow(report: ContractReport, heading: string): ContractReport {
  * Checks that every measure, grouping and filter compiles and runs, that groups add up to the
  * total, that labels resolve, that another tenant's rows never count (or, for a dataset
  * without a tenant column, that a scoped caller is refused), and that day buckets agree with
- * periods in the timezone. Fields marked with `access` are checked like any other.
+ * periods in the timezone, and that a day-grain field reads the same rows on each date in
+ * Pacific/Auckland and Pacific/Honolulu. Fields marked with `access` are checked like any other.
  */
 export async function checkDatasetContract(
 	options: ContractOptions
@@ -142,9 +143,9 @@ export async function checkDatasetContract(
 	const analytics = createAnalytics({
 		datasets: [probe],
 		sources: { main: options.source },
-		tenant: (ctx: { tenant: Tenant }) => ctx.tenant,
+		tenant: (ctx: { tenant: Tenant; timezone?: string }) => ctx.tenant,
 		authorizeField: () => true,
-		timezone: () => timezone,
+		timezone: (ctx) => ctx.timezone ?? timezone,
 		...(options.currency !== undefined && {
 			currency: () => options.currency as CurrencyScope
 		}),
@@ -153,11 +154,13 @@ export async function checkDatasetContract(
 
 	const run = async (
 		query: Record<string, unknown>,
-		tenant: Tenant = options.tenant
+		tenant: Tenant = options.tenant,
+		zone?: string
 	): Promise<ProbeResult> => {
 		const input = { dataset: dataset.key, period, limit: 100, ...query }
 		return (await analytics.query(input as never, {
-			tenant
+			tenant,
+			...(zone && { timezone: zone })
 		})) as unknown as ProbeResult
 	}
 
@@ -328,6 +331,56 @@ export async function checkDatasetContract(
 				})
 				if (day.totals[COUNT] !== row[COUNT]) {
 					return `the ${bucket.key} bucket counts ${row[COUNT]}, the period ${bucket.key} counts ${day.totals[COUNT]}`
+				}
+			}
+			return undefined
+		})
+	}
+
+	// A day-grain field's days are its own: callers a day apart (Auckland and Honolulu) must
+	// read the same rows for each date. A check in one timezone passes even when every day is
+	// filed a day early, since its buckets and its periods shift alike.
+	const days =
+		'all' in period
+			? null
+			: await analytics.period(period, { tenant: options.tenant })
+	for (const [time, field] of Object.entries(dataset.time)) {
+		if (field.grain !== 'day' || !days) continue
+		const zones = ['Pacific/Auckland', 'Pacific/Honolulu'] as const
+		await check(`days of ${time} in ${zones.join(' and ')}`, async () => {
+			const [east, west] = await Promise.all(
+				zones.map(async (zone) => {
+					const result = await run(
+						{
+							measures: [COUNT],
+							groupBy: [dayKey(time)],
+							time,
+							period: { from: days.from, to: days.to },
+							limit: analytics.maxLimit
+						},
+						options.tenant,
+						zone
+					)
+					return new Map(
+						result.rows.map((row) => {
+							const bucket = row[dayKey(time)]
+							const key =
+								typeof bucket === 'object' && bucket !== null
+									? String(bucket.key)
+									: String(bucket)
+							return [key, row[COUNT]]
+						})
+					)
+				})
+			)
+			for (const [day, count] of east ?? []) {
+				if (west?.get(day) !== count) {
+					return `${zones[0]} counts ${count} on ${day}, ${zones[1]} ${west?.get(day) ?? 0}`
+				}
+			}
+			for (const [day, count] of west ?? []) {
+				if (!east?.has(day)) {
+					return `${zones[1]} counts ${count} on ${day}, ${zones[0]} 0`
 				}
 			}
 			return undefined
