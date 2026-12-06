@@ -149,14 +149,14 @@ const and = (items: ExprNode[]): ExprNode =>
 		? items[0]
 		: { kind: 'logical', op: 'and', items }
 
-function measureOf(dataset: AnyDataset, key: string): AnyMeasure {
+export function measureOf(dataset: AnyDataset, key: string): AnyMeasure {
 	const entry: AnyMeasure | undefined = dataset.measures[key]
 	if (!entry) throw new Error(`Dataset ${dataset.key} has no measure ${key}`)
 
 	return entry
 }
 
-function dimensionOf(dataset: AnyDataset, key: string): AnyDimension {
+export function dimensionOf(dataset: AnyDataset, key: string): AnyDimension {
 	const entry: AnyDimension | undefined = dataset.dimensions[key]
 	if (!entry) throw new Error(`Dataset ${dataset.key} has no dimension ${key}`)
 
@@ -2390,7 +2390,7 @@ const WEEKDAYS = [
 export type ShapedValue = { key: string | number | null; label: string }
 export type ShapedRow = Record<string, ShapedValue | number | null>
 
-function decodeKey(
+export function decodeKey(
 	dimension: AnyDimension,
 	raw: unknown,
 	dialect: Dialect

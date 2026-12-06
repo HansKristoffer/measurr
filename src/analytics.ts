@@ -45,10 +45,13 @@ import {
 	allTenants,
 	canRollupTotals,
 	columnAlias,
+	decodeKey,
+	dimensionOf,
 	filterNode,
 	isOnePass,
 	isUnsatisfiable,
 	maxPossibleGroups,
+	measureOf,
 	moneyLeafMeasures,
 	normalizeQuery,
 	planComparison,
@@ -803,8 +806,8 @@ export type AnalyticsOptions<
 	deduplicateInFlight?: boolean | undefined
 	/**
 	 * Optional TTL in milliseconds for caching open-dimension label-to-key lookups across
-	 * requests in a bounded in-memory LRU cache (max 1,000 entries, scoped per tenant and
-	 * `rowScope`). Eliminates repeat pre-flight lookup queries when changing date ranges while
+	 * requests in a bounded in-memory cache (max 1,000 entries, the oldest evicted first; scoped
+	 * per tenant, timezone and `rowScope`). Eliminates repeat pre-flight lookup queries when changing date ranges while
 	 * keeping a dimension filter active.
 	 */
 	lookupCacheTtlMs?: number | undefined
@@ -1363,8 +1366,7 @@ export function createAnalytics<
 	const datasets: readonly AnyDataset[] = options.datasets
 	const sourceNames = Object.keys(options.sources)
 	const byKey = new Map<string, AnyDataset>()
-	const sourceOf = new Map<string, AnalyticsSource>()
-	const sourceNameOf = new Map<string, string>()
+	const sourceOf = new Map<string, { name: string; source: AnalyticsSource }>()
 	const restrictedOf = new Map<string, RestrictedField[]>()
 	/** A hash of each definition, so a deploy that changes a measure misses the cache. */
 	const fingerprints = new Map<string, Promise<string>>()
@@ -1374,14 +1376,9 @@ export function createAnalytics<
 			throw new Error(`Two datasets use the key ${dataset.key}`)
 		byKey.set(dataset.key, dataset)
 
-		const { name: sourceName, source } = resolveSource(
-			dataset,
-			options.sources,
-			sourceNames
-		)
-		sourceOf.set(dataset.key, source)
-		sourceNameOf.set(dataset.key, sourceName)
-		const compiled = compileEverything(dataset, source.dialect)
+		const resolved = resolveSource(dataset, options.sources, sourceNames)
+		sourceOf.set(dataset.key, resolved)
+		const compiled = compileEverything(dataset, resolved.source.dialect)
 		if (options.cache) {
 			fingerprints.set(
 				dataset.key,
@@ -1407,14 +1404,8 @@ export function createAnalytics<
 		}
 	}
 
-	if (options.minorUnits) {
-		for (const [code, digits] of Object.entries(options.minorUnits)) {
-			if (!Number.isInteger(digits) || digits < 0) {
-				throw new Error(
-					`minorUnits override for ${code} must be a non-negative integer, not ${digits}`
-				)
-			}
-		}
+	for (const [code, digits] of Object.entries(options.minorUnits ?? {})) {
+		checkInteger(digits, 0, `minorUnits override for ${code}`)
 	}
 
 	const resolvers = (options.resolvers ?? {}) as Record<
@@ -1453,36 +1444,31 @@ export function createAnalytics<
 	const querySchemas = new Map<string, z.ZodType>()
 	const resultSchemas = new Map<string, z.ZodType>()
 	const maxLimit = options.maxLimit ?? MAX_LIMIT
-	const maxMeasures = options.maxMeasures ?? MAX_MEASURES
-	if (!Number.isInteger(maxMeasures) || maxMeasures < 1) {
-		throw new Error(
-			`maxMeasures must be a positive integer, not ${maxMeasures}`
-		)
-	}
-	const maxGroupBy = options.maxGroupBy ?? MAX_GROUP_BY
-	if (!Number.isInteger(maxGroupBy) || maxGroupBy < 0) {
-		throw new Error(
-			`maxGroupBy must be a non-negative integer, not ${maxGroupBy}`
-		)
-	}
-	const maxPeriodDays = options.maxPeriodDays ?? MAX_PERIOD_DAYS
-	if (!Number.isInteger(maxPeriodDays) || maxPeriodDays < 1) {
-		throw new Error(
-			`maxPeriodDays must be a positive integer, not ${maxPeriodDays}`
-		)
-	}
-	const maxRowsPageSize = options.maxRowsPageSize ?? 500
-	if (!Number.isInteger(maxRowsPageSize) || maxRowsPageSize < 1) {
-		throw new Error(
-			`maxRowsPageSize must be a positive integer, not ${maxRowsPageSize}`
-		)
-	}
-	const maxRowsOffset = options.maxRowsOffset ?? 50_000
-	if (!Number.isInteger(maxRowsOffset) || maxRowsOffset < 0) {
-		throw new Error(
-			`maxRowsOffset must be a non-negative integer, not ${maxRowsOffset}`
-		)
-	}
+	const maxMeasures = checkInteger(
+		options.maxMeasures ?? MAX_MEASURES,
+		1,
+		'maxMeasures'
+	)
+	const maxGroupBy = checkInteger(
+		options.maxGroupBy ?? MAX_GROUP_BY,
+		0,
+		'maxGroupBy'
+	)
+	const maxPeriodDays = checkInteger(
+		options.maxPeriodDays ?? MAX_PERIOD_DAYS,
+		1,
+		'maxPeriodDays'
+	)
+	const maxRowsPageSize = checkInteger(
+		options.maxRowsPageSize ?? 500,
+		1,
+		'maxRowsPageSize'
+	)
+	const maxRowsOffset = checkInteger(
+		options.maxRowsOffset ?? 50_000,
+		0,
+		'maxRowsOffset'
+	)
 	const parsePeriodSchema = buildPeriodSchema(maxPeriodDays)
 	// What `query` parses: every dataset, the app-only fields, and the app's caps.
 	const parseSchema = buildQuerySchema(datasets, {
@@ -1501,21 +1487,11 @@ export function createAnalytics<
 	const inFlight = new Map<string, Shared<ShapedResult>>()
 	const deduplicateInFlight = options.deduplicateInFlight ?? true
 	const commentTags = options.commentTags ?? false
-	const lookupCacheTtlMs =
+	const lookupCache: LookupTtlConfig | undefined =
 		options.lookupCacheTtlMs !== undefined && options.lookupCacheTtlMs > 0
-			? options.lookupCacheTtlMs
-			: 0
-	const lookupTtlStore = new Map<
-		string,
-		{ rows: readonly Row[]; expiresAt: number }
-	>()
-	const MAX_LOOKUP_CACHE = 1000
-	const cacheGetMany = options.cache?.getMany
-		? (
-				keys: readonly string[],
-				entries: readonly CacheEntry<Ctx, DS[number]['key']>[]
-			) => options.cache?.getMany?.(keys, entries) ?? []
-		: null
+			? { store: new Map(), ttlMs: options.lookupCacheTtlMs, maxEntries: 1000 }
+			: undefined
+	const cacheGetMany = options.cache?.getMany?.bind(options.cache) ?? null
 	/** The batches this instance made: a statement is only shared between its own queries. */
 	const batches = new WeakSet<object>()
 	const batchOf = (batch: QueryBatch | undefined) => {
@@ -1526,17 +1502,9 @@ export function createAnalytics<
 
 	/** A statement of `dataset` in its source's SQL, with the partition bounds its period implies. */
 	const compileFor = (dataset: AnyDataset, statement: SelectStatement) =>
-		sourceFor(dataset).dialect.compile(withPartitionBounds(dataset, statement))
-
-	const reportStatement = (
-		event: AnalyticsStatementEvent<DS[number]['key']>
-	) => {
-		try {
-			Promise.resolve(options.onStatement?.(event)).catch(() => {})
-		} catch {
-			// Like onQuery: watching a statement must never fail it.
-		}
-	}
+		sourceFor(dataset).source.dialect.compile(
+			withPartitionBounds(dataset, statement)
+		)
 
 	/** Runs one statement of `dataset` within its source's concurrency, unless `signal` has aborted. */
 	const execute = async (
@@ -1547,7 +1515,7 @@ export function createAnalytics<
 		batch?: object,
 		bypassCache?: boolean
 	) => {
-		const source = sourceFor(dataset)
+		const { name, source } = sourceFor(dataset)
 		const compiled = compileFor(dataset, statement)
 		signal?.throwIfAborted()
 		const release = await limiters.get(source)?.(signal)
@@ -1560,13 +1528,14 @@ export function createAnalytics<
 			)
 		) => {
 			if (!options.onStatement) return
-			reportStatement({
+			const event: AnalyticsStatementEvent<DS[number]['key']> = {
 				dataset: dataset.key,
-				source: sourceNameOf.get(dataset.key) ?? 'default',
+				source: name,
 				durationMs: Math.round(performance.now() - startedAt),
 				...(stats && { stats }),
 				...outcome
-			})
+			}
+			quietly(() => options.onStatement?.(event))
 		}
 		try {
 			signal?.throwIfAborted()
@@ -1590,24 +1559,40 @@ export function createAnalytics<
 		}
 	}
 
+	/** `. Did you mean "orders"?` for a dataset key that is not there. */
+	const unknownDatasetHint = (key: unknown) =>
+		// With `authorize`, the closest key may be one the caller is not allowed to know of.
+		!options.authorize && typeof key === 'string' && !byKey.has(key)
+			? didYouMeanSuffix(key, byKey.keys())
+			: ''
+
 	const datasetOf = (key: string): AnyDataset => {
 		const dataset = byKey.get(key)
 		if (!dataset) {
-			const hint = options.authorize ? '' : didYouMeanSuffix(key, byKey.keys())
 			throw new AnalyticsError(
 				'invalid_query',
-				`Unknown dataset ${key}${hint}`,
+				`Unknown dataset ${key}${unknownDatasetHint(key)}`,
 				[]
 			)
 		}
 		return dataset
 	}
 
-	const sourceFor = (dataset: AnyDataset) => {
-		const source = sourceOf.get(dataset.key)
-		if (!source) throw new Error(`No source for ${dataset.key}`)
-		return source
+	/** What `input` names as its dataset, if anything. */
+	const datasetKeyIn = (input: unknown): unknown =>
+		typeof input === 'object' && input !== null && 'dataset' in input
+			? input.dataset
+			: undefined
+
+	/** The dataset an event reports: the one `input` names, when there is one. */
+	const knownDatasetKey = (input: unknown) => {
+		const key = datasetKeyIn(input)
+		return typeof key === 'string' && byKey.has(key) ? key : null
 	}
+
+	/** Its source and the source's name, as resolved at startup for its key. */
+	const sourceFor = (dataset: AnyDataset) =>
+		sourceOf.get(dataset.key) as { name: string; source: AnalyticsSource }
 
 	/** One schema per set of datasets (or views of them without some fields). */
 	const schemaFor = (selected: readonly AnyDataset[]) => {
@@ -1727,7 +1712,6 @@ export function createAnalytics<
 		return resolveIn(parsed.data, await timezoneOf(ctx), now())
 	}
 
-	/** Parse, authorize, and resolve everything that comes from hooks. */
 	const timezoneOf = async (ctx: Ctx) => {
 		const timezone = (await options.timezone?.(ctx)) || 'UTC'
 		if (!isValidTimezone(timezone)) {
@@ -1742,14 +1726,10 @@ export function createAnalytics<
 	const resolveRowScope = async (
 		dataset: AnyDataset,
 		ctx: Ctx
-	): Promise<{
-		expr: Expr<'boolean'> | null
-		node: ExprNode | null
-		key: string | null
-	}> => {
-		if (!options.rowScope) return { expr: null, node: null, key: null }
+	): Promise<{ where: Expr<'boolean'> | null; cacheKey: string | null }> => {
+		if (!options.rowScope) return { where: null, cacheKey: null }
 		const raw: unknown = await options.rowScope(dataset, ctx)
-		if (raw === allRows) return { expr: null, node: null, key: null }
+		if (raw === allRows) return { where: null, cacheKey: null }
 		const where =
 			raw instanceof Expr
 				? raw
@@ -1770,10 +1750,8 @@ export function createAnalytics<
 				? undefined
 				: (raw as { cacheKey?: string | undefined }).cacheKey
 		validateExprColumns(where.node, dataset.from, `rowScope for ${dataset.key}`)
-		if (explicitKey !== undefined) {
-			return { expr: where, node: where.node, key: explicitKey }
-		}
-		const compiled = sourceFor(dataset).dialect.compile({
+		if (explicitKey !== undefined) return { where, cacheKey: explicitKey }
+		const compiled = sourceFor(dataset).source.dialect.compile({
 			from: dataset.from,
 			virtualJoins: [],
 			where: [where.node],
@@ -1784,9 +1762,8 @@ export function createAnalytics<
 			now: EPOCH_NOW
 		})
 		return {
-			expr: where,
-			node: where.node,
-			key: stableJson({ text: compiled.text, values: compiled.values })
+			where,
+			cacheKey: stableJson({ text: compiled.text, values: compiled.values })
 		}
 	}
 
@@ -1849,6 +1826,7 @@ export function createAnalytics<
 		)
 	}
 
+	/** Parse, authorize, and resolve everything that comes from hooks. */
 	const prepare = async (
 		input: unknown,
 		ctx: Ctx,
@@ -1859,7 +1837,7 @@ export function createAnalytics<
 		if (!parsed.success) {
 			throw new AnalyticsError(
 				'invalid_query',
-				`Invalid analytics query: ${z.prettifyError(parsed.error)}${unknownDatasetHint(input)}`,
+				`Invalid analytics query: ${z.prettifyError(parsed.error)}${unknownDatasetHint(datasetKeyIn(input))}`,
 				parsed.error.issues
 			)
 		}
@@ -1929,17 +1907,19 @@ export function createAnalytics<
 			)
 		}
 
-		const [timezone, scope, currencyScope] = await Promise.all([
-			batch ? batch.memo(ctx, 'tz', () => timezoneOf(ctx)) : timezoneOf(ctx),
-			batch
-				? batch.memo(ctx, `scope:${dataset.key}`, () =>
-						resolveRowScope(dataset, ctx)
-					)
-				: resolveRowScope(dataset, ctx),
-			batch
-				? batch.memo(ctx, 'currency', () => resolveCurrencyScope(ctx))
-				: resolveCurrencyScope(ctx)
-		])
+		const [timezone, { where, cacheKey: rowScopeKey }, currencyScope] =
+			await Promise.all([
+				batch ? batch.memo(ctx, 'tz', () => timezoneOf(ctx)) : timezoneOf(ctx),
+				batch
+					? batch.memo(ctx, `scope:${dataset.key}`, () =>
+							resolveRowScope(dataset, ctx)
+						)
+					: resolveRowScope(dataset, ctx),
+				batch
+					? batch.memo(ctx, 'currency', () => resolveCurrencyScope(ctx))
+					: resolveCurrencyScope(ctx)
+			])
+		const rowScope = where?.node ?? null
 		const query = normalizeQuery(dataset, parsedQuery)
 		const moneyLeaves = moneyLeafMeasures(dataset, query.measures)
 		const firstMoneyMeasure =
@@ -1974,17 +1954,8 @@ export function createAnalytics<
 		const at = now()
 		const period = resolveIn(query.period, timezone, at)
 		// The schema refuses compare / compareToPrevious with an all-time period.
-		let previous: ResolvedPeriod | null = null
-		if (query.compare && period) {
-			try {
-				previous = comparisonPeriod(period, query.compare)
-			} catch (error) {
-				if (error instanceof PeriodError) {
-					throw new AnalyticsError('invalid_period', error.message)
-				}
-				throw error
-			}
-		}
+		const previous =
+			query.compare && period ? comparisonPeriod(period, query.compare) : null
 
 		const selectedRollup =
 			useRollups && dataset.rollups && dataset.rollups.length > 0
@@ -1996,7 +1967,7 @@ export function createAnalytics<
 						timezone,
 						tenant,
 						now: at,
-						rowScope: scope.node,
+						rowScope,
 						singleCurrencyFromCtx: currencyScope?.kind === 'single'
 					})
 				: null
@@ -2009,9 +1980,9 @@ export function createAnalytics<
 			timezone,
 			period,
 			previous,
-			rowScope: scope.node,
-			effectiveRowScope: selectedRollup ? selectedRollup.rowScope : scope.node,
-			rowScopeKey: scope.key,
+			rowScope,
+			effectiveRowScope: selectedRollup ? selectedRollup.rowScope : rowScope,
+			rowScopeKey,
 			currencyScope,
 			currencyScopeKey,
 			rollupKey: selectedRollup?.rollup.key ?? null,
@@ -2044,8 +2015,7 @@ export function createAnalytics<
 			rowScopeKey,
 			now
 		} = prepared
-		const source = sourceFor(dataset)
-		const { dialect } = source
+		const { dialect } = sourceFor(dataset).source
 		const executionBatch: object = batch ?? {}
 		const runWithSignal = (
 			statement: SelectStatement,
@@ -2072,13 +2042,7 @@ export function createAnalytics<
 						signal,
 						batch,
 						dialect,
-						lookupCacheTtlMs > 0 && !bypassCache
-							? {
-									store: lookupTtlStore,
-									ttlMs: lookupCacheTtlMs,
-									maxEntries: MAX_LOOKUP_CACHE
-								}
-							: undefined
+						bypassCache ? undefined : lookupCache
 					)
 				: new Map<string, (string | number)[]>()
 		const filters = resolvedFilters(query, resolvedValues)
@@ -2529,32 +2493,8 @@ export function createAnalytics<
 		}
 	}
 
-	/** `. Did you mean "orders"?` for a query naming a dataset that is not there. */
-	const unknownDatasetHint = (input: unknown) => {
-		// With `authorize`, the closest key may be one the caller is not allowed to know of.
-		if (options.authorize || typeof input !== 'object' || input === null) {
-			return ''
-		}
-		const key = 'dataset' in input ? input.dataset : undefined
-		return typeof key === 'string' && !byKey.has(key)
-			? didYouMeanSuffix(key, byKey.keys())
-			: ''
-	}
-
-	const datasetKeyOf = (input: unknown) => {
-		if (typeof input !== 'object' || input === null) return null
-		const key = 'dataset' in input ? input.dataset : undefined
-		return typeof key === 'string' && byKey.has(key) ? key : null
-	}
-
-	const report = (event: AnalyticsQueryEvent<DS[number]['key']>, ctx: Ctx) => {
-		try {
-			// Promise.resolve covers async hooks, which reject instead of throwing.
-			Promise.resolve(options.onQuery?.(event, ctx)).catch(() => {})
-		} catch {
-			// Metrics and logs must never fail the query they describe.
-		}
-	}
+	const report = (event: AnalyticsQueryEvent<DS[number]['key']>, ctx: Ctx) =>
+		quietly(() => options.onQuery?.(event, ctx))
 
 	/** The cached result, or null; a failing or malformed cache entry is a miss. */
 	const cachedResult = async (
@@ -2580,19 +2520,15 @@ export function createAnalytics<
 		}
 	}
 
+	// A cache that cannot store is a slower query, not a failed one.
 	const store = (
 		key: string,
 		result: ShapedResult,
 		entry: CacheEntry<Ctx, DS[number]['key']>
-	) => {
-		try {
-			Promise.resolve(
-				options.cache?.set(key, result as QueryResult<Row, Row>, entry)
-			).catch(() => {})
-		} catch {
-			// A cache that cannot store is a slower query, not a failed one.
-		}
-	}
+	) =>
+		quietly(() =>
+			options.cache?.set(key, result as QueryResult<Row, Row>, entry)
+		)
 
 	const query = async (
 		input: unknown,
@@ -2611,10 +2547,16 @@ export function createAnalytics<
 			queryOptions as { [ON_CACHE_STATUS]?: (cached: boolean) => void }
 		)[ON_CACHE_STATUS]
 		const startedAt = performance.now()
-		const dataset = datasetKeyOf(input)
-		const durationMs = () => Math.round(performance.now() - startedAt)
+		const dataset = knownDatasetKey(input)
 		let cache: AnalyticsQueryEvent['cache']
 		let rollupUsed: string | undefined
+		const heard = (rows: number) => ({
+			dataset,
+			...(metric !== undefined && { metric }),
+			...(rollupUsed !== undefined && { rollup: rollupUsed }),
+			durationMs: Math.round(performance.now() - startedAt),
+			rows
+		})
 		let slot: BatchSlot | undefined
 		const { signal, dispose } = createTimeoutSignal(userSignal, timeoutMs)
 
@@ -2672,24 +2614,19 @@ export function createAnalytics<
 									shared,
 									batch,
 									metric,
-									Boolean(bypassCache)
+									bypassCache
 								)
 								if (key) store(key, fresh, entry)
 								return fresh
 							},
 							signal
 						)
-					: runQuery(
-							prepared,
-							ctx,
-							signal,
-							batch,
-							metric,
-							Boolean(bypassCache)
-						).then((fresh) => {
-							if (key) store(key, fresh, entry)
-							return fresh
-						})
+					: runQuery(prepared, ctx, signal, batch, metric, bypassCache).then(
+							(fresh) => {
+								if (key) store(key, fresh, entry)
+								return fresh
+							}
+						)
 				// Its statements are with the batch by now, or come after its label lookups.
 				slot?.done()
 				result = await running
@@ -2697,11 +2634,7 @@ export function createAnalytics<
 
 			report(
 				{
-					dataset,
-					...(metric !== undefined && { metric }),
-					...(rollupUsed !== undefined && { rollup: rollupUsed }),
-					durationMs: durationMs(),
-					rows: result.rows.length,
+					...heard(result.rows.length),
 					outcome: 'success',
 					...(cache && { cache })
 				},
@@ -2713,16 +2646,7 @@ export function createAnalytics<
 			}
 		} catch (error) {
 			report(
-				{
-					dataset,
-					...(metric !== undefined && { metric }),
-					...(rollupUsed !== undefined && { rollup: rollupUsed }),
-					durationMs: durationMs(),
-					rows: 0,
-					outcome: 'error',
-					...(cache && { cache }),
-					error
-				},
+				{ ...heard(0), outcome: 'error', ...(cache && { cache }), error },
 				ctx
 			)
 			throw error
@@ -2755,7 +2679,7 @@ export function createAnalytics<
 			effectiveRowScope,
 			now
 		} = prepared
-		const { dialect } = sourceFor(dataset)
+		const { dialect } = sourceFor(dataset).source
 		const planContext: PlanContext = {
 			tenant,
 			timezone,
@@ -2847,8 +2771,7 @@ export function createAnalytics<
 				rollupKey,
 				now
 			} = prepared
-			const source = sourceFor(dataset)
-			const sourceName = sourceNameOf.get(dataset.key) ?? 'default'
+			const { name: sourceName, source } = sourceFor(dataset)
 			const { dialect } = source
 			const planContext: PlanContext = {
 				tenant,
@@ -3030,16 +2953,17 @@ export function createAnalytics<
 			}
 
 			const scope = await resolveRowScope(dataset, ctx)
-			const source = sourceFor(dataset)
+			const { dialect } = sourceFor(dataset).source
 			const statement = planLookup(dataset, dimensionKey, tenant, null, now(), {
 				search: listOptions.search,
 				limit,
-				rowScope: scope.node,
+				rowScope: scope.where?.node ?? null,
 				timezone: await timezoneOf(ctx)
 			})
 			const rows = await execute(dataset, statement, signal, tenant, {})
 			return rows.map((row) => ({
-				key: decodeKey(row.key, source.dialect),
+				// Lookups read only non-null keys.
+				key: decodeKey(dimension, row.key, dialect) as string | number,
 				label: String(row.label ?? row.key)
 			}))
 		} finally {
@@ -3334,8 +3258,8 @@ export function createAnalytics<
 			tenant,
 			timezone,
 			period,
-			rowScope: scope.node,
-			rowScopeKey: scope.key,
+			rowScope: scope.where?.node ?? null,
+			rowScopeKey: scope.cacheKey,
 			currencyScope,
 			now: at,
 			columns,
@@ -3375,8 +3299,13 @@ export function createAnalytics<
 		}
 	): Promise<RowsResult<Row>> => {
 		const startedAt = performance.now()
-		const datasetKey = datasetKeyOf(input)
-		const durationMs = () => Math.round(performance.now() - startedAt)
+		const dataset = knownDatasetKey(input)
+		const heard = (rows: number) => ({
+			dataset,
+			kind: 'rows' as const,
+			durationMs: Math.round(performance.now() - startedAt),
+			rows
+		})
 		const { signal, dispose } = createTimeoutSignal(
 			rawOptions?.signal,
 			rawOptions?.timeoutMs
@@ -3406,8 +3335,7 @@ export function createAnalytics<
 				includeTotal,
 				hasMoneyColumn
 			} = prepared
-			const source = sourceFor(dataset)
-			const { dialect } = source
+			const { dialect } = sourceFor(dataset).source
 			const runWithSignal = (
 				statement: SelectStatement,
 				sig: AbortSignal | undefined
@@ -3427,13 +3355,7 @@ export function createAnalytics<
 							signal,
 							undefined,
 							dialect,
-							lookupCacheTtlMs > 0
-								? {
-										store: lookupTtlStore,
-										ttlMs: lookupCacheTtlMs,
-										maxEntries: MAX_LOOKUP_CACHE
-									}
-								: undefined
+							lookupCache
 						)
 					: new Map<string, (string | number)[]>()
 			const planContext: PlanContext = {
@@ -3552,11 +3474,7 @@ export function createAnalytics<
 						label: col.label,
 						sqlType,
 						moneyUnit: col.moneyUnit,
-						currency: uniformCurrency,
-						minorUnits:
-							uniformCurrency !== null
-								? minorUnitsOf(uniformCurrency, options.minorUnits)
-								: null
+						...moneyOf(uniformCurrency, options.minorUnits)
 					}
 				}
 				return { key: colKey, label: col.label, sqlType }
@@ -3566,16 +3484,7 @@ export function createAnalytics<
 				? { from: period.from, to: period.to, timezone }
 				: { all: true, timezone }
 
-			report(
-				{
-					dataset: datasetKey,
-					kind: 'rows',
-					durationMs: durationMs(),
-					rows: outRows.length,
-					outcome: 'success'
-				},
-				ctx
-			)
+			report({ ...heard(outRows.length), outcome: 'success' }, ctx)
 
 			return {
 				period: resultPeriod,
@@ -3587,17 +3496,7 @@ export function createAnalytics<
 				fields
 			}
 		} catch (error) {
-			report(
-				{
-					dataset: datasetKey,
-					kind: 'rows',
-					durationMs: durationMs(),
-					rows: 0,
-					outcome: 'error',
-					error
-				},
-				ctx
-			)
+			report({ ...heard(0), outcome: 'error', error }, ctx)
 			throw error
 		} finally {
 			dispose()
@@ -3706,10 +3605,8 @@ export function createAnalytics<
 		period: periodOf,
 		scope: scopeOf,
 		hasRowScope: options.rowScope !== undefined,
-		rowScope: (async (key: string, ctx: Ctx) => {
-			const resolved = await resolveRowScope(datasetOf(key), ctx)
-			return { where: resolved.expr, cacheKey: resolved.key }
-		}) as Instance['rowScope'],
+		rowScope: ((key: string, ctx: Ctx) =>
+			resolveRowScope(datasetOf(key), ctx)) as Instance['rowScope'],
 		hasCurrency: currencyHook !== undefined,
 		currency: async (ctx: Ctx) => {
 			const resolved = await resolveCurrencyScope(ctx)
@@ -3734,48 +3631,22 @@ async function cacheKey(
 	prepared: Prepared,
 	fingerprint: string
 ): Promise<string> {
-	const {
-		dataset,
-		query,
-		tenant,
-		timezone,
-		period,
-		previous,
-		rowScopeKey,
-		currencyScopeKey
-	} = prepared
-	const days = (target: ResolvedPeriod | null) =>
-		target && [target.from, target.to]
-	const text = stableJson({
-		definition: fingerprint,
-		query,
-		tenant: scopeKey(tenant),
-		timezone,
-		period: days(period),
-		previous: days(previous),
-		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
-		...(currencyScopeKey !== null && { currency: currencyScopeKey })
-	})
-
-	return `measurr:${dataset.key}:${await sha256(text)}`
+	const text = stableJson({ definition: fingerprint, ...identity(prepared) })
+	return `measurr:${prepared.dataset.key}:${await sha256(text)}`
 }
 
-/** Fast synchronous key for in-flight cross-request deduplication (no SHA-256 overhead). */
+/** The key that lets identical queries in flight share one run: no hashing, no definition. */
 function inFlightKey(prepared: Prepared): string {
-	const {
-		dataset,
-		query,
-		tenant,
-		timezone,
-		period,
-		previous,
-		rowScopeKey,
-		currencyScopeKey
-	} = prepared
+	return stableJson({ dataset: prepared.dataset.key, ...identity(prepared) })
+}
+
+/** Everything besides the definition that decides a prepared query's result. */
+function identity(prepared: Prepared) {
+	const { query, tenant, timezone, period, previous } = prepared
+	const { rowScopeKey, currencyScopeKey } = prepared
 	const days = (target: ResolvedPeriod | null) =>
 		target && [target.from, target.to]
-	return stableJson({
-		dataset: dataset.key,
+	return {
 		query,
 		tenant: scopeKey(tenant),
 		timezone,
@@ -3783,7 +3654,19 @@ function inFlightKey(prepared: Prepared): string {
 		previous: days(previous),
 		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
 		...(currencyScopeKey !== null && { currency: currencyScopeKey })
-	})
+	}
+}
+
+/**
+ * Calls a hook that only watches (onQuery, onStatement, cache.set): what it throws or rejects
+ * with is swallowed, so it never fails what it watches.
+ */
+function quietly(hook: () => unknown): void {
+	try {
+		Promise.resolve(hook()).catch(() => {})
+	} catch {
+		// Swallowed, as above.
+	}
 }
 
 /** A tenant scope as JSON: a list is the same scope in any order. */
@@ -3822,14 +3705,24 @@ export async function sha256(text: string): Promise<string> {
 	return hex
 }
 
+/** `value`, or a startup error unless it is an integer of at least `min`. */
+function checkInteger(
+	value: number,
+	min: 0 | 1,
+	name: string,
+	kind = min === 0 ? 'a non-negative integer' : 'a positive integer'
+): number {
+	if (!Number.isInteger(value) || value < min) {
+		throw new Error(`${name} must be ${kind}, not ${value}`)
+	}
+	return value
+}
+
 type Acquire = (signal: AbortSignal | undefined) => Promise<() => void>
 
 /** At most `max` holders at once; the rest wait in order, and leave the queue on abort. */
 function semaphore(max: number): Acquire {
-	if (!Number.isInteger(max) || max < 1)
-		throw new Error(
-			`concurrency must be a whole number of at least 1, not ${max}`
-		)
+	checkInteger(max, 1, 'concurrency', 'a whole number of at least 1')
 	let active = 0
 	// Set preserves insertion order with O(1) FIFO dequeue and O(1) removal on abort.
 	const queue = new Set<() => void>()
@@ -4487,7 +4380,7 @@ async function resolveOpenValues(
 		for (let i = 0; i < found.length; i++) {
 			const row = found[i]
 			if (!row) continue
-			const decoded = decodeKey(row.key, dialect)
+			const decoded = decodeKey(dimension, row.key, dialect) as string | number
 			const exact = String(row.key)
 			let exactList = byExactKey.get(exact)
 			if (!exactList) {
@@ -4525,7 +4418,7 @@ async function resolveOpenValues(
 
 		if (unknown.length > 0) {
 			const valid = (await runLookup(filter.dimension, null)).map((row) => ({
-				key: String(decodeKey(row.key, dialect)),
+				key: String(decodeKey(dimension, row.key, dialect)),
 				label: String(row.label ?? row.key)
 			}))
 			const list = valid
@@ -4543,12 +4436,6 @@ async function resolveOpenValues(
 	}
 
 	return resolved
-}
-
-function decodeKey(value: unknown, dialect: Dialect): string | number {
-	if (typeof value === 'string') return value
-
-	return dialect.decodeNumber(value) ?? String(value)
 }
 
 /**
@@ -4727,82 +4614,61 @@ function verifyMoneyAndBuildFields(input: {
 		const totalsSet = new Set<string>()
 		let totalsMixed = false
 
-		const inspectRowList = (rows: readonly Row[], seen: Set<string>) => {
-			for (let i = 0; i < rows.length; i++) {
-				const row = rows[i]
-				if (!row) continue
-				const minCur = readCur(row, minAlias)
-				const maxCur = readCur(row, maxAlias)
-				if (minCur === null && maxCur === null) continue
-				if (
-					minCur === '' ||
-					maxCur === '' ||
-					minCur === null ||
-					maxCur === null
-				) {
-					const found = [minCur, maxCur].filter(
-						(c): c is string => c !== null && c !== ''
-					)
+		/**
+		 * The one currency an aggregated row of `m` holds, null when it holds none, or the two
+		 * it mixes for the caller to refuse or note. A missing or unexpected one throws.
+		 */
+		const currencyOf = (row: Row): string | [string, string] | null => {
+			const min = readCur(row, minAlias)
+			const max = readCur(row, maxAlias)
+			if (min === null && max === null) return null
+			if (!min || !max) {
+				const found = [min, max].filter((c): c is string => Boolean(c))
+				throw new AnalyticsError(
+					'mixed_currency',
+					`Measure ${m} encountered rows with missing currency`,
+					{ measure: m, currencies: [...new Set(found)] }
+				)
+			}
+			if (min !== max) return [min, max]
+			if (expectedSingle !== null && min !== expectedSingle) {
+				throw new AnalyticsError(
+					'mixed_currency',
+					`Measure ${m} returned currency ${min}, expected ${expectedSingle}`,
+					{ measure: m, currencies: [expectedSingle, min] }
+				)
+			}
+			return min
+		}
+
+		const inspectRows = (rows: readonly Row[], seen: Set<string>) => {
+			for (const row of rows) {
+				const currency = currencyOf(row)
+				if (Array.isArray(currency)) {
 					throw new AnalyticsError(
 						'mixed_currency',
-						`Measure ${m} encountered rows with missing currency`,
-						{ measure: m, currencies: [...new Set(found)] }
+						`Measure ${m} aggregates multiple currencies (${currency[0]}, ${currency[1]})`,
+						{ measure: m, currencies: currency }
 					)
 				}
-				if (minCur !== maxCur) {
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} aggregates multiple currencies (${minCur}, ${maxCur})`,
-						{ measure: m, currencies: [minCur, maxCur] }
-					)
-				}
-				if (expectedSingle !== null && minCur !== expectedSingle) {
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} returned currency ${minCur}, expected ${expectedSingle}`,
-						{ measure: m, currencies: [expectedSingle, minCur] }
-					)
-				}
-				seen.add(minCur)
+				if (currency !== null) seen.add(currency)
 			}
 		}
 
-		inspectRowList(currentRows, currSet)
-		if (previousRows) inspectRowList(previousRows, prevSet)
+		inspectRows(currentRows, currSet)
+		if (previousRows) inspectRows(previousRows, prevSet)
 
 		if (grouped) {
-			const inspectTotals = (tRaw: Row | undefined) => {
-				if (!tRaw) return
-				const tMin = readCur(tRaw, minAlias)
-				const tMax = readCur(tRaw, maxAlias)
-				if (tMin === null && tMax === null) return
-				if (tMin === '' || tMax === '' || tMin === null || tMax === null) {
-					const found = [tMin, tMax].filter(
-						(c): c is string => c !== null && c !== ''
-					)
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} encountered rows with missing currency`,
-						{ measure: m, currencies: [...new Set(found)] }
-					)
-				}
-				if (tMin !== tMax) {
+			// Totals across groups may mix currencies: noted below instead of refused.
+			for (const totals of [currentTotalsRaw, previousTotalsRaw]) {
+				const currency = totals ? currencyOf(totals) : null
+				if (Array.isArray(currency)) {
 					totalsMixed = true
-					totalsSet.add(tMin)
-					totalsSet.add(tMax)
-					return
+					totalsSet.add(currency[0]).add(currency[1])
+				} else if (currency !== null) {
+					totalsSet.add(currency)
 				}
-				if (expectedSingle !== null && tMin !== expectedSingle) {
-					throw new AnalyticsError(
-						'mixed_currency',
-						`Measure ${m} returned currency ${tMin}, expected ${expectedSingle}`,
-						{ measure: m, currencies: [expectedSingle, tMin] }
-					)
-				}
-				totalsSet.add(tMin)
 			}
-			inspectTotals(currentTotalsRaw)
-			inspectTotals(previousTotalsRaw)
 		}
 
 		if (previousRows !== null && currSet.size === 1 && prevSet.size === 1) {
@@ -4892,9 +4758,7 @@ function resultFields(
 ): ResultFields {
 	return {
 		groupBy: query.groupBy.map((key) => {
-			const dimension = dataset.dimensions[key]
-			if (!dimension)
-				throw new Error(`Dataset ${dataset.key} has no dimension ${key}`)
+			const dimension = dimensionOf(dataset, key)
 			const values = closedValues(dimension)
 			return {
 				key,
@@ -4905,9 +4769,7 @@ function resultFields(
 			}
 		}),
 		measures: query.measures.map((key) => {
-			const entry = dataset.measures[key]
-			if (!entry)
-				throw new Error(`Dataset ${dataset.key} has no measure ${key}`)
+			const entry = measureOf(dataset, key)
 			if (entry.result !== 'money') {
 				return { key, label: entry.label, valueType: entry.result }
 			}
@@ -4915,20 +4777,26 @@ function resultFields(
 				'moneyUnit' in entry && entry.moneyUnit !== undefined
 					? entry.moneyUnit
 					: 'major'
-			const currency = measureCurrency?.get(key) ?? null
 			return {
 				key,
 				label: entry.label,
 				valueType: 'money',
 				money: {
 					unit,
-					currency,
-					minorUnits:
-						currency !== null
-							? minorUnitsOf(currency, minorUnitsOverrides)
-							: null
+					...moneyOf(measureCurrency?.get(key) ?? null, minorUnitsOverrides)
 				}
 			}
 		})
+	}
+}
+
+/** A money field's currency and minor units: null when no one currency is known. */
+function moneyOf(
+	currency: string | null,
+	overrides: Readonly<Record<string, number>> | undefined
+) {
+	return {
+		currency,
+		minorUnits: currency !== null ? minorUnitsOf(currency, overrides) : null
 	}
 }
