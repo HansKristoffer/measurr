@@ -1,9 +1,8 @@
 import { describe, expect, test } from 'bun:test'
-import type { Row } from './analytics.js'
-import { postgresDialect } from './dialects/postgres.js'
-import { orders } from './fixtures/orders.js'
-import { createAnalytics } from './index.js'
-import { bucketStarts } from './period.js'
+import type { Ratio } from './dataset.js'
+import type { RegionId, orders } from './fixtures/orders.js'
+import type { IsoDate } from './period.js'
+import type { DatasetQuery, ResultFields, ResultOf } from './query.js'
 import {
 	isKpi,
 	isTimeSeries,
@@ -23,78 +22,114 @@ import {
 	toTimeseries
 } from './shapes.js'
 
-/** Rows for the current or the previous period, grouped or as totals. */
-type Answer = {
-	/** Answers a grouped statement with one more day row than this, so it is truncated. */
-	limit?: number
-	rows?: Row[]
-	totals?: Row
-	previousRows?: Row[]
-	previousTotals?: Row
-}
+type Orders = typeof orders
+type Field = ResultFields['groupBy'][number]
 
-function analyticsAnswering(answer: Answer) {
-	return createAnalytics({
-		datasets: [orders],
-		sources: {
-			main: {
-				dialect: postgresDialect(),
-				execute: async ({ text, values }) => {
-					// The previous period of a period starting 2026-10-01 ends there.
-					const previous = values.at(-1) === '2026-10-01T00:00:00.000Z'
-					const grouped = text.includes('"g_')
-					if (grouped && answer.limit)
-						return Array.from({ length: answer.limit + 1 }, (_, day) => ({
-							g_day: bucketStarts('2026-10-01', '2026-12-31', 'day')[day],
-							m_orders: 1
-						}))
-					if (grouped && text.includes('"__c_curr"')) {
-						const curr = (answer.rows ?? []).map((row) => ({
-							...row,
-							__c_curr: 1,
-							__c_prev: 0
-						}))
-						const prev = (answer.previousRows ?? []).map((row) => {
-							const mapped: Row = { __c_curr: 0, __c_prev: 1 }
-							for (const [k, v] of Object.entries(row)) {
-								mapped[k.startsWith('m_') ? `p_${k.slice(2)}` : k] = v
-							}
-							return mapped
-						})
-						return [...curr, ...prev]
-					}
-					if (grouped)
-						return (previous ? answer.previousRows : answer.rows) ?? []
-					// A statement that does not group counts both periods: `p_` for the previous.
-					if (text.includes('"p_')) {
-						const before = Object.entries(answer.previousTotals ?? {}).map(
-							([alias, value]) => [alias.replace(/^m_/, 'p_'), value]
-						)
-						return [{ ...answer.totals, ...Object.fromEntries(before) }]
-					}
-					return answer.totals ? [answer.totals] : []
-				}
-			}
+/** The orders' dimensions and measures, as a result's `fields` describes them. */
+const dimensionFields = {
+	day: { key: 'day', label: 'Day', kind: 'timeBucket', unit: 'day' },
+	month: { key: 'month', label: 'Month', kind: 'timeBucket', unit: 'month' },
+	status: {
+		key: 'status',
+		label: 'Status',
+		kind: 'enum',
+		values: [
+			{ key: 'OPEN', label: 'Open' },
+			{ key: 'PAID', label: 'Paid' },
+			{ key: 'REFUNDED', label: 'Refunded' }
+		]
+	},
+	tag: { key: 'tag', label: 'Tag', kind: 'manyToMany' },
+	region: { key: 'region', label: 'Region', kind: 'relation' },
+	weekday: { key: 'weekday', label: 'Weekday', kind: 'timePart' },
+	hour: { key: 'hour', label: 'Hour', kind: 'timePart' }
+} satisfies Record<string, Field>
+const measureFields = {
+	orders: { key: 'orders', label: 'Orders', valueType: 'count' },
+	revenue: { key: 'revenue', label: 'Revenue', valueType: 'number' },
+	averageAmount: {
+		key: 'averageAmount',
+		label: 'Average amount',
+		valueType: 'number'
+	},
+	paidShare: { key: 'paidShare', label: 'Paid', valueType: 'ratio' }
+} satisfies Record<string, ResultFields['measures'][number]>
+
+type Result<Q> = ResultOf<Orders, Q>
+
+/**
+ * What `analytics.query(query)` gives over the orders with these rows, typed the same: the
+ * presenters read nothing else, so no engine runs. Periods are local days in UTC.
+ */
+function resultOf<const Q extends DatasetQuery<Orders>>(
+	query: Q,
+	answer: {
+		rows: Result<Q>['rows']
+		totals?: Record<string, number | null>
+		previous?: {
+			rows: Result<Q>['rows']
+			totals?: Record<string, number | null>
+		}
+		truncated?: boolean
+	}
+): Result<Q> {
+	const { previous, ...current } = answer
+	return {
+		period:
+			query.period && 'from' in query.period
+				? { from: query.period.from, to: query.period.to, timezone: 'UTC' }
+				: { all: true, timezone: 'UTC' },
+		notes: [],
+		truncated: false,
+		fields: {
+			groupBy: (query.groupBy ?? []).map(
+				(key) => dimensionFields[key as keyof typeof dimensionFields]
+			),
+			measures: query.measures.map(
+				(key) => measureFields[key as keyof typeof measureFields]
+			)
 		},
-		tenant: () => 't1'
-	})
+		...current,
+		// `compareToPrevious` with `week`: the 7 days before.
+		...(previous && {
+			previous: {
+				period: { from: '2026-09-24', to: '2026-09-30', timezone: 'UTC' },
+				...previous
+			}
+		})
+	} as unknown as Result<Q>
 }
 
 const week = { from: '2026-10-01', to: '2026-10-07' } as const
+const day = (key: IsoDate) => ({ key, label: key })
+const status = (key: 'OPEN' | 'PAID' | 'REFUNDED') => ({
+	key,
+	label: dimensionFields.status.values.find((value) => value.key === key)
+		?.label as string
+})
+const region = (key: string | null, label: string) => ({
+	key: key as RegionId | null,
+	label
+})
+const monday = { key: 1, label: 'Monday' }
+const tuesday = { key: 2, label: 'Tuesday' }
+const nine = { key: 9, label: '09:00' }
+const ten = { key: 10, label: '10:00' }
 
 describe('toKpi', () => {
-	test('the total, with the change against the previous period', async () => {
-		const result = await analyticsAnswering({
-			totals: { m_orders: 12 },
-			previousTotals: { m_orders: 8 }
-		}).query(
+	test('the total, with the change against the previous period', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				period: week,
 				compareToPrevious: true
 			},
-			{}
+			{
+				rows: [{ orders: 12 }],
+				totals: { orders: 12 },
+				previous: { rows: [{ orders: 8 }], totals: { orders: 8 } }
+			}
 		)
 
 		expect(toKpi(result, 'orders')).toEqual({
@@ -105,24 +140,23 @@ describe('toKpi', () => {
 		})
 	})
 
-	test('no change without a previous value to compare with', async () => {
-		const analytics = analyticsAnswering({
-			totals: { m_orders: 3 },
-			previousTotals: { m_orders: 0 }
-		})
-
-		const compared = await analytics.query(
+	test('no change without a previous value to compare with', () => {
+		const compared = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				period: week,
 				compareToPrevious: true
 			},
-			{}
+			{
+				rows: [{ orders: 3 }],
+				totals: { orders: 3 },
+				previous: { rows: [{ orders: 0 }], totals: { orders: 0 } }
+			}
 		)
-		const alone = await analytics.query(
+		const alone = resultOf(
 			{ dataset: 'orders', measures: ['orders'], period: week },
-			{}
+			{ rows: [{ orders: 3 }], totals: { orders: 3 } }
 		)
 
 		expect(toKpi(compared, 'orders').change).toBeNull()
@@ -131,15 +165,8 @@ describe('toKpi', () => {
 })
 
 describe('toTimeseries', () => {
-	test('one series per value, every day of the period filled', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_day: '2026-10-01', g_status: 'PAID', m_orders: 2 },
-				{ g_day: '2026-10-03', g_status: 'PAID', m_orders: 1 },
-				{ g_day: '2026-10-03', g_status: 'OPEN', m_orders: 4 }
-			],
-			totals: { m_orders: 7 }
-		}).query(
+	test('one series per value, every day of the period filled', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
@@ -147,7 +174,14 @@ describe('toTimeseries', () => {
 				period: { from: '2026-10-01', to: '2026-10-03' },
 				limit: 100
 			},
-			{}
+			{
+				rows: [
+					{ day: day('2026-10-01'), status: status('PAID'), orders: 2 },
+					{ day: day('2026-10-03'), status: status('PAID'), orders: 1 },
+					{ day: day('2026-10-03'), status: status('OPEN'), orders: 4 }
+				],
+				totals: { orders: 7 }
+			}
 		)
 
 		expect(
@@ -183,13 +217,8 @@ describe('toTimeseries', () => {
 		})
 	})
 
-	test('the previous period on its own buckets, and a fill for averages', async () => {
-		const result = await analyticsAnswering({
-			rows: [{ g_day: '2026-10-02', m_averageAmount: 50 }],
-			totals: { m_averageAmount: 50 },
-			previousRows: [{ g_day: '2026-09-24', m_averageAmount: 40 }],
-			previousTotals: { m_averageAmount: 40 }
-		}).query(
+	test('the previous period on its own buckets, and a fill for averages', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['averageAmount'],
@@ -197,7 +226,14 @@ describe('toTimeseries', () => {
 				period: week,
 				compareToPrevious: true
 			},
-			{}
+			{
+				rows: [{ day: day('2026-10-02'), averageAmount: 50 }],
+				totals: { averageAmount: 50 },
+				previous: {
+					rows: [{ day: day('2026-09-24'), averageAmount: 40 }],
+					totals: { averageAmount: 40 }
+				}
+			}
 		)
 
 		const [series] = toTimeseries(result, {
@@ -213,21 +249,21 @@ describe('toTimeseries', () => {
 		expect(series?.previous).toHaveLength(7)
 	})
 
-	test('an all-time series has only the buckets it found, in order', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_month: '2026-03-01', m_orders: 2 },
-				{ g_month: '2026-01-01', m_orders: 1 }
-			],
-			totals: { m_orders: 3 }
-		}).query(
+	test('an all-time series has only the buckets it found, in order', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				groupBy: ['month'],
 				period: { all: true }
 			},
-			{}
+			{
+				rows: [
+					{ month: day('2026-03-01'), orders: 2 },
+					{ month: day('2026-01-01'), orders: 1 }
+				],
+				totals: { orders: 3 }
+			}
 		)
 
 		expect(
@@ -290,32 +326,9 @@ describe('the bucket unit', () => {
 	})
 })
 
-describe('bucketStarts', () => {
-	test('weeks start on Monday and months on the first', () => {
-		expect(bucketStarts('2026-10-01', '2026-10-14', 'week')).toEqual([
-			'2026-09-28',
-			'2026-10-05',
-			'2026-10-12'
-		])
-		expect(bucketStarts('2026-11-15', '2027-01-02', 'month')).toEqual([
-			'2026-11-01',
-			'2026-12-01',
-			'2027-01-01'
-		])
-	})
-})
-
 describe('toDistribution', () => {
-	test('shares of the total, with each segment’s previous value', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_tag: 't1', g_tag__label: 'Complaint', m_orders: 6 },
-				{ g_tag: 't2', g_tag__label: 'Praise', m_orders: 4 }
-			],
-			totals: { m_orders: 8 },
-			previousRows: [{ g_tag: 't1', g_tag__label: 'Complaint', m_orders: 3 }],
-			previousTotals: { m_orders: 3 }
-		}).query(
+	test('shares of the total, with each segment’s previous value', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
@@ -323,7 +336,17 @@ describe('toDistribution', () => {
 				period: week,
 				compareToPrevious: true
 			},
-			{}
+			{
+				rows: [
+					{ tag: { key: 't1', label: 'Complaint' }, orders: 6 },
+					{ tag: { key: 't2', label: 'Praise' }, orders: 4 }
+				],
+				totals: { orders: 8 },
+				previous: {
+					rows: [{ tag: { key: 't1', label: 'Complaint' }, orders: 3 }],
+					totals: { orders: 3 }
+				}
+			}
 		)
 
 		expect(toDistribution(result, { by: 'tag', measure: 'orders' })).toEqual({
@@ -340,17 +363,17 @@ describe('toDistribution', () => {
 })
 
 describe('toPivot', () => {
-	test('a grid with numeric keys sorted and missing cells filled', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_weekday: 2, g_hour: 9, m_orders: 5 },
-				{ g_weekday: 1, g_hour: 14, m_orders: 3 },
-				{ g_weekday: 1, g_hour: 9, m_orders: 1 }
-			],
-			totals: { m_orders: 9 }
-		}).query(
+	test('a grid with numeric keys sorted and missing cells filled', () => {
+		const result = resultOf(
 			{ dataset: 'orders', measures: ['orders'], groupBy: ['weekday', 'hour'] },
-			{}
+			{
+				rows: [
+					{ weekday: tuesday, hour: nine, orders: 5 },
+					{ weekday: monday, hour: { key: 14, label: '14:00' }, orders: 3 },
+					{ weekday: monday, hour: nine, orders: 1 }
+				],
+				totals: { orders: 9 }
+			}
 		)
 
 		expect(
@@ -376,25 +399,20 @@ describe('toPivot', () => {
 })
 
 describe('toLeaderboard', () => {
-	test('ranks the rows in query order with every asked measure', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{
-					g_region: 'r1',
-					g_region__label: 'North',
-					m_orders: 9,
-					m_revenue: 900
-				},
-				{ g_region: null, g_region__label: null, m_orders: 2, m_revenue: null }
-			],
-			totals: { m_orders: 11, m_revenue: 900 }
-		}).query(
+	test('ranks the rows in query order with every asked measure', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders', 'revenue'],
 				groupBy: ['region']
 			},
-			{}
+			{
+				rows: [
+					{ region: region('r1', 'North'), orders: 9, revenue: 900 },
+					{ region: region(null, 'No region'), orders: 2, revenue: null }
+				],
+				totals: { orders: 11, revenue: 900 }
+			}
 		)
 
 		expect(
@@ -418,10 +436,11 @@ describe('toLeaderboard', () => {
 	})
 })
 
-test('a dimension the query did not group by is an error', async () => {
-	const result = await analyticsAnswering({
-		rows: [{ g_status: 'PAID', m_orders: 1 }]
-	}).query({ dataset: 'orders', measures: ['orders'], groupBy: ['status'] }, {})
+test('a dimension the query did not group by is an error', () => {
+	const result = resultOf(
+		{ dataset: 'orders', measures: ['orders'], groupBy: ['status'] },
+		{ rows: [{ status: status('PAID'), orders: 1 }], totals: { orders: 1 } }
+	)
 
 	expect(() =>
 		toDistribution(result, { by: 'region' as never, measure: 'orders' })
@@ -429,16 +448,15 @@ test('a dimension the query did not group by is an error', async () => {
 })
 
 describe('presentation', () => {
-	test('a KPI is 0 when missing, and a share is a percentage', async () => {
-		const result = await analyticsAnswering({
-			totals: { m_paidShare: 0.25, m_averageAmount: null }
-		}).query(
+	test('a KPI is 0 when missing, and a share is a percentage', () => {
+		const totals = { paidShare: 0.25 as Ratio, averageAmount: null }
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['paidShare', 'averageAmount'],
 				period: week
 			},
-			{}
+			{ rows: [totals], totals }
 		)
 
 		expect(
@@ -450,14 +468,8 @@ describe('presentation', () => {
 		expect(isTimeSeries(average)).toBe(false)
 	})
 
-	test('a series has wire keys, labels, dates and 0 for empty buckets', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_day: '2026-10-01', g_status: 'PAID', m_orders: 2 },
-				{ g_day: '2026-10-02', g_status: 'OPEN', m_orders: 1 }
-			],
-			totals: { m_orders: 3 }
-		}).query(
+	test('a series has wire keys, labels, dates and 0 for empty buckets', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
@@ -465,7 +477,13 @@ describe('presentation', () => {
 				period: { from: '2026-10-01', to: '2026-10-02' },
 				limit: 100
 			},
-			{}
+			{
+				rows: [
+					{ day: day('2026-10-01'), status: status('PAID'), orders: 2 },
+					{ day: day('2026-10-02'), status: status('OPEN'), orders: 1 }
+				],
+				totals: { orders: 3 }
+			}
 		)
 
 		expect(
@@ -519,23 +537,23 @@ describe('presentation', () => {
 		})
 	})
 
-	test('segments add up to their own total, in the given order', async () => {
+	test('segments add up to their own total, in the given order', () => {
 		// Many-to-many: 7 orders, but tags count 6 + 4 + 2.
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_tag: 't1', g_tag__label: 'Complaint', m_orders: 6 },
-				{ g_tag: null, g_tag__label: null, m_orders: 2 },
-				{ g_tag: 't2', g_tag__label: 'Praise', m_orders: 4 }
-			],
-			totals: { m_orders: 7 }
-		}).query(
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				groupBy: ['tag'],
 				period: week
 			},
-			{}
+			{
+				rows: [
+					{ tag: { key: 't1', label: 'Complaint' }, orders: 6 },
+					{ tag: { key: null, label: 'None' }, orders: 2 },
+					{ tag: { key: 't2', label: 'Praise' }, orders: 4 }
+				],
+				totals: { orders: 7 }
+			}
 		)
 
 		expect(
@@ -564,48 +582,38 @@ describe('presentation', () => {
 		})
 	})
 
-	test('leaderboard rows carry string ids and meta from every measure', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{
-					g_region: 'r1',
-					g_region__label: 'North',
-					m_orders: 9,
-					m_revenue: 900
-				},
-				{
-					g_region: null,
-					g_region__label: null,
-					m_orders: null,
-					m_revenue: null
-				}
-			],
-			totals: { m_orders: 9, m_revenue: 900 }
-		}).query(
+	test('leaderboard rows carry string ids and meta from every measure', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders', 'revenue'],
 				groupBy: ['region']
 			},
-			{}
+			{
+				rows: [
+					{ region: region('r1', 'North'), orders: 9, revenue: 900 },
+					{ region: region(null, 'No region'), orders: 0, revenue: null }
+				],
+				totals: { orders: 9, revenue: 900 }
+			}
 		)
 
 		expect(
 			presentLeaderboard(result, {
 				by: 'region',
-				measure: 'orders',
-				meta: (values) => ({ revenue: values.revenue ?? null })
+				measure: 'revenue',
+				meta: (values) => ({ orders: values.orders ?? null })
 			})
 		).toEqual({
 			kind: 'leaderboard',
 			items: [
-				{ rank: 1, id: 'r1', label: 'North', value: 9, meta: { revenue: 900 } },
+				{ rank: 1, id: 'r1', label: 'North', value: 900, meta: { orders: 9 } },
 				{
 					rank: 2,
 					id: 'null',
 					label: 'No region',
 					value: 0,
-					meta: { revenue: null }
+					meta: { orders: 0 }
 				}
 			]
 		})
@@ -613,15 +621,15 @@ describe('presentation', () => {
 })
 
 describe('zero-filled and truncated outputs', () => {
-	test('an ungrouped series exists for a period without rows', async () => {
-		const result = await analyticsAnswering({ rows: [] }).query(
+	test('an ungrouped series exists for a period without rows', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				groupBy: ['day'],
 				period: week
 			},
-			{}
+			{ rows: [], totals: { orders: 0 } }
 		)
 
 		const output = presentTimeseries(result, {
@@ -635,11 +643,8 @@ describe('zero-filled and truncated outputs', () => {
 		])
 	})
 
-	test('seriesKeys and segmentKeys add zero lanes for keys without rows', async () => {
-		const result = await analyticsAnswering({
-			rows: [{ g_day: '2026-10-01', g_status: 'PAID', m_orders: 2 }],
-			totals: { m_orders: 2 }
-		}).query(
+	test('seriesKeys and segmentKeys add zero lanes for keys without rows', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
@@ -647,7 +652,10 @@ describe('zero-filled and truncated outputs', () => {
 				period: { from: '2026-10-01', to: '2026-10-02' },
 				limit: 100
 			},
-			{}
+			{
+				rows: [{ day: day('2026-10-01'), status: status('PAID'), orders: 2 }],
+				totals: { orders: 2 }
+			}
 		)
 
 		const all = presentTimeseries(result, {
@@ -686,10 +694,10 @@ describe('zero-filled and truncated outputs', () => {
 		])
 	})
 
-	test("'all' needs a closed dimension", async () => {
-		const result = await analyticsAnswering({ rows: [] }).query(
+	test("'all' needs a closed dimension", () => {
+		const result = resultOf(
 			{ dataset: 'orders', measures: ['orders'], groupBy: ['region'] },
-			{}
+			{ rows: [], totals: { orders: 0 } }
 		)
 
 		expect(() =>
@@ -702,18 +710,25 @@ describe('zero-filled and truncated outputs', () => {
 		).toThrow('closed values of region')
 	})
 
-	test('a truncated result says so in its output', async () => {
-		const result = await analyticsAnswering({ limit: 20 }).query(
+	test('a truncated result says so in its output', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				groupBy: ['day'],
 				period: { from: '2026-10-01', to: '2026-12-31' }
 			},
-			{}
+			{
+				// The first 20 days: the default limit.
+				rows: Array.from({ length: 20 }, (_, index) => ({
+					day: day(`2026-10-${String(index + 1).padStart(2, '0')}` as IsoDate),
+					orders: 1
+				})),
+				totals: { orders: 92 },
+				truncated: true
+			}
 		)
 
-		expect(result.truncated).toBe(true)
 		expect(
 			presentTimeseries(result, { bucket: 'day', measure: 'orders' }).truncated
 		).toBe(true)
@@ -725,20 +740,20 @@ describe('zero-filled and truncated outputs', () => {
 		).toBe(true)
 	})
 
-	test('the presenters draw a result without totals', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_status: 'PAID', m_orders: 2, m_revenue: 50 },
-				{ g_status: 'OPEN', m_orders: 1, m_revenue: 10 }
-			]
-		}).query(
+	test('the presenters draw a result without totals', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders', 'revenue'],
 				groupBy: ['status'],
 				totals: false
 			},
-			{}
+			{
+				rows: [
+					{ status: status('PAID'), orders: 2, revenue: 50 },
+					{ status: status('OPEN'), orders: 1, revenue: 10 }
+				]
+			}
 		)
 
 		expect(
@@ -764,27 +779,26 @@ describe('zero-filled and truncated outputs', () => {
 })
 
 describe('pivot and table presenters', () => {
-	const grid = () =>
-		analyticsAnswering({
+	const grid = resultOf(
+		{
+			dataset: 'orders',
+			measures: ['orders', 'revenue'],
+			groupBy: ['weekday', 'hour'],
+			period: week
+		},
+		{
 			rows: [
-				{ g_weekday: 1, g_hour: 9, m_orders: 2, m_revenue: 20 },
-				{ g_weekday: 2, g_hour: 10, m_orders: 3, m_revenue: 30 },
-				{ g_weekday: 1, g_hour: 10, m_orders: 1, m_revenue: 5 }
+				{ weekday: monday, hour: nine, orders: 2, revenue: 20 },
+				{ weekday: tuesday, hour: ten, orders: 3, revenue: 30 },
+				{ weekday: monday, hour: ten, orders: 1, revenue: 5 }
 			],
-			totals: { m_orders: 6, m_revenue: 55 }
-		}).query(
-			{
-				dataset: 'orders',
-				measures: ['orders', 'revenue'],
-				groupBy: ['weekday', 'hour'],
-				period: week
-			},
-			{}
-		)
+			totals: { orders: 6, revenue: 55 }
+		}
+	)
 
-	test('presentPivot draws a grid by label, with sums when asked', async () => {
+	test('presentPivot draws a grid by label, with sums when asked', () => {
 		expect(
-			presentPivot(await grid(), {
+			presentPivot(grid, {
 				rows: 'weekday',
 				columns: 'hour',
 				measure: 'orders',
@@ -804,8 +818,8 @@ describe('pivot and table presenters', () => {
 		})
 	})
 
-	test('presentTable has a column per grouped dimension and measure', async () => {
-		const table = presentTable(await grid(), {
+	test('presentTable has a column per grouped dimension and measure', () => {
+		const table = presentTable(grid, {
 			columns: ['weekday', 'orders'],
 			labels: { orders: 'Count' }
 		})
@@ -822,9 +836,12 @@ describe('pivot and table presenters', () => {
 				{ weekday: 1, orders: 1 }
 			]
 		})
-		expect(
-			presentTable(await grid()).columns.map((column) => column.key)
-		).toEqual(['weekday', 'hour', 'orders', 'revenue'])
+		expect(presentTable(grid).columns.map((column) => column.key)).toEqual([
+			'weekday',
+			'hour',
+			'orders',
+			'revenue'
+		])
 	})
 })
 
@@ -864,23 +881,23 @@ test('renderOutput dispatches narrowed outputs and falls back safely', () => {
 })
 
 describe('Top-N + Other rollup and extended time buckets', () => {
-	test('presentDistribution folds tail segments into Other when exceeding maxSegments', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{ g_region: 'r1', g_region__label: 'North', m_orders: 50 },
-				{ g_region: 'r2', g_region__label: 'South', m_orders: 30 },
-				{ g_region: 'r3', g_region__label: 'East', m_orders: 15 },
-				{ g_region: 'r4', g_region__label: 'West', m_orders: 5 }
-			],
-			totals: { m_orders: 100 }
-		}).query(
+	test('presentDistribution folds tail segments into Other when exceeding maxSegments', () => {
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				groupBy: ['region'],
 				period: week
 			},
-			{}
+			{
+				rows: [
+					{ region: region('r1', 'North'), orders: 50 },
+					{ region: region('r2', 'South'), orders: 30 },
+					{ region: region('r3', 'East'), orders: 15 },
+					{ region: region('r4', 'West'), orders: 5 }
+				],
+				totals: { orders: 100 }
+			}
 		)
 
 		const dist = presentDistribution(result, {
@@ -901,67 +918,34 @@ describe('Top-N + Other rollup and extended time buckets', () => {
 		})
 	})
 
-	test('presentTimeseries folds tail series bucket-by-bucket into Other while keeping pinned seriesKeys', async () => {
-		const result = await analyticsAnswering({
-			rows: [
-				{
-					g_day: '2026-10-05',
-					g_region: 'r1',
-					g_region__label: 'North',
-					m_orders: 10
-				},
-				{
-					g_day: '2026-10-06',
-					g_region: 'r1',
-					g_region__label: 'North',
-					m_orders: 10
-				},
-				{
-					g_day: '2026-10-05',
-					g_region: 'r2',
-					g_region__label: 'South',
-					m_orders: 5
-				},
-				{
-					g_day: '2026-10-06',
-					g_region: 'r2',
-					g_region__label: 'South',
-					m_orders: 4
-				},
-				{
-					g_day: '2026-10-05',
-					g_region: 'r3',
-					g_region__label: 'East',
-					m_orders: 2
-				},
-				{
-					g_day: '2026-10-06',
-					g_region: 'r3',
-					g_region__label: 'East',
-					m_orders: 1
-				},
-				{
-					g_day: '2026-10-05',
-					g_region: 'r4',
-					g_region__label: 'West',
-					m_orders: 1
-				},
-				{
-					g_day: '2026-10-06',
-					g_region: 'r4',
-					g_region__label: 'West',
-					m_orders: 1
-				}
-			],
-			totals: { m_orders: 34 }
-		}).query(
+	test('presentTimeseries folds tail series bucket-by-bucket into Other while keeping pinned seriesKeys', () => {
+		const regions = [
+			region('r1', 'North'),
+			region('r2', 'South'),
+			region('r3', 'East'),
+			region('r4', 'West')
+		] as const
+		const perDay = [
+			[10, 5, 2, 1],
+			[10, 4, 1, 1]
+		]
+		const result = resultOf(
 			{
 				dataset: 'orders',
 				measures: ['orders'],
 				groupBy: ['day', 'region'],
 				period: { from: '2026-10-05', to: '2026-10-06' }
 			},
-			{}
+			{
+				rows: regions.flatMap((entry, index) =>
+					(['2026-10-05', '2026-10-06'] as const).map((bucket, dayIndex) => ({
+						day: day(bucket),
+						region: entry,
+						orders: perDay[dayIndex]?.[index] ?? 0
+					}))
+				),
+				totals: { orders: 34 }
+			}
 		)
 
 		// Pin 'r4' (lowest total) + keep top 1 remaining ('r1'), folding r2 + r3 into 'other'.
