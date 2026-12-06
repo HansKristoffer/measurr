@@ -451,7 +451,9 @@ describe.skipIf(!url)('bigquery partitions', () => {
 				},
 				tenantA
 			)
-			expect(statement?.text).toContain('`statuses`.`reportedOn` >= @p4')
+			expect(statement?.text).toContain(
+				'`partitioned_statuses`.`reportedOn` >= @p4'
+			)
 			const period = await warehouse.query(
 				{
 					dataset: 'partitioned',

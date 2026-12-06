@@ -111,7 +111,10 @@ type Engine = {
 	enabled: boolean
 	/** Runs correlated subqueries: `exists` measures and many-to-many filters. */
 	correlated: boolean
-	/** Too slow for the whole grid (the BigQuery emulator): runs every other case of it. */
+	/**
+	 * Runs every third case of each grid: the BigQuery emulator takes a second a query, and its
+	 * catalog panics after a few hundred (each result is a table).
+	 */
 	lean?: true
 	/**
 	 * Sorts NULL keys where Postgres and memory do not (see DIVERGENCES), so its rows are
@@ -687,9 +690,9 @@ for (const engine of ENGINES) {
 		}, SLOW)
 		afterAll(() => close())
 
-		/** All of `cases`, or every other one on a lean engine. */
+		/** All of `cases`, or every third on a lean engine. */
 		const grid = <T>(cases: readonly T[]) =>
-			engine.lean ? cases.filter((_, index) => index % 2 === 0) : cases
+			engine.lean ? cases.filter((_, index) => index % 3 === 0) : cases
 
 		for (const timezone of grid([
 			'Pacific/Auckland',
@@ -725,7 +728,7 @@ for (const engine of ENGINES) {
 		test(
 			'orders: every kind of filter',
 			async () => {
-				for (const filter of ORDER_FILTERS) {
+				for (const filter of grid(ORDER_FILTERS)) {
 					for (const groupBy of grid([[], ['tag'], ['status']])) {
 						const result = await same(
 							{
@@ -751,7 +754,7 @@ for (const engine of ENGINES) {
 		test(
 			'orders: periods, time fields, comparisons, grouping sets, sorting and limits',
 			async () => {
-				for (const query of ORDER_VARIANTS)
+				for (const query of grid(ORDER_VARIANTS))
 					await same(query, 'America/New_York')
 			},
 			SLOW
@@ -829,7 +832,7 @@ for (const engine of ENGINES) {
 		test(
 			'tenant lists, an empty list and every tenant',
 			async () => {
-				for (const ctx of TENANTS) {
+				for (const ctx of grid(TENANTS)) {
 					for (const query of TENANT_QUERIES) await same(query, 'UTC', ctx)
 				}
 			},
@@ -855,7 +858,7 @@ for (const engine of ENGINES) {
 						}
 					}
 				}
-				for (const filter of SPRAY_FILTERS) {
+				for (const filter of grid(SPRAY_FILTERS)) {
 					await same({
 						dataset: 'sprays',
 						measures: ['sprays', 'medianBattery'],
@@ -871,8 +874,8 @@ for (const engine of ENGINES) {
 		test(
 			'ledger: rollups and currency checks, tenant by tenant',
 			async () => {
-				for (const tenantId of LEDGER_TENANTS) {
-					for (const query of LEDGER_QUERIES) {
+				for (const tenantId of grid(LEDGER_TENANTS)) {
+					for (const query of grid(LEDGER_QUERIES)) {
 						await same(query, 'UTC', { tenantId })
 					}
 				}
@@ -901,7 +904,7 @@ for (const engine of ENGINES) {
 		test(
 			'ledger: a rollup counts what its raw rows count',
 			async () => {
-				for (const tenant of ['t1', 't3']) {
+				for (const tenant of grid(['t1', 't3'])) {
 					const parity = await assertRollupParity({
 						dataset: ledgerOn(engine),
 						source,
@@ -924,8 +927,13 @@ for (const engine of ENGINES) {
 				const ctx = { tenantId: 't1' }
 				const period = { from: '2025-01-01', to: '2025-02-28' } as const
 				// t3 has an entry without a status: its empty group must drill to that entry.
-				for (const tenantId of ['t1', 't3']) {
-					for (const groupBy of ['status', 'region', 'day', 'hour'] as const) {
+				for (const tenantId of grid(['t3', 't1'])) {
+					for (const groupBy of grid([
+						'status',
+						'region',
+						'day',
+						'hour'
+					] as const)) {
 						const cells = await onEngine.query(
 							{
 								dataset: 'ledger',
@@ -971,8 +979,8 @@ for (const engine of ENGINES) {
 					{ cell: { status: null } },
 					{ measure: 'paidShare', columns: ['id'] }
 				] as const
-				for (const tenantId of ['t1', 't3']) {
-					for (const request of requests) {
+				for (const tenantId of grid(['t3', 't1'])) {
+					for (const request of grid(requests)) {
 						const run = (analytics: EngineAnalytics) =>
 							outcome(() =>
 								analytics.rows({ dataset: 'ledger', period }, { tenantId }, {
@@ -997,7 +1005,7 @@ for (const engine of ENGINES) {
 
 		describe('a batch counts what each query counts alone', () => {
 			const kind = engine.name.split(' ')[0] as BatchEngine
-			for (const batch of BATCHES) {
+			for (const batch of grid(BATCHES)) {
 				test.skipIf(Boolean(batch.correlated) && !engine.correlated)(
 					batch.name,
 					async () => {
@@ -1037,26 +1045,31 @@ for (const engine of ENGINES) {
 			'the datasets pass the contract kit',
 			async () => {
 				const contract = { source, tenant: 'A', now: () => NOW }
+				// A lean engine checks the sprays alone, as each dataset runs dozens of queries.
 				const report = await assertDatasetContract({
 					...contract,
-					dataset: engine.correlated ? orders : portableOrders,
+					dataset: engine.lean
+						? sprays
+						: engine.correlated
+							? orders
+							: portableOrders,
 					timezone: 'Pacific/Auckland'
 				})
 				expect(report.checks.length).toBeGreaterThan(20)
-				await assertDatasetContract({
-					...contract,
-					dataset: orderBook,
-					period: { all: true }
-				})
-				await assertDatasetContract({ ...contract, dataset: sales })
-				await assertDatasetContract({ ...contract, dataset: sprays })
-				await assertDatasetContract({
-					...contract,
-					dataset: ledgerOn(engine),
-					tenant: 't1',
-					currency: mixedCurrency,
-					period: { from: '2025-01-01', to: '2025-02-28' }
-				})
+				const more = [
+					{ dataset: sprays },
+					{ dataset: orderBook, period: { all: true } },
+					{ dataset: sales },
+					{
+						dataset: ledgerOn(engine),
+						tenant: 't1',
+						currency: mixedCurrency,
+						period: { from: '2025-01-01', to: '2025-02-28' }
+					}
+				] as const
+				for (const options of engine.lean ? [] : more) {
+					await assertDatasetContract({ ...contract, ...options })
+				}
 				const global = await assertDatasetContract({
 					...contract,
 					dataset: maintenance,
