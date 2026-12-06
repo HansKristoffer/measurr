@@ -1402,13 +1402,14 @@ export function rowSource(
 		return state
 	}
 
-	const isBatchEntryInvalidated = (
-		meta: CacheMeta,
-		createdSeq: number
-	): boolean => {
+	/** Whether an invalidation after `seq` matched `meta`; true when the history no longer says. */
+	const invalidatedSince = (meta: CacheMeta, seq: number): boolean => {
+		if (seq === mutationSeq) return false
+		const oldest = invalidationHistory[0]
+		if (!oldest || oldest.seq > seq + 1) return true
 		for (let i = invalidationHistory.length - 1; i >= 0; i--) {
-			const event = invalidationHistory[i]
-			if (!event || event.seq <= createdSeq) break
+			const event = invalidationHistory[i] as InvalidationEvent
+			if (event.seq <= seq) break
 			if (event.matches(meta)) return true
 		}
 		return false
@@ -1443,6 +1444,22 @@ export function rowSource(
 		)
 		return resolved
 	}
+
+	/** The client of one load, resolved on first use and then reused. */
+	const memoClient = (exec: LoadExecution) => {
+		let client: unknown
+		let loaded = false
+		return async (signal: AbortSignal | undefined): Promise<unknown> => {
+			if (!loaded) {
+				client = await resolveClient(exec, signal)
+				loaded = true
+			}
+			return client
+		}
+	}
+	/** A cache selector needs the client, which then resolves before any cache read. */
+	const cacheNeedsClient =
+		options.cache !== undefined && !isActionCache(options.cache)
 
 	const resolveExternalCache = (
 		client: unknown,
@@ -1516,6 +1533,40 @@ export function rowSource(
 		})
 	}
 
+	/**
+	 * Keeps a fresh load for its batch and, for `ttl`, across requests: not when an
+	 * invalidation matched it while it ran, since `seq` (when it started).
+	 */
+	const storeLoad = (
+		batchState: BatchState,
+		cacheKey: string,
+		meta: CacheMeta,
+		value: unknown,
+		loadedColumns: ReadonlySet<string> | null,
+		seq: number,
+		ttl: number | undefined,
+		cache: ActionCacheLike | undefined
+	): void => {
+		batchState.entries.set(cacheKey, {
+			...meta,
+			value,
+			createdSeq: seq,
+			loadedColumns
+		})
+		if (ttl === 0 || invalidatedSince(meta, seq)) return
+		if (cache) {
+			const extKey = `measurr:rows:${cacheKey}`
+			writeExternalCache(cache, extKey, value, ttl, meta, loadedColumns)
+		} else if (ttl !== undefined && ttl > 0) {
+			writeInternalCache(cacheKey, {
+				...meta,
+				value,
+				expiresAt: now() + ttl,
+				loadedColumns
+			})
+		}
+	}
+
 	const effectiveTtl = (override: number | undefined): number | undefined =>
 		override !== undefined ? override : defaultTtlMs
 
@@ -1561,29 +1612,16 @@ export function rowSource(
 
 		// 1. Per-batch cache (always consulted, even during a bypassCache refresh).
 		const fromBatch = batchState.entries.get(cacheKey)
-		if (
-			fromBatch &&
-			!isBatchEntryInvalidated(fromBatch, fromBatch.createdSeq)
-		) {
+		if (fromBatch && !invalidatedSince(fromBatch, fromBatch.createdSeq)) {
 			recordDeps(parentDeps, name, fromBatch.resourceDeps)
 			return fromBatch.value
 		}
 
 		const ttl = effectiveTtl(config.ttlMs)
-		const needsClientForCache =
-			options.cache !== undefined && !isActionCache(options.cache)
-		let resolvedClient: unknown
-		let clientLoaded = false
-		const getClient = async (sig: AbortSignal | undefined) => {
-			if (!clientLoaded) {
-				resolvedClient = await resolveClient(exec, sig)
-				clientLoaded = true
-			}
-			return resolvedClient
-		}
+		const getClient = memoClient(exec)
 
 		// 2. Cross-request TTL / external ActionCache (skipped when bypassCache is true).
-		const extCache = needsClientForCache
+		const extCache = cacheNeedsClient
 			? resolveExternalCache(await getClient(signal), exec.tenant)
 			: resolveExternalCache(undefined, exec.tenant)
 
@@ -1633,6 +1671,7 @@ export function rowSource(
 			flightKey,
 			async (sharedSignal) => {
 				inFlightDeps.set(flightKey, childDeps)
+				const seq = mutationSeq
 				try {
 					const client = await getClient(sharedSignal)
 					const nextStack = [...stack, cycleId]
@@ -1652,32 +1691,21 @@ export function rowSource(
 					}
 					const raw = await config.load(ctx, params)
 					const unwrapped = unwrapValue(raw)
-					const meta: CacheMeta = {
-						kind: 'resource',
-						name,
-						tenantKey: tKey,
-						resourceDeps: childDeps
-					}
-					batchState.entries.set(cacheKey, {
-						...meta,
-						value: unwrapped,
-						createdSeq: mutationSeq,
-						loadedColumns: null
-					})
-					if (ttl !== 0) {
-						const writeExt =
-							extCache ?? resolveExternalCache(client, exec.tenant)
-						if (writeExt) {
-							writeExternalCache(writeExt, extKey, unwrapped, ttl, meta, null)
-						} else if (ttl !== undefined && ttl > 0) {
-							writeInternalCache(cacheKey, {
-								...meta,
-								value: unwrapped,
-								expiresAt: now() + ttl,
-								loadedColumns: null
-							})
-						}
-					}
+					storeLoad(
+						batchState,
+						cacheKey,
+						{
+							kind: 'resource',
+							name,
+							tenantKey: tKey,
+							resourceDeps: childDeps
+						},
+						unwrapped,
+						null,
+						seq,
+						ttl,
+						extCache ?? resolveExternalCache(client, exec.tenant)
+					)
 					return unwrapped
 				} finally {
 					inFlightDeps.delete(flightKey)
@@ -1735,7 +1763,7 @@ export function rowSource(
 				const entry = batchList[i]
 				if (
 					entry &&
-					!isBatchEntryInvalidated(entry, entry.createdSeq) &&
+					!invalidatedSince(entry, entry.createdSeq) &&
 					intervalCovers(entry, interval)
 				) {
 					return entry
@@ -1924,6 +1952,7 @@ export function rowSource(
 				const start = async (
 					sharedSignal: AbortSignal | undefined
 				): Promise<readonly Row[]> => {
+					const seq = mutationSeq
 					const exec: LoadExecution = {
 						signal: sharedSignal,
 						tenant: bucket.tenant,
@@ -1953,7 +1982,7 @@ export function rowSource(
 					let storeInTtl = false
 					let expiresAt = Number.POSITIVE_INFINITY
 					let extKey: string | undefined
-					if (ttl !== 0) {
+					if (ttl !== 0 && !invalidatedSince(meta, seq)) {
 						if (extCache) {
 							extKey = `measurr:rows:${rangeBucketKey}:${mergedRangeId}`
 							writeExternalCache(extCache, extKey, rows, ttl, meta, null)
@@ -1970,7 +1999,7 @@ export function rowSource(
 							...group.interval,
 							rows,
 							expiresAt,
-							createdSeq: mutationSeq,
+							createdSeq: seq,
 							externalCache: extKey ? extCache : undefined,
 							externalKey: extKey
 						},
@@ -2145,7 +2174,7 @@ export function rowSource(
 		// 1. Per-batch cache (exact key, then unfiltered superset if available).
 		const tryBatch = (key: string): readonly Row[] | undefined => {
 			const entry = batchState.entries.get(key)
-			if (!entry || isBatchEntryInvalidated(entry, entry.createdSeq)) {
+			if (!entry || invalidatedSince(entry, entry.createdSeq)) {
 				return undefined
 			}
 			const rows = entry.value as readonly Row[]
@@ -2158,20 +2187,10 @@ export function rowSource(
 			(unfilteredKey ? tryBatch(unfilteredKey) : undefined)
 		if (batchHit) return batchHit
 
-		const needsClientForCache =
-			options.cache !== undefined && !isActionCache(options.cache)
-		let resolvedClient: unknown
-		let clientLoaded = false
-		const getClient = async (sig: AbortSignal | undefined) => {
-			if (!clientLoaded) {
-				resolvedClient = await resolveClient(exec, sig)
-				clientLoaded = true
-			}
-			return resolvedClient
-		}
+		const getClient = memoClient(exec)
 
 		// 2. Cross-request TTL / external ActionCache (skipped when bypassCache is true).
-		const extCache = needsClientForCache
+		const extCache = cacheNeedsClient
 			? resolveExternalCache(await getClient(exec.signal), exec.tenant)
 			: resolveExternalCache(undefined, exec.tenant)
 
@@ -2236,6 +2255,7 @@ export function rowSource(
 		const start = async (
 			sharedSignal: AbortSignal | undefined
 		): Promise<readonly Row[]> => {
+			const seq = mutationSeq
 			const client = await getClient(sharedSignal)
 			const request: RowRequest<unknown, Record<string, unknown>> = {
 				table: raw.table,
@@ -2248,32 +2268,21 @@ export function rowSource(
 				signal: sharedSignal
 			}
 			const rows = unwrapTableRows(await loaderFn(request), raw.table)
-			const loadedColumns = fullRows ? null : new Set(raw.columns)
-			const meta: CacheMeta = {
-				kind: 'table',
-				name: raw.table,
-				tenantKey: tKey,
-				resourceDeps: ownResourceDeps
-			}
-			batchState.entries.set(cacheKey, {
-				...meta,
-				value: rows,
-				createdSeq: mutationSeq,
-				loadedColumns
-			})
-			if (ttl !== 0) {
-				const writeExt = extCache ?? resolveExternalCache(client, exec.tenant)
-				if (writeExt) {
-					writeExternalCache(writeExt, extKey, rows, ttl, meta, loadedColumns)
-				} else if (ttl !== undefined && ttl > 0) {
-					writeInternalCache(cacheKey, {
-						...meta,
-						value: rows,
-						expiresAt: now() + ttl,
-						loadedColumns
-					})
-				}
-			}
+			storeLoad(
+				batchState,
+				cacheKey,
+				{
+					kind: 'table',
+					name: raw.table,
+					tenantKey: tKey,
+					resourceDeps: ownResourceDeps
+				},
+				rows,
+				fullRows ? null : new Set(raw.columns),
+				seq,
+				ttl,
+				extCache ?? resolveExternalCache(client, exec.tenant)
+			)
 			return rows
 		}
 
@@ -2353,14 +2362,15 @@ export function rowSource(
 			externalKeys.clear()
 			batchStates = new WeakMap()
 			invalidationHistory.length = 0
-			return
 		}
 
+		// Loads in flight compare against this to skip writing back what was invalidated.
 		mutationSeq++
 		invalidationHistory.push({ seq: mutationSeq, matches })
 		if (invalidationHistory.length > MAX_INVALIDATION_HISTORY) {
 			invalidationHistory.shift()
 		}
+		if (isFullClear) return
 
 		for (const [key, entry] of internalCache) {
 			if (matches(entry)) internalCache.delete(key)

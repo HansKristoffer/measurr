@@ -3128,4 +3128,34 @@ describe('row source caching', () => {
 		await replay(source, statements, batch)
 		expect(calls.get('orders')).toBe(1)
 	})
+
+	test('rows loaded while their table is invalidated are not cached', async () => {
+		let calls = 0
+		let release = gate()
+		const source = rowSource({
+			ttlMs: 60_000,
+			load: async ({ table }) => {
+				calls++
+				await release.opened
+				return tables[table as keyof Tables]
+			}
+		})
+		const statements = await statementsOf({
+			dataset: 'orders',
+			measures: ['orders'],
+			period
+		})
+		const running = replay(source, statements)
+		await Bun.sleep(1)
+		source.invalidate({ table: 'orders' })
+		release.open()
+		await running
+		release = gate()
+		release.open()
+		await replay(source, statements)
+		expect(calls).toBe(2)
+		// Without an invalidation the next query is answered from the cache.
+		await replay(source, statements)
+		expect(calls).toBe(2)
+	})
 })
