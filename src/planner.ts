@@ -22,7 +22,7 @@ import {
 	collectJoins
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
-import { type ExprNode, type TableRef, someNode } from './expr.js'
+import { type ExprNode, type TableRef, hasExists } from './expr.js'
 import { type ResolvedPeriod, addDays, localDate } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
@@ -206,7 +206,7 @@ function sortedFilterKey(filterKeys: readonly string[]): string {
 }
 
 function hasExistsNode(nodes: readonly ExprNode[]): boolean {
-	return nodes.some((node) => someNode(node, (n) => n.kind === 'exists'))
+	return nodes.some(hasExists)
 }
 
 /** Runs `statement` for a group of callers with shared abort & isolated retry on error. */
@@ -1356,10 +1356,7 @@ export class BatchPlanner {
 				let hasExtraExists = false
 				for (const member of [...cluster.items, info]) {
 					for (const [key, node] of member.filterByKey) {
-						if (
-							!nextCommon.has(key) &&
-							someNode(node, (n) => n.kind === 'exists')
-						) {
+						if (!nextCommon.has(key) && hasExists(node)) {
 							hasExtraExists = true
 							break
 						}

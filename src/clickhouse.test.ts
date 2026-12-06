@@ -14,6 +14,7 @@ import {
 	defineRollup,
 	dimension,
 	eq,
+	exists,
 	hierarchySets,
 	mapColumn,
 	measure,
@@ -158,6 +159,32 @@ describe('clickhouse compiler', () => {
 				tenant: () => 'A'
 			})
 		).toThrow('ClickHouse cannot run the correlated EXISTS')
+	})
+
+	test('an exists inside a join condition is rejected too', () => {
+		const order = table<{ id: string; customerId: string }>('orders')
+		const customer = order.leftJoin(
+			table<{ id: string; tier: string }>('customers'),
+			(c) =>
+				eq(c.col('id'), order.col('customerId')).and(
+					exists(table<{ orderId: string }>('refunds'), (r) =>
+						eq(r.col('orderId'), order.col('id'))
+					)
+				)
+		)
+
+		expect(() =>
+			clickhouseDialect().compile({
+				from: order.ref,
+				virtualJoins: [],
+				where: [],
+				select: [{ alias: 'tier', node: customer.col('tier').node }],
+				groupBy: [0],
+				orderBy: [],
+				limit: null,
+				now: NOW
+			})
+		).toThrow('ClickHouse cannot run the correlated EXISTS that refunds needs')
 	})
 
 	test('supports FINAL tables, custom SETTINGS, approx measures and GROUP BY GROUPING SETS', async () => {

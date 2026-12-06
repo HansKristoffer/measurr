@@ -18,6 +18,7 @@ import {
 	type TableRef,
 	type TimeBucketUnit,
 	buildColumnMap,
+	hasExists,
 	rewriteColumnNodes,
 	someNode
 } from './expr.js'
@@ -424,10 +425,6 @@ export function withRollups<D extends AnyDataset>(
 
 function hasMinutesAgo(node: ExprNode | null | undefined): boolean {
 	return Boolean(node && someNode(node, (inner) => inner.kind === 'minutesAgo'))
-}
-
-function hasExists(node: ExprNode | null | undefined): boolean {
-	return Boolean(node && someNode(node, (inner) => inner.kind === 'exists'))
 }
 
 /** True when `instant` falls on an exact boundary of `grain` in `timezone`. */

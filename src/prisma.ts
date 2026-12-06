@@ -31,6 +31,7 @@ import {
 } from './expr.js'
 import type { ResolvedPeriod } from './period.js'
 import { type Tenant, type TenantId, allTenants } from './plan.js'
+import { raceWithAbort } from './share.js'
 
 // ---------------------------------------------------------------------------------------------
 // 1. prismaSource
@@ -73,31 +74,6 @@ export type PrismaSourceOptions = {
 type PrismaTx = {
 	$queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>
 	$executeRawUnsafe(query: string, ...values: unknown[]): Promise<unknown>
-}
-
-function raceWithAbort<T>(
-	promise: Promise<T>,
-	signal: AbortSignal | undefined
-): Promise<T> {
-	if (!signal) return promise
-	if (signal.aborted) {
-		promise.catch(() => {})
-		return Promise.reject(signal.reason)
-	}
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = () => reject(signal.reason)
-		signal.addEventListener('abort', onAbort, { once: true })
-		promise.then(
-			(value) => {
-				signal.removeEventListener('abort', onAbort)
-				resolve(value)
-			},
-			(error) => {
-				signal.removeEventListener('abort', onAbort)
-				reject(error)
-			}
-		)
-	})
 }
 
 /**

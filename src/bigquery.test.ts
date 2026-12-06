@@ -30,6 +30,7 @@ import {
 	dimension,
 	duration,
 	eq,
+	hierarchySets,
 	measure,
 	table
 } from './index.js'
@@ -213,6 +214,22 @@ describe('bigquery compiler', () => {
 		expect(texts[0]).toContain('GROUP BY GROUPING SETS (')
 	})
 
+	test('a limit on grouping sets caps each set with row_number() over its mask', async () => {
+		const [statement] = await analytics.explain(
+			{
+				dataset: 'sprays',
+				measures: ['sprays'],
+				groupBy: ['placement', 'day'],
+				groupingSets: hierarchySets(['placement', 'day']),
+				limit: 2,
+				sort: { by: 'sprays', direction: 'desc' }
+			},
+			ctx
+		)
+
+		expect(statement?.text).toMatchSnapshot()
+	})
+
 	test('text matching, durations, percentiles and buckets', async () => {
 		type Ticket = {
 			id: string
@@ -281,7 +298,7 @@ describe('bigquery compiler', () => {
 
 		expect(statement?.text).toContain('FROM `my-project.support`.`tickets`')
 		expect(statement?.text).toContain(
-			'(LOWER(`tickets`.`subject`) LIKE LOWER(@p'
+			'(lower(`tickets`.`subject`) LIKE lower(@p'
 		)
 		expect(statement?.values).toContain('%bill%')
 		expect(statement?.text).toContain(
@@ -595,6 +612,36 @@ describe.skipIf(!url)('bigquery integration', () => {
 					expect(compared.previous.totals).toEqual(previous.totals)
 				}
 			}
+		},
+		SLOW
+	)
+
+	test(
+		'a limit on grouping sets caps each set',
+		async () => {
+			const result = await analytics.query(
+				{
+					dataset: 'sprays',
+					measures: ['sprays'],
+					groupBy: ['placement', 'day'],
+					groupingSets: hierarchySets(['placement', 'day']),
+					limit: 1,
+					sort: { by: 'sprays', direction: 'desc' },
+					period: { from: '2026-09-20', to: '2026-10-07' }
+				},
+				tenantA
+			)
+
+			expect(
+				result.groupingSets.map((set) => ({
+					groupBy: set.groupBy,
+					rows: set.rows.map((row) => row.sprays)
+				}))
+			).toEqual([
+				{ groupBy: ['placement', 'day'], rows: [10] },
+				{ groupBy: ['placement'], rows: [15] },
+				{ groupBy: [], rows: [25] }
+			])
 		},
 		SLOW
 	)
