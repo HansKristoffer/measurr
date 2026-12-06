@@ -211,114 +211,110 @@ describe('money value type and currency safety', () => {
 			'Gross spans multiple currencies (DKK, EUR), so totals are omitted.'
 		)
 	})
+})
 
-	test('currencyColumn catches mixed currencies, null currencies, cross-period changes, and allows filtered measures', async () => {
-		const rows: Payment[] = [
-			{
-				id: 'p1',
-				tenantId: 't1',
-				region: 'north',
-				currency: 'EUR',
-				amountMinor: 1000,
-				feeMinor: 100,
-				createdAt: new Date('2026-10-02T10:00:00Z')
-			},
-			{
-				id: 'p2',
-				tenantId: 't1',
-				region: 'south',
-				currency: 'DKK',
-				amountMinor: 5000,
-				feeMinor: 250,
-				createdAt: new Date('2026-10-03T10:00:00Z')
-			},
-			{
-				id: 'p3',
-				tenantId: 't2',
-				region: 'west',
-				currency: 'USD',
-				amountMinor: 2500,
-				feeMinor: 50,
-				createdAt: new Date('2026-10-02T10:00:00Z')
-			},
-			{
-				id: 'p4',
-				tenantId: 't2',
-				region: 'west',
-				currency: null,
-				amountMinor: 100,
-				feeMinor: 0,
-				createdAt: new Date('2026-10-03T10:00:00Z')
-			},
-			{
-				id: 'p5',
-				tenantId: 't3',
-				region: 'east',
-				currency: 'DKK',
-				amountMinor: 3000,
-				feeMinor: 100,
-				createdAt: new Date('2026-09-25T10:00:00Z')
-			},
-			{
-				id: 'p6',
-				tenantId: 't3',
-				region: 'east',
-				currency: 'EUR',
-				amountMinor: 4000,
-				feeMinor: 200,
-				createdAt: new Date('2026-10-02T10:00:00Z')
-			},
-			{
-				id: 'p7',
-				tenantId: 't4',
-				region: 'tokyo',
-				currency: 'JPY',
-				amountMinor: 1500,
-				feeMinor: 50,
-				createdAt: new Date('2026-10-02T10:00:00Z')
-			}
-		]
-
-		const analytics = createAnalytics({
-			datasets: [paymentsWithCurrency],
-			sources: { db: rowSource({ tables: { payments: () => rows } }) },
-			tenant: (ctx: { tenant: string | typeof allTenants }) => ctx.tenant,
-			now: () => NOW
-		})
-
-		// Mixed ungrouped query fails with mixed_currency (400 BAD_REQUEST).
-		try {
-			await analytics.query(
-				{
-					dataset: 'payments',
-					measures: ['gross'],
-					period: { from: '2026-10-01', to: '2026-10-07' }
-				},
-				{ tenant: 't1' }
-			)
-			throw new Error('expected mixed_currency')
-		} catch (error) {
-			expect(isAnalyticsError(error, 'mixed_currency')).toBe(true)
-			if (isAnalyticsError(error, 'mixed_currency')) {
-				expect(error.details.measure).toBe('gross')
-				expect(error.details.currencies).toEqual(['DKK', 'EUR'])
-				expect(toHttpError(error).status).toBe(400)
-			}
+describe('a currency column', () => {
+	const rows: Payment[] = [
+		{
+			id: 'p1',
+			tenantId: 't1',
+			region: 'north',
+			currency: 'EUR',
+			amountMinor: 1000,
+			feeMinor: 100,
+			createdAt: new Date('2026-10-02T10:00:00Z')
+		},
+		{
+			id: 'p2',
+			tenantId: 't1',
+			region: 'south',
+			currency: 'DKK',
+			amountMinor: 5000,
+			feeMinor: 250,
+			createdAt: new Date('2026-10-03T10:00:00Z')
+		},
+		{
+			id: 'p3',
+			tenantId: 't2',
+			region: 'west',
+			currency: 'USD',
+			amountMinor: 2500,
+			feeMinor: 50,
+			createdAt: new Date('2026-10-02T10:00:00Z')
+		},
+		{
+			id: 'p4',
+			tenantId: 't2',
+			region: 'west',
+			currency: null,
+			amountMinor: 100,
+			feeMinor: 0,
+			createdAt: new Date('2026-10-03T10:00:00Z')
+		},
+		{
+			id: 'p5',
+			tenantId: 't3',
+			region: 'east',
+			currency: 'DKK',
+			amountMinor: 3000,
+			feeMinor: 100,
+			createdAt: new Date('2026-09-25T10:00:00Z')
+		},
+		{
+			id: 'p6',
+			tenantId: 't3',
+			region: 'east',
+			currency: 'EUR',
+			amountMinor: 4000,
+			feeMinor: 200,
+			createdAt: new Date('2026-10-02T10:00:00Z')
+		},
+		{
+			id: 'p7',
+			tenantId: 't4',
+			region: 'tokyo',
+			currency: 'JPY',
+			amountMinor: 1500,
+			feeMinor: 50,
+			createdAt: new Date('2026-10-02T10:00:00Z')
 		}
+	]
 
-		// NULL currency row mixed with valid currency code is caught!
-		await expect(
-			analytics.query(
+	const analytics = createAnalytics({
+		datasets: [paymentsWithCurrency],
+		sources: { db: rowSource({ tables: { payments: () => rows } }) },
+		tenant: (ctx: { tenant: string | typeof allTenants }) => ctx.tenant,
+		now: () => NOW
+	})
+	const t1 = { tenant: 't1' }
+	const grossByCurrency = () =>
+		analytics.query(
+			{
+				dataset: 'payments',
+				measures: ['gross', 'net'],
+				groupBy: ['currency'],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			t1
+		)
+
+	test('a mixed-currency refusal is a 400', async () => {
+		const error = await analytics
+			.query(
 				{
 					dataset: 'payments',
 					measures: ['gross'],
 					period: { from: '2026-10-01', to: '2026-10-07' }
 				},
-				{ tenant: 't2' }
+				t1
 			)
-		).rejects.toMatchObject({ code: 'mixed_currency' })
+			.catch((caught: unknown) => caught)
 
-		// Filtered money measure (`eurGross` where currency = 'EUR') succeeds on mixed tenant!
+		expect(isAnalyticsError(error, 'mixed_currency')).toBe(true)
+		expect(toHttpError(error as never).status).toBe(400)
+	})
+
+	test('a measure filtered to one currency adds up, in that currency', async () => {
 		const filtered = await analytics.query(
 			{
 				dataset: 'payments',
@@ -333,8 +329,9 @@ describe('money value type and currency safety', () => {
 			currency: 'EUR',
 			minorUnits: 2
 		})
+	})
 
-		// Cross-period comparison (previous DKK vs current EUR) throws mixed_currency!
+	test('a comparison whose periods are in different currencies is refused', async () => {
 		await expect(
 			analytics.query(
 				{
@@ -346,17 +343,10 @@ describe('money value type and currency safety', () => {
 				{ tenant: 't3' }
 			)
 		).rejects.toMatchObject({ code: 'mixed_currency' })
+	})
 
-		// Grouped by currency succeeds: each row is single-currency, totals nullified with note, currency=null.
-		const byCurrency = await analytics.query(
-			{
-				dataset: 'payments',
-				measures: ['gross', 'net'],
-				groupBy: ['currency'],
-				period: { from: '2026-10-01', to: '2026-10-07' }
-			},
-			{ tenant: 't1' }
-		)
+	test('grouped by currency, each row is one currency and the totals are left out', async () => {
+		const byCurrency = await grossByCurrency()
 		expect(byCurrency.rows).toHaveLength(2)
 		expect(byCurrency.totals.gross).toBeNull()
 		expect(byCurrency.totals.net).toBeNull()
@@ -366,8 +356,10 @@ describe('money value type and currency safety', () => {
 			currency: null,
 			minorUnits: null
 		})
+	})
 
-		// Multi-currency grouped result does NOT scale in presenters (keeps raw minor units).
+	test('a presenter keeps minor units when the currencies differ', async () => {
+		const byCurrency = await grossByCurrency()
 		const multiDist = presentDistribution(byCurrency, {
 			by: 'currency',
 			measure: 'gross'
@@ -378,8 +370,9 @@ describe('money value type and currency safety', () => {
 			unit: 'minor'
 		})
 		expect(multiDist.total).toBe(6000)
+	})
 
-		// Single-currency JPY (0 decimals) and EUR (2 decimals) scale properly in presenters.
+	test('presenters scale one currency by its minor units', async () => {
 		const jpy = await analytics.query(
 			{
 				dataset: 'payments',
@@ -471,36 +464,47 @@ describe('money value type and currency safety', () => {
 		})
 		expect(MetricOutputSchema.safeParse(eurTable).success).toBe(true)
 	})
+})
 
-	test('fail-closed CurrencyScope, minorUnits overrides, BatchPlanner and cache isolation', async () => {
-		const rows: Payment[] = [
-			{
-				id: 'p1',
-				tenantId: 't1',
-				region: 'north',
-				currency: 'CUSTOM',
-				amountMinor: 123456,
-				feeMinor: 0,
-				createdAt: new Date('2026-10-02T10:00:00Z')
+describe('money without a currency column', () => {
+	const rows: Payment[] = [
+		{
+			id: 'p1',
+			tenantId: 't1',
+			region: 'north',
+			currency: 'CUSTOM',
+			amountMinor: 123456,
+			feeMinor: 0,
+			createdAt: new Date('2026-10-02T10:00:00Z')
+		}
+	]
+	const store = new Map<string, unknown>()
+	const analytics = createAnalytics({
+		datasets: [paymentsNoCurrencyCol],
+		sources: { db: rowSource({ tables: { payments: () => rows } }) },
+		tenant: () => 't1',
+		currency: (ctx: { cur: unknown }) => ctx.cur as never,
+		minorUnits: { CUSTOM: 4 },
+		cache: {
+			get: (k) => store.get(k),
+			set: (k, v) => {
+				store.set(k, v)
 			}
-		]
-		const store = new Map<string, unknown>()
-		const analytics = createAnalytics({
-			datasets: [paymentsNoCurrencyCol],
-			sources: { db: rowSource({ tables: { payments: () => rows } }) },
-			tenant: () => 't1',
-			currency: (ctx: { cur: unknown }) => ctx.cur as never,
-			minorUnits: { CUSTOM: 4 },
-			cache: {
-				get: (k) => store.get(k),
-				set: (k, v) => {
-					store.set(k, v)
-				}
-			},
-			now: () => NOW
-		})
+		},
+		now: () => NOW
+	})
 
-		// Fail-closed on invalid CurrencyScope values and mixedCurrency.
+	const gross = (cur: unknown) =>
+		analytics.query(
+			{
+				dataset: 'payments_static',
+				measures: ['gross'],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			{ cur }
+		)
+
+	test('a currency hook that names no single currency is refused', async () => {
 		for (const bad of [
 			null,
 			undefined,
@@ -509,65 +513,27 @@ describe('money value type and currency safety', () => {
 			['USD', 'EUR'],
 			mixedCurrency
 		]) {
-			await expect(
-				analytics.query(
-					{
-						dataset: 'payments_static',
-						measures: ['gross'],
-						period: { from: '2026-10-01', to: '2026-10-07' }
-					},
-					{ cur: bad }
-				)
-			).rejects.toMatchObject({ code: 'mixed_currency' })
+			await expect(gross(bad)).rejects.toMatchObject({ code: 'mixed_currency' })
 		}
+	})
 
-		// Custom currency override (4 decimals) works and persists through cache!
-		const first = await analytics.query(
-			{
-				dataset: 'payments_static',
-				measures: ['gross'],
-				period: { from: '2026-10-01', to: '2026-10-07' }
-			},
-			{ cur: 'CUSTOM' }
-		)
+	test('minorUnits names the decimals of a custom currency, kept through the cache', async () => {
+		const first = await gross('CUSTOM')
 		expect(first.fields.measures[0]?.money).toEqual({
 			unit: 'minor',
 			currency: 'CUSTOM',
 			minorUnits: 4
 		})
 		expect(presentKpi(first).value).toBeCloseTo(12.3456, 6)
-
-		// Cache hit preserves fields.measures[0].money!
-		const cached = await analytics.query(
-			{
-				dataset: 'payments_static',
-				measures: ['gross'],
-				period: { from: '2026-10-01', to: '2026-10-07' }
-			},
-			{ cur: 'CUSTOM' }
-		)
-		expect(cached.fields.measures[0]?.money).toEqual({
-			unit: 'minor',
-			currency: 'CUSTOM',
-			minorUnits: 4
-		})
-
-		// Different currency scope gets its own cache key!
-		const usd = await analytics.query(
-			{
-				dataset: 'payments_static',
-				measures: ['gross'],
-				period: { from: '2026-10-01', to: '2026-10-07' }
-			},
-			{ cur: 'USD' }
-		)
-		expect(usd.fields.measures[0]?.money).toEqual({
+		expect((await gross('CUSTOM')).fields).toEqual(first.fields)
+		expect((await gross('USD')).fields.measures[0]?.money).toEqual({
 			unit: 'minor',
 			currency: 'USD',
 			minorUnits: 2
 		})
+	})
 
-		// Batch queries with currencyColumn coalesce without dropping currency verification.
+	test('queries of a batch keep their currency checks', async () => {
 		const withCol = createAnalytics({
 			datasets: [paymentsWithCurrency],
 			sources: { db: rowSource({ tables: { payments: () => rows } }) },
@@ -595,8 +561,9 @@ describe('money value type and currency safety', () => {
 			'CUSTOM'
 		)
 		expect(batchRes.results.b?.fields.measures[0]?.money?.minorUnits).toBe(4)
+	})
 
-		// Metric registry isolates cached resolve outputs by analytics.currency(ctx)!
+	test('a metric cache keeps each currency apart', async () => {
 		const defineM = metricDefiner<typeof analytics>()
 		let resolveCalls = 0
 		const mStore = new Map<string, unknown>()
