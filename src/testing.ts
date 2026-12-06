@@ -28,7 +28,11 @@ import {
 } from './period.js'
 import { type Tenant, type TenantId, allTenants } from './plan.js'
 import { MAX_MEASURES } from './query.js'
-import { isPeriodAlignedToGrain } from './rollup.js'
+import {
+	grainNests,
+	isPeriodAlignedToGrain,
+	resolveRollupTimezone
+} from './rollup.js'
 
 export type ContractCheck = {
 	name: string
@@ -64,6 +68,35 @@ type ProbeResult = {
 	rows: ProbeRow[]
 	totals: Record<string, number | null>
 	truncated: boolean
+	previous?: { rows: ProbeRow[]; totals?: Record<string, number | null> }
+}
+
+/** Runs `body` as the check `name`: a returned message or a throw fails it. */
+async function addCheck(
+	checks: ContractCheck[],
+	name: string,
+	body: () => Promise<string | undefined>
+): Promise<void> {
+	try {
+		const problem = await body()
+		checks.push({ name, ok: problem === undefined, message: problem })
+	} catch (error) {
+		checks.push({
+			name,
+			ok: false,
+			message: error instanceof Error ? error.message : String(error)
+		})
+	}
+}
+
+/** Returns `report`, or throws `heading` with every failed check listed. */
+function passOrThrow(report: ContractReport, heading: string): ContractReport {
+	const failed = report.checks.filter((entry) => !entry.ok)
+	if (failed.length > 0) {
+		const lines = failed.map((entry) => `- ${entry.name}: ${entry.message}`)
+		throw new Error(`${heading}:\n${lines.join('\n')}`)
+	}
+	return report
 }
 
 /**
@@ -129,21 +162,8 @@ export async function checkDatasetContract(
 	}
 
 	const checks: ContractCheck[] = []
-	const check = async (
-		name: string,
-		body: () => Promise<string | undefined>
-	) => {
-		try {
-			const problem = await body()
-			checks.push({ name, ok: problem === undefined, message: problem })
-		} catch (error) {
-			checks.push({
-				name,
-				ok: false,
-				message: error instanceof Error ? error.message : String(error)
-			})
-		}
-	}
+	const check = (name: string, body: () => Promise<string | undefined>) =>
+		addCheck(checks, name, body)
 
 	const total = (await run({ measures: [COUNT] })).totals[COUNT] ?? 0
 	if (total === 0) {
@@ -419,32 +439,14 @@ export async function checkRollupParity(
 	const nowFn = options.now ?? (() => new Date())
 	const at = nowFn()
 
-	const check = async (
-		name: string,
-		body: () => Promise<string | undefined>
-	) => {
-		try {
-			const problem = await body()
-			checks.push({ name, ok: problem === undefined, message: problem })
-		} catch (error) {
-			checks.push({
-				name,
-				ok: false,
-				message: error instanceof Error ? error.message : String(error)
-			})
-		}
-	}
+	const check = (name: string, body: () => Promise<string | undefined>) =>
+		addCheck(checks, name, body)
 
 	for (const rollup of rollups) {
-		let rollupTz: string
-		if (typeof rollup.time.timezone === 'string') {
-			rollupTz = rollup.time.timezone
-		} else if (options.tenant !== allTenants) {
-			const resolved = await rollup.time.timezone(options.tenant)
-			rollupTz = resolved ?? options.timezone ?? 'UTC'
-		} else {
-			rollupTz = options.timezone ?? 'UTC'
-		}
+		const rollupTz =
+			(await resolveRollupTimezone(rollup, options.tenant)) ??
+			options.timezone ??
+			'UTC'
 		const queryTz = options.timezone ?? rollupTz
 		const period =
 			options.period ??
@@ -492,12 +494,7 @@ export async function checkRollupParity(
 				input as never,
 				{ tenant: options.tenant },
 				{ useRollups: true }
-			)) as unknown as ProbeResult & {
-				previous?: {
-					rows: ProbeRow[]
-					totals?: Record<string, number | null>
-				}
-			}
+			)) as unknown as ProbeResult
 			if (lastRoutedRollup !== rollup.key) {
 				return `query did not route to rollup "${rollup.key}" (routed to ${lastRoutedRollup ?? 'base table'})`
 			}
@@ -505,45 +502,22 @@ export async function checkRollupParity(
 				input as never,
 				{ tenant: options.tenant },
 				{ useRollups: false }
-			)) as unknown as ProbeResult & {
-				previous?: {
-					rows: ProbeRow[]
-					totals?: Record<string, number | null>
-				}
-			}
-			const totalsDiff = compareTotals(
-				baseRes.totals,
-				rollupRes.totals,
-				measures
-			)
-			if (totalsDiff) return totalsDiff
-			if (groupDims.length > 0) {
-				const rowsDiff = compareProbeRows(
-					baseRes.rows,
-					rollupRes.rows,
-					groupDims,
-					measures
-				)
-				if (rowsDiff) return rowsDiff
-			}
+			)) as unknown as ProbeResult
+			const differ = (
+				base: NonNullable<ProbeResult['previous']>,
+				routed: NonNullable<ProbeResult['previous']>
+			) =>
+				(base.totals && routed.totals
+					? compareTotals(base.totals, routed.totals, measures)
+					: undefined) ??
+				(groupDims.length > 0
+					? compareProbeRows(base.rows, routed.rows, groupDims, measures)
+					: undefined)
+			const current = differ(baseRes, rollupRes)
+			if (current) return current
 			if (expectComparison && baseRes.previous && rollupRes.previous) {
-				if (baseRes.previous.totals && rollupRes.previous.totals) {
-					const prevTotalsDiff = compareTotals(
-						baseRes.previous.totals,
-						rollupRes.previous.totals,
-						measures
-					)
-					if (prevTotalsDiff) return `previous ${prevTotalsDiff}`
-				}
-				if (groupDims.length > 0) {
-					const prevRowsDiff = compareProbeRows(
-						baseRes.previous.rows,
-						rollupRes.previous.rows,
-						groupDims,
-						measures
-					)
-					if (prevRowsDiff) return `previous ${prevRowsDiff}`
-				}
+				const previous = differ(baseRes.previous, rollupRes.previous)
+				if (previous) return `previous ${previous}`
 			}
 			return undefined
 		}
@@ -572,14 +546,6 @@ export async function checkRollupParity(
 		}
 
 		// 3. Grouped by a compatible timeBucket dimension if declared.
-		const grainRank = {
-			hour: 1,
-			day: 2,
-			week: 3,
-			month: 4,
-			quarter: 5,
-			year: 6
-		}
 		for (const [dimKey, dim] of Object.entries<AnyDimension>(
 			dataset.dimensions
 		)) {
@@ -587,7 +553,7 @@ export async function checkRollupParity(
 				dim.kind === 'timeBucket' &&
 				dim.groupable &&
 				dim.time === rollup.time.field &&
-				grainRank[rollup.time.grain] <= grainRank[dim.unit]
+				grainNests(rollup.time.grain, dim.unit)
 			) {
 				await check(`rollup ${rollup.key}: timeBucket ${dimKey}`, () =>
 					runPair(
@@ -627,31 +593,20 @@ export async function checkRollupParity(
 export async function assertRollupParity(
 	options: ContractOptions
 ): Promise<ContractReport> {
-	const report = await checkRollupParity(options)
-	const failed = report.checks.filter((entry) => !entry.ok)
-	if (failed.length > 0) {
-		const lines = failed.map((entry) => `- ${entry.name}: ${entry.message}`)
-		throw new Error(
-			`Rollups on dataset ${options.dataset.key} break parity:\n${lines.join('\n')}`
-		)
-	}
-	return report
+	return passOrThrow(
+		await checkRollupParity(options),
+		`Rollups on dataset ${options.dataset.key} break parity`
+	)
 }
 
 /** Runs `checkDatasetContract` and throws with every failed check listed. */
 export async function assertDatasetContract(
 	options: ContractOptions
 ): Promise<ContractReport> {
-	const report = await checkDatasetContract(options)
-	const failed = report.checks.filter((entry) => !entry.ok)
-	if (failed.length > 0) {
-		const lines = failed.map((entry) => `- ${entry.name}: ${entry.message}`)
-		throw new Error(
-			`Dataset ${options.dataset.key} breaks the contract:\n${lines.join('\n')}`
-		)
-	}
-
-	return report
+	return passOrThrow(
+		await checkDatasetContract(options),
+		`Dataset ${options.dataset.key} breaks the contract`
+	)
 }
 
 export type MetricContractOptions<
@@ -713,12 +668,8 @@ export async function assertMetricContract<
 	Ctx,
 	M extends readonly AnyMetric[] = readonly AnyMetric[]
 >(options: MetricContractOptions<Ctx, M>): Promise<ContractReport> {
-	const report = await checkMetricContract(options)
-	const failed = report.checks.filter((entry) => !entry.ok)
-	if (failed.length > 0) {
-		const lines = failed.map((entry) => `- ${entry.name}: ${entry.message}`)
-		throw new Error(`The metrics break the contract:\n${lines.join('\n')}`)
-	}
-
-	return report
+	return passOrThrow(
+		await checkMetricContract(options),
+		'The metrics break the contract'
+	)
 }

@@ -216,6 +216,50 @@ describe('measures that are more than one pass over the rows', () => {
 		expect(results.revenue?.totals).toEqual({ revenue: 100 })
 		expect(results.refunded?.totals).toEqual({ refunded: 0, orders: 4 })
 	})
+
+	test('keep a mixed query whole when no one-pass query can share its one-pass half', async () => {
+		const { analytics, statements } = setup()
+
+		await queryBatch(
+			analytics,
+			{
+				refunded: { dataset: 'orders', measures: ['refunded', 'orders'] },
+				paid: {
+					dataset: 'orders',
+					measures: ['customers', 'revenue'],
+					filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }]
+				}
+			},
+			ctx
+		)
+
+		expect(statements.map(selected).sort()).toEqual([
+			['m_customers', 'm_revenue'],
+			['m_refunded', 'm_orders']
+		])
+	})
+
+	test('a mixed year-over-year query runs one statement per period', async () => {
+		const { analytics, statements } = setup()
+
+		const { results } = await queryBatch(
+			analytics,
+			{
+				refunded: {
+					dataset: 'orders',
+					measures: ['refunded', 'orders'],
+					compare: 'previousYear'
+				}
+			},
+			ctx
+		)
+
+		expect(statements.map(selected)).toEqual([
+			['m_refunded', 'm_orders'],
+			['m_refunded', 'm_orders']
+		])
+		expect(results.refunded?.totals).toEqual({ refunded: 0, orders: 4 })
+	})
 })
 
 describe('queries of a batch that count different slices', () => {

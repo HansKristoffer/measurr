@@ -18,13 +18,11 @@ import {
 	type TableRef,
 	type TimeBucketUnit,
 	buildColumnMap,
-	hasExists,
 	rewriteColumnNodes,
 	someNode
 } from './expr.js'
 import {
 	type ResolvedPeriod,
-	bucketFilterBound,
 	hasWholeHourOffsets,
 	isoWeekday,
 	localDate,
@@ -36,20 +34,37 @@ import {
 	type Tenant,
 	type TenantId,
 	allTenants,
+	bucketBounds,
+	bucketFilterBounds,
 	measureNode,
-	sqlMeasures
+	sqlMeasures,
+	timeFieldOf
 } from './plan.js'
 import type { DatasetTimeKey } from './query.js'
 
 export type RollupTimeGrain = 'hour' | 'day' | 'week' | 'month'
 
-const GRAIN_RANK: Record<TimeBucketUnit, number> = {
-	hour: 1,
-	day: 2,
-	week: 3,
-	month: 4,
-	quarter: 5,
-	year: 6
+/** Finest first; ranks eligible rollups coarsest-first. */
+const GRAINS: readonly RollupTimeGrain[] = ['hour', 'day', 'week', 'month']
+
+/**
+ * True when every `unit` bucket is a whole number of `grain` buckets, so a rollup at `grain`
+ * can serve it. Weeks do not nest in months, quarters or years.
+ */
+export function grainNests(
+	grain: RollupTimeGrain,
+	unit: TimeBucketUnit
+): boolean {
+	switch (grain) {
+		case 'hour':
+			return true
+		case 'day':
+			return unit !== 'hour'
+		case 'week':
+			return unit === 'week'
+		case 'month':
+			return unit === 'month' || unit === 'quarter' || unit === 'year'
+	}
 }
 
 /**
@@ -427,8 +442,19 @@ function hasMinutesAgo(node: ExprNode | null | undefined): boolean {
 	return Boolean(node && someNode(node, (inner) => inner.kind === 'minutesAgo'))
 }
 
+/** A relative time or a correlated subquery, which a rollup's pre-aggregated rows cannot answer. */
+function unservable(node: ExprNode | null | undefined): boolean {
+	return Boolean(
+		node &&
+			someNode(
+				node,
+				(inner) => inner.kind === 'minutesAgo' || inner.kind === 'exists'
+			)
+	)
+}
+
 /** True when `instant` falls on an exact boundary of `grain` in `timezone`. */
-export function isInstantAlignedToGrain(
+function isInstantAlignedToGrain(
 	instant: Date,
 	grain: RollupTimeGrain,
 	timezone: string
@@ -459,7 +485,8 @@ export function isPeriodAlignedToGrain(
 	)
 }
 
-async function resolveRollupTimezone(
+/** The zone `rollup` was bucketed in for `tenant`, or null when tenants differ or have none. */
+export async function resolveRollupTimezone(
 	rollup: AnyRollup,
 	tenant: Tenant
 ): Promise<string | null> {
@@ -481,19 +508,14 @@ async function resolveRollupTimezone(
 	return resolved
 }
 
-function dimensionHasMinutesAgoOrExists(dim: AnyDimension): boolean {
+function unservableDimension(dim: AnyDimension): boolean {
 	switch (dim.kind) {
 		case 'enum':
 		case 'computed':
 		case 'number':
-			return hasMinutesAgo(dim.expr) || hasExists(dim.expr)
+			return unservable(dim.expr)
 		case 'relation':
-			return (
-				hasMinutesAgo(dim.key) ||
-				hasMinutesAgo(dim.name) ||
-				hasExists(dim.key) ||
-				hasExists(dim.name)
-			)
+			return unservable(dim.key) || unservable(dim.name)
 		case 'manyToMany':
 			return true
 		case 'timeBucket':
@@ -563,12 +585,8 @@ export async function selectRollup(
 		!singleCurrencyFromCtx &&
 		leafMeasures.some((mKey) => dataset.measures[mKey]?.result === 'money')
 
-	// Pre-check that queried leaf measures have no exists / minutesAgo.
-	for (const mKey of leafMeasures) {
-		const m = dataset.measures[mKey]
-		if (!m) return null
-		const mNode = measureNode(dataset, mKey)
-		if (hasExists(mNode) || hasMinutesAgo(mNode)) return null
+	if (leafMeasures.some((mKey) => unservable(measureNode(dataset, mKey)))) {
+		return null
 	}
 
 	const candidates: {
@@ -632,150 +650,55 @@ export async function selectRollup(
 		}
 
 		// Rule 4c & 6: All grouped/filtered dimensions covered & aligned.
-		let dimsOk = true
-		const rollupGrainRank = GRAIN_RANK[rollup.time.grain]
-		for (const dimKey of usedDimKeys) {
+		const { grain } = rollup.time
+		const dimsOk = [...usedDimKeys].every((dimKey) => {
 			const dim = dataset.dimensions[dimKey]
-			if (!dim || dimensionHasMinutesAgoOrExists(dim)) {
-				dimsOk = false
-				break
+			if (!dim || unservableDimension(dim)) return false
+			switch (dim.kind) {
+				case 'timeBucket':
+					return dim.time === rollup.time.field && grainNests(grain, dim.unit)
+				case 'timePart':
+					return (
+						dim.time === rollup.time.field &&
+						grainNests(grain, dim.part === 'hour' ? 'hour' : 'day')
+					)
+				default:
+					return dimKey in rollup.dimensions
 			}
-			if (dim.kind === 'timeBucket') {
-				if (
-					dim.time !== rollup.time.field ||
-					rollupGrainRank > GRAIN_RANK[dim.unit]
-				) {
-					dimsOk = false
-					break
-				}
-			} else if (dim.kind === 'timePart') {
-				if (dim.time !== rollup.time.field) {
-					dimsOk = false
-					break
-				}
-				if (dim.part === 'hour' && rollup.time.grain !== 'hour') {
-					dimsOk = false
-					break
-				}
-				if (dim.part === 'isodow' && rollupGrainRank > GRAIN_RANK.day) {
-					dimsOk = false
-					break
-				}
-			} else {
-				if (!(dimKey in rollup.dimensions)) {
-					dimsOk = false
-					break
-				}
-			}
-		}
+		})
 		if (!dimsOk) continue
 
 		// Rule 4d: Time filter bounds align to rollup grain in rollupTz.
-		let filtersOk = true
-		for (const filter of query.filters) {
+		const filtersOk = query.filters.every((filter) => {
 			const dim = dataset.dimensions[filter.dimension]
-			if (dim?.kind !== 'timeBucket') continue
-			if (filter.op === 'between') {
-				if (filter.from !== undefined) {
-					const b = bucketFilterBound(
-						String(filter.from),
-						dim.unit,
-						'>=',
-						queryTimezone
-					)
-					if (!isInstantAlignedToGrain(b.at, rollup.time.grain, rollupTz)) {
-						filtersOk = false
-						break
-					}
-				}
-				if (filter.to !== undefined) {
-					const b = bucketFilterBound(
-						String(filter.to),
-						dim.unit,
-						'<=',
-						queryTimezone
-					)
-					if (!isInstantAlignedToGrain(b.at, rollup.time.grain, rollupTz)) {
-						filtersOk = false
-						break
-					}
-				}
-			} else if (
-				filter.op === 'gt' ||
-				filter.op === 'gte' ||
-				filter.op === 'lt' ||
-				filter.op === 'lte'
-			) {
-				const sqlOp =
-					filter.op === 'gt'
-						? '>'
-						: filter.op === 'gte'
-							? '>='
-							: filter.op === 'lt'
-								? '<'
-								: '<='
-				const b = bucketFilterBound(
-					String(filter.value),
-					dim.unit,
-					sqlOp,
-					queryTimezone
-				)
-				if (!isInstantAlignedToGrain(b.at, rollup.time.grain, rollupTz)) {
-					filtersOk = false
-					break
-				}
-			} else if (filter.op === 'in' || filter.op === 'notIn') {
-				for (const val of filter.values) {
-					const lo = bucketFilterBound(
-						String(val),
-						dim.unit,
-						'>=',
-						queryTimezone
-					)
-					const hi = bucketFilterBound(
-						String(val),
-						dim.unit,
-						'<=',
-						queryTimezone
-					)
-					if (
-						!isInstantAlignedToGrain(lo.at, rollup.time.grain, rollupTz) ||
-						!isInstantAlignedToGrain(hi.at, rollup.time.grain, rollupTz)
-					) {
-						filtersOk = false
-						break
-					}
-				}
-				if (!filtersOk) break
-			}
-		}
+			if (dim?.kind !== 'timeBucket') return true
+			const bounds =
+				filter.op === 'in' || filter.op === 'notIn'
+					? filter.values.flatMap((value) =>
+							bucketBounds(value, dim.unit, queryTimezone)
+						)
+					: bucketFilterBounds(filter, dim.unit, queryTimezone)
+			return bounds.every(({ at }) =>
+				isInstantAlignedToGrain(at, grain, rollupTz)
+			)
+		})
 		if (!filtersOk) continue
 
-		// Rule 5: All leaf measures mapped in rollup.measures.
-		let measuresOk = true
-		for (const mKey of leafMeasures) {
-			if (!(mKey in rollup.measures)) {
-				measuresOk = false
-				break
-			}
+		// Rule 5: All leaf measures mapped in rollup.measures. Filtered money measures on a
+		// currencyColumn dataset need their `where` rewritable onto rollup group-key
+		// dimensions so currency checks stay sound.
+		const measuresOk = leafMeasures.every((mKey) => {
+			if (!(mKey in rollup.measures)) return false
 			const baseMeasure = dataset.measures[mKey]
-			// Filtered money measures on a currencyColumn dataset need their `where`
-			// rewritable onto rollup group-key dimensions so currency checks stay sound.
-			if (
+			return !(
 				needsMoneyCurrencyCol &&
 				baseMeasure?.kind === 'aggregate' &&
 				baseMeasure.result === 'money' &&
-				baseMeasure.node.where !== null
-			) {
-				if (
-					rewriteColumnNodes(baseMeasure.node.where, rollup.dimensionColMap) ===
+				baseMeasure.node.where !== null &&
+				rewriteColumnNodes(baseMeasure.node.where, rollup.dimensionColMap) ===
 					null
-				) {
-					measuresOk = false
-					break
-				}
-			}
-		}
+			)
+		})
 		if (!measuresOk) continue
 
 		// Rule 7: Scopes & currencyColumn.
@@ -785,8 +708,10 @@ export async function selectRollup(
 			if (rewrittenRowScope === null) continue
 		}
 		if (!rollup.preScoped && dataset.scope !== null) {
-			if (hasMinutesAgo(dataset.scope) || hasExists(dataset.scope)) continue
-			if (rewriteColumnNodes(dataset.scope, rollup.scopeColMap) === null) {
+			if (
+				unservable(dataset.scope) ||
+				rewriteColumnNodes(dataset.scope, rollup.scopeColMap) === null
+			) {
 				continue
 			}
 		}
@@ -819,7 +744,7 @@ export async function selectRollup(
 			return b.rollup.priority - a.rollup.priority
 		}
 		const grainDiff =
-			GRAIN_RANK[b.rollup.time.grain] - GRAIN_RANK[a.rollup.time.grain]
+			GRAINS.indexOf(b.rollup.time.grain) - GRAINS.indexOf(a.rollup.time.grain)
 		if (grainDiff !== 0) return grainDiff
 		const dimDiff =
 			Object.keys(a.rollup.dimensions).length -
@@ -838,6 +763,45 @@ export async function selectRollup(
 	}
 }
 
+const sumOf = (arg: ExprNode): ExprNode => ({
+	kind: 'aggregate',
+	fn: 'sum',
+	arg,
+	where: null
+})
+
+/** A measure re-aggregated from a rollup's columns: counts sum (never null), averages divide. */
+function rollupNodeOf(
+	base: AnyMeasure,
+	mapped: CompiledRollupMeasure
+): ExprNode {
+	switch (mapped.kind) {
+		case 'avg':
+			return {
+				kind: 'arithmetic',
+				op: '/',
+				left: sumOf(mapped.sum),
+				right: sumOf(mapped.count)
+			}
+		case 'share':
+			return {
+				kind: 'arithmetic',
+				op: '/',
+				left: sumOf(mapped.numerator),
+				right: sumOf(mapped.denominator)
+			}
+		case 'column': {
+			const fn = base.kind === 'aggregate' ? base.node.fn : 'sum'
+			return fn === 'count'
+				? {
+						kind: 'coalesce',
+						items: [sumOf(mapped.node), { kind: 'param', value: 0 }]
+					}
+				: { kind: 'aggregate', fn, arg: mapped.node, where: null }
+		}
+	}
+}
+
 /**
  * Builds a synthetic `AnyDataset` view routed onto `rollup.from`, rewriting measures, dimensions,
  * time field, scope, and currency column so the existing SQL planner compiles unchanged.
@@ -846,135 +810,41 @@ export function materializeRollupDataset(
 	dataset: AnyDataset,
 	rollup: AnyRollup
 ): AnyDataset {
-	const baseTimeField = dataset.time[rollup.time.field]
-	const time = baseTimeField
-		? {
-				[rollup.time.field]: {
-					column: rollup.time.column,
-					label: baseTimeField.label,
-					columnType: rollup.time.columnType
-				}
-			}
-		: {}
-
-	const scope =
-		rollup.preScoped || !dataset.scope
-			? null
-			: rewriteColumnNodes(dataset.scope, rollup.scopeColMap)
-
-	const currencyColumn = dataset.currencyColumn
-		? rewriteColumnNodes(dataset.currencyColumn, rollup.scopeColMap)
-		: null
-
 	const measures: Record<string, AnyMeasure> = {}
-	for (const [mKey, baseMeasure] of Object.entries(dataset.measures)) {
+	for (const [mKey, base] of Object.entries(dataset.measures)) {
 		const mapped = rollup.measures[mKey]
-		if (!mapped) {
-			measures[mKey] = baseMeasure
-			continue
-		}
-		if (baseMeasure.kind === 'aggregate') {
-			let rollupNode: ExprNode
-			const fn = baseMeasure.node.fn
-			if (mapped.kind === 'column') {
-				if (fn === 'count') {
-					rollupNode = {
-						kind: 'coalesce',
-						items: [
-							{ kind: 'aggregate', fn: 'sum', arg: mapped.node, where: null },
-							{ kind: 'param', value: 0 }
-						]
-					}
-				} else if (fn === 'sum' || fn === 'min' || fn === 'max') {
-					rollupNode = {
-						kind: 'aggregate',
-						fn,
-						arg: mapped.node,
-						where: null
-					}
-				} else {
-					rollupNode = baseMeasure.node
-				}
-			} else if (mapped.kind === 'avg') {
-				rollupNode = {
-					kind: 'arithmetic',
-					op: '/',
-					left: { kind: 'aggregate', fn: 'sum', arg: mapped.sum, where: null },
-					right: {
-						kind: 'aggregate',
-						fn: 'sum',
-						arg: mapped.count,
-						where: null
-					}
-				}
-			} else {
-				rollupNode = baseMeasure.node
-			}
-			const rewrittenWhere =
-				baseMeasure.node.where !== null
-					? rewriteColumnNodes(baseMeasure.node.where, rollup.dimensionColMap)
-					: null
+		// `defineRollup` maps only aggregates and shares.
+		if (!mapped || (base.kind !== 'aggregate' && base.kind !== 'share')) {
+			measures[mKey] = base
+		} else if (base.kind === 'aggregate') {
+			const where =
+				base.node.where &&
+				rewriteColumnNodes(base.node.where, rollup.dimensionColMap)
 			measures[mKey] = {
-				...baseMeasure,
-				node: {
-					...baseMeasure.node,
-					where: rewrittenWhere
-				},
-				rollupNode
-			}
-		} else if (baseMeasure.kind === 'share' && mapped.kind === 'share') {
-			const rollupNode: ExprNode = {
-				kind: 'arithmetic',
-				op: '/',
-				left: {
-					kind: 'aggregate',
-					fn: 'sum',
-					arg: mapped.numerator,
-					where: null
-				},
-				right: {
-					kind: 'aggregate',
-					fn: 'sum',
-					arg: mapped.denominator,
-					where: null
-				}
-			}
-			measures[mKey] = {
-				...baseMeasure,
-				rollupNode
+				...base,
+				node: { ...base.node, where },
+				rollupNode: rollupNodeOf(base, mapped)
 			}
 		} else {
-			measures[mKey] = baseMeasure
+			measures[mKey] = { ...base, rollupNode: rollupNodeOf(base, mapped) }
 		}
 	}
 
 	const dimensions: Record<string, AnyDimension> = {}
-	for (const [dimKey, baseDim] of Object.entries(dataset.dimensions)) {
-		if (dimKey in rollup.dimensions) {
-			const mapped = rollup.dimensions[dimKey]
-			if (!mapped) continue
-			if (baseDim.kind === 'relation' && mapped.kind === 'relation') {
-				dimensions[dimKey] = {
-					...baseDim,
-					key: mapped.key,
-					name: mapped.name
-				}
-			} else if (
-				(baseDim.kind === 'enum' || baseDim.kind === 'number') &&
-				mapped.kind === 'column'
-			) {
-				dimensions[dimKey] = {
-					...baseDim,
-					expr: mapped.node
-				}
-			} else {
-				dimensions[dimKey] = baseDim
-			}
+	for (const [dimKey, base] of Object.entries(dataset.dimensions)) {
+		const mapped = rollup.dimensions[dimKey]
+		if (mapped?.kind === 'relation' && base.kind === 'relation') {
+			dimensions[dimKey] = { ...base, key: mapped.key, name: mapped.name }
 		} else if (
-			(baseDim.kind === 'timeBucket' || baseDim.kind === 'timePart') &&
-			baseDim.time === rollup.time.field
+			mapped?.kind === 'column' &&
+			(base.kind === 'enum' || base.kind === 'number')
 		) {
-			dimensions[dimKey] = baseDim
+			dimensions[dimKey] = { ...base, expr: mapped.node }
+		} else if (
+			(base.kind === 'timeBucket' || base.kind === 'timePart') &&
+			base.time === rollup.time.field
+		) {
+			dimensions[dimKey] = base
 		}
 	}
 
@@ -982,9 +852,20 @@ export function materializeRollupDataset(
 		...dataset,
 		from: rollup.from,
 		tenantColumn: rollup.tenantColumn,
-		currencyColumn,
-		scope,
-		time,
+		currencyColumn:
+			dataset.currencyColumn &&
+			rewriteColumnNodes(dataset.currencyColumn, rollup.scopeColMap),
+		scope:
+			rollup.preScoped || !dataset.scope
+				? null
+				: rewriteColumnNodes(dataset.scope, rollup.scopeColMap),
+		time: {
+			[rollup.time.field]: {
+				column: rollup.time.column,
+				label: timeFieldOf(dataset, rollup.time.field).label,
+				columnType: rollup.time.columnType
+			}
+		},
 		measures,
 		dimensions,
 		rows: null,

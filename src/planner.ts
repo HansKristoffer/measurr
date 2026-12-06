@@ -4,11 +4,13 @@
  *
  * Optimizations performed at batch flush time:
  * 1. Open-dimension lookup deduplication across queries in the same batch.
- * 2. Mixed one-pass / multi-pass measure splitting on dialects where distinct/quantile aggregates
- *    do not share a scan cheaply (Postgres), while keeping single queries unsplit.
- * 3. Exact grouped coalescing (same groupBy, resolved sort, limit, filters, period).
+ * 2. Splitting a mixed one-pass / multi-pass ungrouped query when a one-pass sibling can share
+ *    its one-pass half; otherwise a query with a measure that is not one pass for the dialect
+ *    keeps a statement of its own.
+ * 3. Exact grouped coalescing (same groupBy, resolved sort, filters, period).
  * 4. Multi-widget `GROUP BY GROUPING SETS` scan sharing on dialects that support it (Postgres,
- *    `rows`), combining ungrouped KPIs and bounded-cardinality grouped charts into one scan.
+ *    ClickHouse, `rows`), combining ungrouped KPIs and bounded-cardinality grouped charts into
+ *    one scan.
  * 5. Filter-pushed (`FILTER (WHERE ...)` / `-If`) and period-contained ungrouped coalescing,
  *    merging unfiltered, narrowed-filter, sibling-filter and adjacent-comparison KPIs into one
  *    scan without widening the scanned row set.
@@ -16,14 +18,12 @@
 import {
 	type Dialect,
 	GROUPING_MASK_ALIAS,
-	type JoinClause,
-	type SelectItem,
 	type SelectStatement,
 	collectJoins
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
-import { type ExprNode, type TableRef, hasExists } from './expr.js'
-import { type ResolvedPeriod, addDays, localDate } from './period.js'
+import { type ExprNode, hasExists } from './expr.js'
+import type { ResolvedPeriod } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
 	GROUPING_PREVIOUS_COUNT,
@@ -32,21 +32,26 @@ import {
 	type PlanContext,
 	ROW_COUNT,
 	type Tenant,
+	addComparisonColumns,
+	and,
 	baseWhere,
+	canonicalJson,
 	columnAlias,
-	currencySelectItems,
-	dimensionNodes,
-	groupingSetBitmask,
-	intersectTimeBounds,
+	groupColumns,
+	groupingSets,
 	isOnePass,
+	measureColumns,
 	measureNode,
 	moneyLeafMeasures,
-	onlyWhere,
-	planGroupedComparison,
+	planComparison,
 	planQuery,
+	previousRow,
 	sortRawRows,
+	timeBound,
+	timeFieldOf,
 	withComment
 } from './plan.js'
+import { MAX_GROUPING_SET_COLUMNS } from './query.js'
 import { type Shared, share } from './share.js'
 
 type Row = Record<string, unknown>
@@ -99,82 +104,24 @@ type PendingEntry = {
 	onAbort?: (() => void) | undefined
 }
 
-const MAX_GROUPING_SET_COLS = 16
+type Span = { startMs: number; endMs: number }
+
+/** Output alias -> the shared statement's column holding it, for one query. */
+type Projection = Map<string, string>
+
 const MAX_GROUPING_SET_ROWS = 1000
 
-const andNodes = (items: readonly ExprNode[]): ExprNode =>
-	items.length === 1 && items[0]
-		? items[0]
-		: { kind: 'logical', op: 'and', items: [...items] }
-
-const timeBoundParam = (
-	field: { readonly columnType?: 'timestamp' | 'date' | undefined },
-	date: Date,
-	timezone: string
-): ExprNode => ({
-	kind: 'param',
-	value: field.columnType === 'date' ? localDate(date, timezone) : date
-})
-
-/** Deterministic JSON string with sorted object keys (cycle-safe for TableRef). */
-function canonicalJson(value: unknown): string {
-	if (value === null) return 'null'
-	const t = typeof value
-	if (t === 'string' || t === 'number' || t === 'boolean') {
-		return JSON.stringify(value)
-	}
-	if (t !== 'object') return 'undefined'
-	if (value instanceof Date) return JSON.stringify(value.toISOString())
-	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-	const record = value as Record<string, unknown>
-	// Break cycles in joined TableRef (`table.join.on` references `table`).
-	if ('name' in record && 'alias' in record && 'join' in record) {
-		const ref = value as TableRef
-		return `{"alias":${JSON.stringify(ref.alias ?? null)},"name":${JSON.stringify(ref.name)},"schema":${JSON.stringify(ref.schema ?? null)}}`
-	}
-	const keys = Object.keys(record).sort()
-	const parts: string[] = []
-	for (const key of keys) {
-		const val = record[key]
-		if (val === undefined) continue
-		parts.push(`${JSON.stringify(key)}:${canonicalJson(val)}`)
-	}
-	return `{${parts.join(',')}}`
-}
-
-/** Stable identifier for the join tables a set of expressions pulls in. */
-function joinSignature(
-	dataset: AnyDataset,
-	nodes: readonly ExprNode[],
-	virtualJoins: readonly JoinClause[],
-	where: readonly ExprNode[]
-): string {
-	const joins = collectJoins(nodes, dataset.from, virtualJoins, where)
-	if (joins.length === 0) return ''
-	return joins
-		.map(
-			(join) =>
-				`${join.type}:${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`
-		)
-		.sort()
-		.join('|')
-}
-
+/** Stable identifier for the join tables a request's statement pulls in. */
 function requestJoinSignature(req: BatchRequest): string {
-	const nodes: ExprNode[] = [...req.filterNodes]
+	const groups = groupColumns(req.dataset, req.groupBy, req.timezone)
+	const nodes: ExprNode[] = [
+		...req.filterNodes,
+		...groups.select.map((item) => item.node),
+		...req.measures.map((m) => measureNode(req.dataset, m))
+	]
 	if (req.rowScope) nodes.push(req.rowScope)
 	if (req.dataset.scope) nodes.push(req.dataset.scope)
 	if (req.dataset.tenantColumn) nodes.push(req.dataset.tenantColumn)
-	const virtualJoins: JoinClause[] = []
-	for (const key of req.groupBy) {
-		const dim = dimensionNodes(req.dataset, key, req.timezone)
-		nodes.push(dim.key)
-		if (dim.label) nodes.push(dim.label)
-		if (dim.virtualJoin) virtualJoins.push(dim.virtualJoin)
-	}
-	for (const m of req.measures) {
-		nodes.push(measureNode(req.dataset, m))
-	}
 	if (
 		req.dataset.currencyColumn &&
 		moneyLeafMeasures(req.dataset, req.measures).length > 0
@@ -185,20 +132,103 @@ function requestJoinSignature(req: BatchRequest): string {
 		...baseWhere(req.dataset, req.tenant, null, req.rowScope),
 		...req.filterNodes
 	]
-	return joinSignature(req.dataset, nodes, virtualJoins, where)
+	return collectJoins(nodes, req.dataset.from, groups.virtualJoins, where)
+		.map(
+			(join) =>
+				`${join.type}:${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`
+		)
+		.sort()
+		.join('|')
 }
 
-function spanOf(req: BatchRequest): { startMs: number; endMs: number } {
+function spanOf(req: BatchRequest): Span {
 	if (!req.period) {
 		return {
 			startMs: Number.NEGATIVE_INFINITY,
 			endMs: Number.POSITIVE_INFINITY
 		}
 	}
-	const startMs = req.previous
-		? req.previous.start.getTime()
-		: req.period.start.getTime()
-	return { startMs, endMs: req.period.end.getTime() }
+	return {
+		startMs: (req.previous ?? req.period).start.getTime(),
+		endMs: req.period.end.getTime()
+	}
+}
+
+type Slice = {
+	current: ExprNode[]
+	previous: ExprNode[] | null
+	/** True when the slice counts exactly what the shared statement does. */
+	whole: boolean
+}
+
+/**
+ * The conditions that narrow a scan of `span` down to `req`'s rows: its `extra` filters and
+ * whichever of its period bounds the span does not already apply. A comparison has a current
+ * and a previous slice.
+ */
+function sliceOf(
+	req: BatchRequest,
+	extra: readonly ExprNode[],
+	span: Span
+): Slice {
+	const { period, previous } = req
+	const own = spanOf(req)
+	const whole =
+		extra.length === 0 &&
+		own.startMs === span.startMs &&
+		own.endMs === span.endMs
+	if (!period) return { current: [...extra], previous: null, whole }
+	const field = timeFieldOf(req.dataset, req.query.time)
+	const within = ({ start, end }: ResolvedPeriod): ExprNode[] => [
+		...extra,
+		...(start.getTime() > span.startMs
+			? [timeBound(field, '>=', start, req.timezone)]
+			: []),
+		...(end.getTime() < span.endMs
+			? [timeBound(field, '<', end, req.timezone)]
+			: [])
+	]
+	return {
+		current: within(period),
+		previous: previous && within(previous),
+		whole
+	}
+}
+
+/** Adds `measures` over `slice` to `columns`, returning where to read them. */
+function addSlice(
+	columns: ReturnType<typeof measureColumns>,
+	measures: readonly string[],
+	slice: Slice
+): Projection {
+	const projection: Projection = new Map()
+	const add = (where: ExprNode | null, previous: boolean) => {
+		for (const read of [
+			columns.measures(measures, where, previous, slice.whole),
+			columns.currencies(measures, where, previous, slice.whole)
+		]) {
+			for (const [alias, column] of read) projection.set(alias, column)
+		}
+	}
+	add(slice.current.length > 0 ? and(slice.current) : null, false)
+	if (slice.previous) add(and(slice.previous), true)
+	return projection
+}
+
+function project(row: Row, projection: Projection): Row {
+	const out: Row = {}
+	for (const [alias, column] of projection) out[alias] = row[column]
+	return out
+}
+
+/** The filters of `req` that a shared statement's WHERE does not apply. */
+function extraFilters(
+	req: BatchRequest,
+	shared: ReadonlySet<string>
+): ExprNode[] {
+	return req.filterNodes.filter(
+		(_, i) => !shared.has(req.filterKeys[i] as string)
+	)
 }
 
 function sortedFilterKey(filterKeys: readonly string[]): string {
@@ -496,15 +526,15 @@ export class BatchPlanner {
 		const partitions = new Map<string, PendingEntry[]>()
 		for (const entry of live) {
 			const req = entry.request
-			const key = canonicalJson({
-				dataset: req.dataset.key,
-				rollup: req.rollupKey ?? null,
-				tenant: req.tenantKey,
-				timezone: req.timezone,
-				rowScope: req.rowScopeKey,
-				currency: req.currencyKey,
-				time: req.query.time
-			})
+			const key = JSON.stringify([
+				req.dataset.key,
+				req.rollupKey ?? null,
+				req.tenantKey,
+				req.timezone,
+				req.rowScopeKey,
+				req.currencyKey,
+				req.query.time
+			])
 			let list = partitions.get(key)
 			if (!list) {
 				list = []
@@ -518,175 +548,64 @@ export class BatchPlanner {
 		}
 	}
 
-	private planPartition(rawEntries: PendingEntry[]): void {
-		if (rawEntries.length === 1) {
-			const only = rawEntries[0]
-			if (only) runSolo(only)
-			return
-		}
-
-		// Step 1: Separate coalesceable (one-pass for this dialect) vs multi-pass entries,
-		// splitting mixed ungrouped requests on Postgres when another one-pass request can share.
+	private planPartition(entries: PendingEntry[]): void {
+		// A measure that is not one pass for the dialect costs as much in a shared statement as
+		// alone, and alone it runs side by side with the rest.
 		const coalesceable: PendingEntry[] = []
-		const multiPassOnly: PendingEntry[] = []
-		const mixedCandidates: {
+		const mixed: {
 			entry: PendingEntry
 			onePass: string[]
 			multiPass: string[]
 		}[] = []
-
-		for (const entry of rawEntries) {
-			const req = entry.request
-			if (req.query.groupingSets !== null) {
+		for (const entry of entries) {
+			const { dataset, dialect, measures, grouped } = entry.request
+			const onePass = measures.filter((m) => isOnePass(dataset, m, dialect))
+			if (onePass.length === measures.length) {
+				coalesceable.push(entry)
+			} else if (!grouped && onePass.length > 0) {
+				const multiPass = measures.filter((m) => !onePass.includes(m))
+				mixed.push({ entry, onePass, multiPass })
+			} else {
+				runSolo(entry)
+			}
+		}
+		// The one-pass half of a mixed ungrouped query can join a one-pass sibling's statement
+		// (and give a grouping-sets scan its second set); without a sibling, splitting only adds
+		// a statement.
+		const canShare = coalesceable.length > 0
+		for (const { entry, onePass, multiPass } of mixed) {
+			if (!canShare) {
 				runSolo(entry)
 				continue
 			}
-			const onePass: string[] = []
-			const multiPass: string[] = []
-			for (const m of req.measures) {
-				if (isOnePass(req.dataset, m, req.dialect)) onePass.push(m)
-				else multiPass.push(m)
-			}
-			if (multiPass.length === 0) {
-				coalesceable.push(entry)
-			} else if (!req.grouped && onePass.length > 0) {
-				mixedCandidates.push({ entry, onePass, multiPass })
-			} else {
-				multiPassOnly.push(entry)
-			}
+			const [onePassEntry, multiPassEntry] = splitEntry(entry, [
+				onePass,
+				multiPass
+			])
+			if (onePassEntry) coalesceable.push(onePassEntry)
+			if (multiPassEntry) runSolo(multiPassEntry)
 		}
-
-		// Only split a mixed ungrouped query when there is already a coalesceable one-pass sibling
-		// (or >= 2 mixed candidates that can share their one-pass portion together).
-		const canShareOnePass =
-			coalesceable.length > 0 || mixedCandidates.length > 1
-		for (const { entry, onePass, multiPass } of mixedCandidates) {
-			if (!canShareOnePass) {
-				multiPassOnly.push(entry)
-				continue
-			}
-			const req = entry.request
-			if (entry.onAbort && req.signal) {
-				req.signal.removeEventListener('abort', entry.onAbort)
-				entry.onAbort = undefined
-			}
-			let onePassRows: readonly Row[] | null = null
-			let multiPassRows: readonly Row[] | null = null
-			let failed = false
-			const finish = () => {
-				if (failed || !onePassRows || !multiPassRows) return
-				const merged: Row = {
-					...(onePassRows[0] ?? {}),
-					...(multiPassRows[0] ?? {})
-				}
-				entry.resolve([merged])
-			}
-			const onError = (err: unknown) => {
-				if (failed) return
-				failed = true
-				entry.reject(err)
-			}
-			const resolvedQueryBase: NormalizedQuery = {
-				...req.query,
-				filters: [...req.filters]
-			}
-			const onePassReq: BatchRequest = {
-				...req,
-				measures: onePass,
-				alone: () =>
-					req.previous && req.period
-						? {
-								...req.alone(),
-								select: buildComparisonSelect(req, onePass)
-							}
-						: planQuery(
-								req.dataset,
-								{ ...resolvedQueryBase, measures: onePass },
-								{
-									tenant: req.tenant,
-									timezone: req.timezone,
-									period: req.period,
-									now: req.now,
-									resolvedValues: new Map(),
-									rowScope: req.rowScope
-								},
-								false
-							)
-			}
-			const multiPassReq: BatchRequest = {
-				...req,
-				measures: multiPass,
-				alone: () =>
-					req.previous && req.period
-						? {
-								...req.alone(),
-								select: buildComparisonSelect(req, multiPass)
-							}
-						: planQuery(
-								req.dataset,
-								{ ...resolvedQueryBase, measures: multiPass },
-								{
-									tenant: req.tenant,
-									timezone: req.timezone,
-									period: req.period,
-									now: req.now,
-									resolvedValues: new Map(),
-									rowScope: req.rowScope
-								},
-								false
-							)
-			}
-			// Keep original abort listener forwarding cleanly onto both halves.
-			const onePassEntry: PendingEntry = {
-				request: onePassReq,
-				resolve: (rows) => {
-					onePassRows = rows
-					finish()
-				},
-				reject: onError,
-				aborted: entry.aborted
-			}
-			const multiPassEntry: PendingEntry = {
-				request: multiPassReq,
-				resolve: (rows) => {
-					multiPassRows = rows
-					finish()
-				},
-				reject: onError,
-				aborted: entry.aborted
-			}
-			coalesceable.push(onePassEntry)
-			multiPassOnly.push(multiPassEntry)
-		}
-
-		for (const entry of multiPassOnly) runSolo(entry)
-		if (coalesceable.length === 0) return
-		if (coalesceable.length === 1) {
-			const only = coalesceable[0]
-			if (only) runSolo(only)
+		if (coalesceable.length < 2) {
+			for (const entry of coalesceable) runSolo(entry)
 			return
 		}
 
-		// Step 2: Merge exact-match grouped entries into GroupedSlots.
+		// Grouped queries over the same groups, sort, filters and period share a statement.
 		const groupedBuckets = new Map<string, PendingEntry[]>()
 		const ungroupedEntries: PendingEntry[] = []
-
 		for (const entry of coalesceable) {
 			const req = entry.request
 			if (!req.grouped) {
 				ungroupedEntries.push(entry)
 				continue
 			}
-			const key = canonicalJson({
-				period: req.period && [
-					req.period.start.getTime(),
-					req.period.end.getTime()
-				],
-				previous: req.previous?.start.getTime() ?? null,
-				groupBy: req.groupBy,
-				sort: req.sort,
-				filters: sortedFilterKey(req.filterKeys)
-			})
+			const key = JSON.stringify([
+				req.period && [req.period.start.getTime(), req.period.end.getTime()],
+				req.previous?.start.getTime() ?? null,
+				req.groupBy,
+				req.sort && [req.sort.by, req.sort.direction],
+				sortedFilterKey(req.filterKeys)
+			])
 			let bucket = groupedBuckets.get(key)
 			if (!bucket) {
 				bucket = []
@@ -699,7 +618,6 @@ export class BatchPlanner {
 		const usedUngrouped = new Set<PendingEntry>()
 		const usedGroupedSlots = new Set<PendingEntry[]>()
 
-		// Step 3: Multi-widget GROUPING SETS scan sharing (Postgres, ClickHouse & rows).
 		const sample = coalesceable[0]?.request
 		if (sample?.dialect.capabilities?.groupingSets && groupedSlots.length > 0) {
 			this.coalesceGroupingSets(
@@ -710,14 +628,11 @@ export class BatchPlanner {
 			)
 		}
 
-		// Step 4: Execute remaining grouped slots (each merges exact-match callers' measures and
-		// runs at `max(limit) + 1`, slicing per caller so different limits still coalesce).
 		for (const slot of groupedSlots) {
 			if (usedGroupedSlots.has(slot)) continue
 			this.runGroupedSlot(slot)
 		}
 
-		// Step 5: Filter-pushed & period-contained ungrouped coalescing.
 		const remainingUngrouped = ungroupedEntries.filter(
 			(entry) => !usedUngrouped.has(entry)
 		)
@@ -726,25 +641,29 @@ export class BatchPlanner {
 		}
 	}
 
+	/**
+	 * Runs exact-match grouped callers as one statement with every caller's measures at
+	 * `max(limit) + 1`, slicing per caller so different limits still share it.
+	 */
 	private runGroupedSlot(entries: PendingEntry[]): void {
-		if (entries.length === 1) {
-			const only = entries[0]
-			if (only) runSolo(only)
-			return
-		}
 		const first = entries[0]?.request
 		if (!first) return
-		const allMeasures = new Set<string>()
-		let maxLimit = first.limit
-		for (const entry of entries) {
-			if (entry.request.limit > maxLimit) maxLimit = entry.request.limit
-			for (const m of entry.request.measures) allMeasures.add(m)
+		if (entries.length === 1) {
+			runSolo(entries[0] as PendingEntry)
+			return
 		}
-		const orderedMeasures = Object.keys(first.dataset.measures).filter((key) =>
-			allMeasures.has(key)
-		)
+		const measures = new Set<string>()
+		let maxLimit = first.limit
+		for (const { request } of entries) {
+			maxLimit = Math.max(maxLimit, request.limit)
+			for (const m of request.measures) measures.add(m)
+		}
 		const statement = withComment(
-			buildGroupedStatement(first, orderedMeasures, maxLimit),
+			plannedStatement(
+				first,
+				definitionOrder(first.dataset, measures),
+				maxLimit
+			),
 			entries.some((e) => e.request.commentTags),
 			first.dataset.key,
 			entries.map((e) => e.request.metric)
@@ -768,27 +687,22 @@ export class BatchPlanner {
 		usedGroupedSlots: Set<PendingEntry[]>,
 		usedUngrouped: Set<PendingEntry>
 	): void {
-		type Candidate = {
-			kind: 'grouped' | 'ungrouped'
-			entries: PendingEntry[]
-			lead: BatchRequest
-			joinSig: string
-			filterKey: string
-			periodKey: string
-		}
-
-		const periodKeyOf = (req: BatchRequest): string => {
-			if (req.previous && req.period) {
-				return `cmp:${req.previous.start.getTime()}:${req.period.start.getTime()}:${req.period.end.getTime()}`
-			}
-			return req.period
-				? `std:${req.period.start.getTime()}:${req.period.end.getTime()}`
-				: 'all'
-		}
+		type Candidate = { entries: PendingEntry[]; lead: BatchRequest }
+		const setKey = (c: Candidate) => c.lead.groupBy.join(',')
 
 		const byScan = new Map<string, Candidate[]>()
 		const addCandidate = (candidate: Candidate) => {
-			const key = `${candidate.periodKey}\u0001${candidate.filterKey}\u0001${candidate.joinSig}`
+			const { lead } = candidate
+			const window = !lead.period
+				? 'all'
+				: lead.previous
+					? `cmp:${lead.previous.start.getTime()}:${lead.period.start.getTime()}:${lead.period.end.getTime()}`
+					: `std:${lead.period.start.getTime()}:${lead.period.end.getTime()}`
+			const key = [
+				window,
+				sortedFilterKey(lead.filterKeys),
+				requestJoinSignature(lead)
+			].join('\u0001')
 			let list = byScan.get(key)
 			if (!list) {
 				list = []
@@ -799,440 +713,144 @@ export class BatchPlanner {
 
 		for (const slot of groupedSlots) {
 			const lead = slot[0]?.request
-			if (!lead) continue
-			// Bounded cardinality only, no many-to-many.
 			if (
+				!lead ||
 				lead.hasManyToMany ||
 				lead.maxGroups > MAX_GROUPING_SET_ROWS ||
 				!slot.every((e) => e.request.isBounded)
 			) {
 				continue
 			}
-			addCandidate({
-				kind: 'grouped',
-				entries: slot,
-				lead,
-				joinSig: requestJoinSignature(lead),
-				filterKey: sortedFilterKey(lead.filterKeys),
-				periodKey: periodKeyOf(lead)
-			})
+			addCandidate({ entries: slot, lead })
 		}
-
 		for (const entry of ungroupedEntries) {
-			const lead = entry.request
-			addCandidate({
-				kind: 'ungrouped',
-				entries: [entry],
-				lead,
-				joinSig: requestJoinSignature(lead),
-				filterKey: sortedFilterKey(lead.filterKeys),
-				periodKey: periodKeyOf(lead)
-			})
+			addCandidate({ entries: [entry], lead: entry.request })
 		}
 
 		for (const candidates of byScan.values()) {
-			// Count distinct grouping sets in this scan bucket.
-			const distinctSets = new Set<string>()
-			for (const c of candidates) {
-				distinctSets.add(c.kind === 'ungrouped' ? '' : c.lead.groupBy.join(','))
-			}
-			if (distinctSets.size < 2) continue
-
-			// Verify column count and total bounded rows fit within caps.
+			if (new Set(candidates.map(setKey)).size < 2) continue
 			const lead = candidates[0]?.lead
 			if (!lead) continue
-			const groupDims: string[] = []
-			const seenDim = new Set<string>()
-			let totalBoundedRows = 0
-			const picked: Candidate[] = []
 
+			// Take candidates while the grouping columns and bounded rows fit.
+			const groupDims: string[] = []
+			let columnCount = 0
+			let rowCount = 0
+			const picked: Candidate[] = []
 			for (const candidate of candidates) {
-				const addedDims = candidate.lead.groupBy.filter((d) => !seenDim.has(d))
-				let extraCols = 0
-				for (const d of addedDims) {
-					const nodes = dimensionNodes(lead.dataset, d, lead.timezone)
-					extraCols += nodes.label ? 2 : 1
-				}
-				const currentCols = countGroupCols(
-					lead.dataset,
-					groupDims,
-					lead.timezone
+				const added = candidate.lead.groupBy.filter(
+					(d) => !groupDims.includes(d)
 				)
-				if (currentCols + extraCols > MAX_GROUPING_SET_COLS) continue
+				const addedColumns = groupColumns(lead.dataset, added, lead.timezone)
+					.select.length
 				if (
-					totalBoundedRows + candidate.lead.maxGroups >
-					MAX_GROUPING_SET_ROWS
+					columnCount + addedColumns > MAX_GROUPING_SET_COLUMNS ||
+					rowCount + candidate.lead.maxGroups > MAX_GROUPING_SET_ROWS
 				) {
 					continue
 				}
-				for (const d of addedDims) {
-					seenDim.add(d)
-					groupDims.push(d)
-				}
-				totalBoundedRows += candidate.lead.maxGroups
+				groupDims.push(...added)
+				columnCount += addedColumns
+				rowCount += candidate.lead.maxGroups
 				picked.push(candidate)
 			}
+			if (new Set(picked.map(setKey)).size < 2) continue
 
-			// Re-verify >= 2 distinct grouping sets survived caps.
-			const pickedSets = new Set<string>()
-			for (const c of picked) {
-				pickedSets.add(c.kind === 'ungrouped' ? '' : c.lead.groupBy.join(','))
-			}
-			if (pickedSets.size < 2) continue
-
-			const isCompared = Boolean(lead.previous && lead.period)
-			const timeField = lead.dataset.time[lead.query.time]
-			if (isCompared && !timeField) continue
-
-			// Also absorb any filtered/sub-period (or uncompared-inside-compared) ungrouped KPIs
-			// whose scan is contained in this scan without widening it!
-			const leadSpan = spanOf(lead)
-			const leadFilterSet = new Set(lead.filterKeys)
-			const leadJoinSig = requestJoinSignature(lead)
-			const absorbedSlices: {
+			// Also absorb ungrouped KPIs whose rows this scan already reads, as slices of `()`.
+			const span = spanOf(lead)
+			const shared = new Set(lead.filterKeys)
+			const joinSig = requestJoinSignature(lead)
+			const absorbed: {
 				entry: PendingEntry
-				currWhere: ExprNode | null
-				prevWhere: ExprNode | null
+				slice: Slice
 			}[] = []
 			for (const entry of ungroupedEntries) {
 				if (usedUngrouped.has(entry)) continue
 				if (picked.some((c) => c.entries.includes(entry))) continue
 				const req = entry.request
-				if (!isCompared && req.previous !== null) continue
+				if (!lead.previous && req.previous) continue
 				const reqSpan = spanOf(req)
-				if (
-					reqSpan.startMs < leadSpan.startMs ||
-					reqSpan.endMs > leadSpan.endMs
-				) {
+				if (reqSpan.startMs < span.startMs || reqSpan.endMs > span.endMs) {
 					continue
 				}
-				if (requestJoinSignature(req) !== leadJoinSig) continue
-				// Must carry all of lead's filters (so zero scan widening).
-				const reqFilterSet = new Set(req.filterKeys)
-				let superset = true
-				for (const fk of leadFilterSet) {
-					if (!reqFilterSet.has(fk)) {
-						superset = false
-						break
-					}
-				}
-				if (!superset) continue
-				const extraNodes: ExprNode[] = []
-				for (let i = 0; i < req.filterKeys.length; i++) {
-					const fk = req.filterKeys[i]
-					const fn = req.filterNodes[i]
-					if (fk !== undefined && fn && !leadFilterSet.has(fk)) {
-						extraNodes.push(fn)
-					}
-				}
-				if (hasExistsNode(extraNodes)) continue
-				const reqTime = req.dataset.time[req.query.time]
-				if (req.previous && req.period && reqTime) {
-					const currNodes: ExprNode[] = [
-						...extraNodes,
-						{
-							kind: 'compare',
-							op: '>=',
-							left: reqTime.column,
-							right: timeBoundParam(reqTime, req.period.start, req.timezone)
-						}
-					]
-					if (req.period.end.getTime() < leadSpan.endMs) {
-						currNodes.push({
-							kind: 'compare',
-							op: '<',
-							left: reqTime.column,
-							right: timeBoundParam(reqTime, req.period.end, req.timezone)
-						})
-					}
-					const prevNodes: ExprNode[] = [
-						...extraNodes,
-						{
-							kind: 'compare',
-							op: '<',
-							left: reqTime.column,
-							right: timeBoundParam(reqTime, req.period.start, req.timezone)
-						}
-					]
-					if (req.previous.start.getTime() > leadSpan.startMs) {
-						prevNodes.push({
-							kind: 'compare',
-							op: '>=',
-							left: reqTime.column,
-							right: timeBoundParam(reqTime, req.previous.start, req.timezone)
-						})
-					}
-					absorbedSlices.push({
-						entry,
-						currWhere: andNodes(currNodes),
-						prevWhere: andNodes(prevNodes)
-					})
-				} else {
-					const currNodes: ExprNode[] = [...extraNodes]
-					if (req.period && reqTime) {
-						if (reqSpan.startMs > leadSpan.startMs) {
-							currNodes.push({
-								kind: 'compare',
-								op: '>=',
-								left: reqTime.column,
-								right: timeBoundParam(reqTime, req.period.start, req.timezone)
-							})
-						}
-						if (reqSpan.endMs < leadSpan.endMs) {
-							currNodes.push({
-								kind: 'compare',
-								op: '<',
-								left: reqTime.column,
-								right: timeBoundParam(reqTime, req.period.end, req.timezone)
-							})
-						}
-					}
-					if (currNodes.length > 0) {
-						absorbedSlices.push({
-							entry,
-							currWhere: andNodes(currNodes),
-							prevWhere: null
-						})
-					}
+				if (requestJoinSignature(req) !== joinSig) continue
+				if (![...shared].every((key) => req.filterKeys.includes(key))) continue
+				const extra = extraFilters(req, shared)
+				if (hasExistsNode(extra)) continue
+				const slice = sliceOf(req, extra, span)
+				if (slice.current.length > 0 || slice.previous) {
+					absorbed.push({ entry, slice })
 				}
 			}
 
-			// Build unified GROUPING SETS SelectStatement.
-			const select: SelectItem[] = []
-			const dimToSelectIndexes = new Map<string, number[]>()
-			for (const dimKey of groupDims) {
-				const nodes = dimensionNodes(lead.dataset, dimKey, lead.timezone)
-				const indexes = [select.length]
-				select.push({ alias: columnAlias.groupKey(dimKey), node: nodes.key })
-				if (nodes.label) {
-					indexes.push(select.length)
-					select.push({
-						alias: columnAlias.groupLabel(dimKey),
-						node: nodes.label
-					})
-				}
-				dimToSelectIndexes.set(dimKey, indexes)
-			}
-			const totalGroupCols = select.length
-
-			const groupingSets: number[][] = []
-			const setKeyToGid = new Map<string, number>()
-			const registerSet = (dims: readonly string[]): number => {
-				const key = dims.join(',')
-				const existing = setKeyToGid.get(key)
-				if (existing !== undefined) return existing
-				const indexes: number[] = []
-				for (const d of dims) {
-					const idxs = dimToSelectIndexes.get(d)
-					if (idxs) indexes.push(...idxs)
-				}
-				const gid = groupingSetBitmask(totalGroupCols, indexes)
-				groupingSets.push(indexes)
-				setKeyToGid.set(key, gid)
-				return gid
-			}
-
-			const entryToGid = new Map<PendingEntry, number>()
-			const entrySliceAliases = new Map<
-				PendingEntry,
-				{
-					curr: Map<string, string>
-					prev: Map<string, string>
-					extra: Map<string, string>
-				}
-			>()
-			const baseMeasures = new Set<string>()
-			let hasGroupedCandidate = false
-
+			const groups = groupColumns(lead.dataset, groupDims, lead.timezone)
+			const sets = groupingSets(groups)
+			const columns = measureColumns(lead.dataset, [...groups.select])
+			const gidOf = new Map<PendingEntry, number>()
+			const measures = new Set<string>()
 			for (const candidate of picked) {
-				const gid = registerSet(
-					candidate.kind === 'ungrouped' ? [] : candidate.lead.groupBy
-				)
+				const gid = sets.register(candidate.lead.groupBy)
 				for (const entry of candidate.entries) {
-					entryToGid.set(entry, gid)
-					for (const m of entry.request.measures) baseMeasures.add(m)
+					gidOf.set(entry, gid)
+					for (const m of entry.request.measures) measures.add(m)
 				}
-				if (candidate.kind === 'grouped') {
-					hasGroupedCandidate = true
+				if (candidate.lead.grouped) {
 					usedGroupedSlots.add(candidate.entries)
 				} else {
 					for (const entry of candidate.entries) usedUngrouped.add(entry)
 				}
 			}
-
-			// Ensure `()` grouping set exists if any filtered/sub-period KPI was absorbed.
-			const emptyGid = absorbedSlices.length > 0 ? registerSet([]) : -1
-
-			const orderedBaseMeasures = Object.keys(lead.dataset.measures).filter(
-				(key) => baseMeasures.has(key)
-			)
-			const dedupedSlices = new Map<string, string>()
-			const registerRawSlice = (
-				dedupePrefix: string,
-				node: ExprNode,
-				preferredAlias: string | null
-			): string => {
-				const dedupe = `${dedupePrefix}\u0000${canonicalJson(node)}`
-				const existing = dedupedSlices.get(dedupe)
-				if (existing) return existing
-				const alias =
-					preferredAlias &&
-					!select.some((item) => item.alias === preferredAlias)
-						? preferredAlias
-						: `s${sliceCounter++}_${dedupePrefix}`
-				dedupedSlices.set(dedupe, alias)
-				select.push({ alias, node })
-				return alias
-			}
-			const registerSlice = (
-				m: string,
-				sliceWhere: ExprNode,
-				preferredAlias: string | null
-			): string =>
-				registerRawSlice(
-					m,
-					onlyWhere(measureNode(lead.dataset, m), sliceWhere),
-					preferredAlias
+			const ordered = definitionOrder(lead.dataset, measures)
+			if (lead.previous && lead.period) {
+				addComparisonColumns(
+					columns,
+					ordered,
+					timeFieldOf(lead.dataset, lead.query.time),
+					lead.period.start,
+					lead.timezone,
+					picked.some((c) => c.lead.grouped)
 				)
-			let sliceCounter = 0
-
-			if (isCompared && lead.period && timeField) {
-				const currBound: ExprNode = {
-					kind: 'compare',
-					op: '>=',
-					left: timeField.column,
-					right: timeBoundParam(timeField, lead.period.start, lead.timezone)
-				}
-				const prevBound: ExprNode = {
-					kind: 'compare',
-					op: '<',
-					left: timeField.column,
-					right: timeBoundParam(timeField, lead.period.start, lead.timezone)
-				}
-				if (hasGroupedCandidate) {
-					select.push(
-						{
-							alias: GROUPING_CURRENT_COUNT,
-							node: {
-								kind: 'aggregate',
-								fn: 'count',
-								arg: null,
-								where: currBound
-							}
-						},
-						{
-							alias: GROUPING_PREVIOUS_COUNT,
-							node: {
-								kind: 'aggregate',
-								fn: 'count',
-								arg: null,
-								where: prevBound
-							}
-						}
-					)
-				}
-				for (const key of orderedBaseMeasures) {
-					registerSlice(key, currBound, columnAlias.measure(key))
-					registerSlice(key, prevBound, columnAlias.previousMeasure(key))
-				}
-				for (const item of currencySelectItems(
-					lead.dataset,
-					orderedBaseMeasures,
-					{ extraWhere: currBound }
-				)) {
-					registerRawSlice(item.alias, item.node, item.alias)
-				}
-				for (const item of currencySelectItems(
-					lead.dataset,
-					orderedBaseMeasures,
-					{ extraWhere: prevBound, previous: true }
-				)) {
-					registerRawSlice(item.alias, item.node, item.alias)
-				}
 			} else {
-				for (const key of orderedBaseMeasures) {
-					select.push({
-						alias: columnAlias.measure(key),
-						node: measureNode(lead.dataset, key)
-					})
-				}
-				select.push(...currencySelectItems(lead.dataset, orderedBaseMeasures))
+				columns.measures(ordered, null)
+				columns.currencies(ordered, null)
 			}
 
-			for (const { entry, currWhere, prevWhere } of absorbedSlices) {
+			const projections = new Map<PendingEntry, Projection>()
+			const emptyGid = absorbed.length > 0 ? sets.register([]) : -1
+			for (const { entry, slice } of absorbed) {
 				usedUngrouped.add(entry)
-				entryToGid.set(entry, emptyGid)
-				const currMap = new Map<string, string>()
-				const prevMap = new Map<string, string>()
-				const extraMap = new Map<string, string>()
-				for (const m of entry.request.measures) {
-					if (currWhere) {
-						currMap.set(m, registerSlice(m, currWhere, null))
-					}
-					if (prevWhere) {
-						prevMap.set(m, registerSlice(m, prevWhere, null))
-					}
-				}
-				if (currWhere) {
-					for (const item of currencySelectItems(
-						lead.dataset,
-						entry.request.measures,
-						{ extraWhere: currWhere }
-					)) {
-						extraMap.set(
-							item.alias,
-							registerRawSlice(item.alias, item.node, null)
-						)
-					}
-				}
-				if (prevWhere) {
-					for (const item of currencySelectItems(
-						lead.dataset,
-						entry.request.measures,
-						{ extraWhere: prevWhere, previous: true }
-					)) {
-						extraMap.set(
-							item.alias,
-							registerRawSlice(item.alias, item.node, null)
-						)
-					}
-				}
-				entrySliceAliases.set(entry, {
-					curr: currMap,
-					prev: prevMap,
-					extra: extraMap
-				})
+				gidOf.set(entry, emptyGid)
+				projections.set(entry, addSlice(columns, entry.request.measures, slice))
+			}
+			if (columns.select.length === groups.select.length) {
+				columns.select.push(ROW_COUNT)
 			}
 
-			if (select.length === totalGroupCols) select.push(ROW_COUNT)
-
-			const allEntries: PendingEntry[] = [
+			const allEntries = [
 				...picked.flatMap((c) => c.entries),
-				...absorbedSlices.map((s) => s.entry)
+				...absorbed.map((s) => s.entry)
 			]
-
 			const statement = withComment(
 				{
 					from: lead.dataset.from,
 					virtualJoins: [],
-					where: intersectTimeBounds([
+					where: [
 						...baseWhere(
 							lead.dataset,
 							lead.tenant,
 							lead.period && {
 								time: lead.query.time,
-								start: lead.previous ? lead.previous.start : lead.period.start,
+								start: (lead.previous ?? lead.period).start,
 								end: lead.period.end,
-								from: lead.previous ? lead.previous.from : lead.period.from,
-								to: lead.period.to
+								timezone: lead.timezone
 							},
 							lead.rowScope
 						),
 						...lead.filterNodes
-					]),
-					select,
+					],
+					select: columns.select,
 					groupBy: [],
-					groupingSets,
+					groupingSets: sets.sets,
 					orderBy: [],
 					limit: null,
 					now: lead.now
@@ -1246,37 +864,24 @@ export class BatchPlanner {
 				allEntries,
 				(signal) => lead.execute(statement, signal),
 				(entry, rows) => {
-					const expectedGid = entryToGid.get(entry) ?? 0
+					const gid = gidOf.get(entry)
 					const matched = rows.filter(
-						(row) =>
-							lead.dialect.decodeNumber(row[GROUPING_MASK_ALIAS]) ===
-							expectedGid
+						(row) => lead.dialect.decodeNumber(row[GROUPING_MASK_ALIAS]) === gid
 					)
-					const sliceMap = entrySliceAliases.get(entry)
-					if (!entry.request.grouped) {
-						const sourceRow = matched[0] ?? {}
-						if (!sliceMap) return [sourceRow]
-						const projected: Row = {}
-						for (const [m, alias] of sliceMap.curr) {
-							projected[columnAlias.measure(m)] = sourceRow[alias]
-						}
-						for (const [m, alias] of sliceMap.prev) {
-							projected[columnAlias.previousMeasure(m)] = sourceRow[alias]
-						}
-						for (const [targetAlias, srcAlias] of sliceMap.extra) {
-							projected[targetAlias] = sourceRow[srcAlias]
-						}
-						return [projected]
+					const req = entry.request
+					if (!req.grouped) {
+						const row = matched[0] ?? {}
+						const projection = projections.get(entry)
+						return [projection ? project(row, projection) : row]
 					}
 					// Compared grouped entries are split + sorted by `splitGroupedComparisonRows`.
-					if (entry.request.previous) return matched
-					const sorted = sortRawRows(
-						entry.request.dataset,
-						entry.request.query,
+					if (req.previous) return matched
+					return sortRawRows(
+						req.dataset,
+						req.query,
 						matched,
-						entry.request.dialect
-					)
-					return sorted.slice(0, entry.request.limit + 1)
+						req.dialect
+					).slice(0, req.limit + 1)
 				}
 			)
 		}
@@ -1287,86 +892,61 @@ export class BatchPlanner {
 	 * (`FILTER (WHERE ...)` / `-If`), never widening the scanned row set.
 	 */
 	private coalesceUngrouped(entries: PendingEntry[]): void {
-		type Info = {
-			entry: PendingEntry
-			span: { startMs: number; endMs: number }
-			spanWidth: number
-			joinSig: string
-			filterSet: ReadonlySet<string>
-			filterByKey: ReadonlyMap<string, ExprNode>
-		}
-
-		const infos: Info[] = entries.map((entry) => {
+		const infos = entries.map((entry) => {
 			const req = entry.request
-			const span = spanOf(req)
-			const filterByKey = new Map<string, ExprNode>()
-			for (let i = 0; i < req.filterKeys.length; i++) {
-				const k = req.filterKeys[i]
-				const n = req.filterNodes[i]
-				if (k !== undefined && n) filterByKey.set(k, n)
-			}
 			return {
 				entry,
-				span,
-				spanWidth: span.endMs - span.startMs,
+				span: spanOf(req),
 				joinSig: requestJoinSignature(req),
-				filterSet: new Set(req.filterKeys),
-				filterByKey
+				filterSet: new Set(req.filterKeys)
 			}
 		})
 
 		// Widest spans first, then fewest filters first so unfiltered queries anchor clusters.
+		const width = (span: Span) => span.endMs - span.startMs
 		infos.sort(
-			(a, b) => b.spanWidth - a.spanWidth || a.filterSet.size - b.filterSet.size
+			(a, b) =>
+				width(b.span) - width(a.span) || a.filterSet.size - b.filterSet.size
 		)
 
-		type Cluster = {
-			span: { startMs: number; endMs: number }
-			joinSig: string
-			commonKeys: Set<string>
-			items: Info[]
+		// The filters `cluster` would keep in WHERE with `info` in it, or null if it cannot join.
+		const joinedFilters = (
+			cluster: UngroupedCluster,
+			info: (typeof infos)[number]
+		): Set<string> | null => {
+			if (cluster.joinSig !== info.joinSig) return null
+			if (
+				info.span.startMs < cluster.span.startMs ||
+				info.span.endMs > cluster.span.endMs
+			) {
+				return null
+			}
+			const sameSpan =
+				info.span.startMs === cluster.span.startMs &&
+				info.span.endMs === cluster.span.endMs
+			const common = new Set(
+				[...cluster.commonKeys].filter((key) => info.filterSet.has(key))
+			)
+			// A narrower span joins only with every common filter, so the wider scan never
+			// widens to unfiltered rows.
+			if (!sameSpan && common.size < cluster.commonKeys.size) return null
+			// A filter left out of WHERE moves into FILTER (WHERE ...), where `exists` is costly.
+			const members = [...cluster.entries, info.entry]
+			return members.some((member) =>
+				hasExistsNode(extraFilters(member.request, common))
+			)
+				? null
+				: common
 		}
-		const clusters: Cluster[] = []
 
+		const clusters: UngroupedCluster[] = []
 		for (const info of infos) {
 			let placed = false
 			for (const cluster of clusters) {
-				if (cluster.joinSig !== info.joinSig) continue
-				if (
-					info.span.startMs < cluster.span.startMs ||
-					info.span.endMs > cluster.span.endMs
-				) {
-					continue
-				}
-				const sameSpan =
-					info.span.startMs === cluster.span.startMs &&
-					info.span.endMs === cluster.span.endMs
-
-				// Compute new filter intersection.
-				const nextCommon = new Set<string>()
-				for (const key of cluster.commonKeys) {
-					if (info.filterSet.has(key)) nextCommon.add(key)
-				}
-
-				// If spans differ, only absorb when info carries all of cluster's common filters
-				// (so we never widen the wider time scan to unfiltered rows).
-				if (!sameSpan && nextCommon.size < cluster.commonKeys.size) continue
-
-				// Verify no non-common filter introduces an `exists` subquery into FILTER (WHERE ...).
-				let hasExtraExists = false
-				for (const member of [...cluster.items, info]) {
-					for (const [key, node] of member.filterByKey) {
-						if (!nextCommon.has(key) && hasExists(node)) {
-							hasExtraExists = true
-							break
-						}
-					}
-					if (hasExtraExists) break
-				}
-				if (hasExtraExists) continue
-
-				cluster.commonKeys = nextCommon
-				cluster.items.push(info)
+				const common = joinedFilters(cluster, info)
+				if (!common) continue
+				cluster.commonKeys = common
+				cluster.entries.push(info.entry)
 				placed = true
 				break
 			}
@@ -1374,410 +954,114 @@ export class BatchPlanner {
 				clusters.push({
 					span: info.span,
 					joinSig: info.joinSig,
-					commonKeys: new Set(info.filterSet),
-					items: [info]
+					commonKeys: info.filterSet,
+					entries: [info.entry]
 				})
 			}
 		}
 
 		for (const cluster of clusters) {
-			if (cluster.items.length === 1) {
-				const only = cluster.items[0]?.entry
-				if (only) runSolo(only)
-				continue
+			if (cluster.entries.length === 1) {
+				runSolo(cluster.entries[0] as PendingEntry)
+			} else {
+				this.runUngroupedCluster(cluster)
 			}
-			this.runUngroupedCluster(cluster)
 		}
 	}
 
-	private runUngroupedCluster(cluster: {
-		span: { startMs: number; endMs: number }
-		commonKeys: Set<string>
-		items: {
-			entry: PendingEntry
-			span: { startMs: number; endMs: number }
-			filterSet: ReadonlySet<string>
-			filterByKey: ReadonlyMap<string, ExprNode>
-		}[]
-	}): void {
-		const anchor = cluster.items[0]?.entry.request
+	private runUngroupedCluster({
+		span,
+		commonKeys,
+		entries
+	}: UngroupedCluster): void {
+		const anchor = entries[0]?.request
 		if (!anchor) return
-		const { dataset, tenant, rowScope, query, now } = anchor
-		const timeField = dataset.time[query.time]
-		const clusterPeriod =
-			Number.isFinite(cluster.span.startMs) &&
-			Number.isFinite(cluster.span.endMs)
-				? {
-						time: query.time,
-						start: new Date(cluster.span.startMs),
-						end: new Date(cluster.span.endMs),
-						from: localDate(new Date(cluster.span.startMs), anchor.timezone),
-						to: addDays(
-							localDate(new Date(cluster.span.endMs), anchor.timezone),
-							-1
-						)
-					}
-				: null
-
-		const where: ExprNode[] = baseWhere(
+		const { dataset } = anchor
+		const where = baseWhere(
 			dataset,
-			tenant,
-			clusterPeriod,
-			rowScope
+			anchor.tenant,
+			Number.isFinite(span.startMs)
+				? {
+						time: anchor.query.time,
+						start: new Date(span.startMs),
+						end: new Date(span.endMs),
+						timezone: anchor.timezone
+					}
+				: null,
+			anchor.rowScope
 		)
 
-		// Common filters shared by every request in the cluster go directly into WHERE.
-		const sortedCommonKeys = [...cluster.commonKeys].sort()
-		for (const key of sortedCommonKeys) {
-			const node = cluster.items[0]?.filterByKey.get(key)
+		// Filters every request shares go into WHERE.
+		for (const key of [...commonKeys].sort()) {
+			const node = anchor.filterNodes[anchor.filterKeys.indexOf(key)]
 			if (node) where.push(node)
 		}
-
-		// If EVERY request has extra filters beyond commonKeys, add a disjunctive OR(...) guard
-		// to WHERE so the database still skips rows that match none of the requests!
-		const extraPredicates: ExprNode[] = []
-		let anyUnfilteredBeyondCommon = false
-		for (const item of cluster.items) {
-			const extras: ExprNode[] = []
-			for (const [key, node] of item.filterByKey) {
-				if (!cluster.commonKeys.has(key)) extras.push(node)
-			}
-			if (extras.length === 0) {
-				anyUnfilteredBeyondCommon = true
-				break
-			}
-			extraPredicates.push(andNodes(extras))
-		}
-		if (!anyUnfilteredBeyondCommon && extraPredicates.length > 0) {
-			const simplified = simplifyDisjunction(extraPredicates)
-			if (simplified) where.push(simplified)
-		}
-
-		// Build deduplicated SELECT items in dataset definition order for unsliced primary measures,
-		// plus scoped aliases (`s0_<key>`) for filtered / sub-period slices.
-		const select: SelectItem[] = []
-		const dedupe = new Map<string, string>()
-		let sliceCounter = 0
-
-		const registerRawColumn = (
-			dedupePrefix: string,
-			node: ExprNode,
-			preferredAlias: string | null
-		): string => {
-			const dedupeKey = `${dedupePrefix}\u0000${canonicalJson(node)}`
-			const existing = dedupe.get(dedupeKey)
-			if (existing) return existing
-			const alias =
-				preferredAlias && !select.some((item) => item.alias === preferredAlias)
-					? preferredAlias
-					: `s${sliceCounter++}_${dedupePrefix}`
-			dedupe.set(dedupeKey, alias)
-			select.push({ alias, node })
-			return alias
-		}
-
-		const registerColumn = (
-			measureKey: string,
-			sliceNodes: readonly ExprNode[],
-			preferredAlias: string | null
-		): string => {
-			const sliceCond = sliceNodes.length > 0 ? andNodes(sliceNodes) : null
-			const baseNode = measureNode(dataset, measureKey)
-			return registerRawColumn(
-				measureKey,
-				sliceCond ? onlyWhere(baseNode, sliceCond) : baseNode,
-				preferredAlias
-			)
-		}
-
-		// Check whether all items share identical unsliced scope (classic fast path: definition order!).
-		const allExactSame = cluster.items.every(
-			(item) =>
-				item.span.startMs === cluster.span.startMs &&
-				item.span.endMs === cluster.span.endMs &&
-				item.filterSet.size === cluster.commonKeys.size &&
-				Boolean(item.entry.request.previous) === Boolean(anchor.previous) &&
-				item.entry.request.period?.start.getTime() ===
-					anchor.period?.start.getTime()
+		// When every request has filters of its own, WHERE still skips rows that match none.
+		const extras = entries.map((entry) =>
+			extraFilters(entry.request, commonKeys)
 		)
-
-		const entryMappings = new Map<
-			PendingEntry,
-			{
-				curr: Map<string, string>
-				prev: Map<string, string>
-				extra: Map<string, string>
-			}
-		>()
-
-		if (allExactSame) {
-			const allMeasures = new Set<string>()
-			for (const item of cluster.items) {
-				for (const m of item.entry.request.measures) allMeasures.add(m)
-			}
-			const ordered = Object.keys(dataset.measures).filter((k) =>
-				allMeasures.has(k)
-			)
-			for (const m of ordered) {
-				if (anchor.previous && anchor.period && timeField) {
-					registerColumn(
-						m,
-						[
-							{
-								kind: 'compare',
-								op: '>=',
-								left: timeField.column,
-								right: timeBoundParam(
-									timeField,
-									anchor.period.start,
-									anchor.timezone
-								)
-							}
-						],
-						columnAlias.measure(m)
-					)
-					registerColumn(
-						m,
-						[
-							{
-								kind: 'compare',
-								op: '<',
-								left: timeField.column,
-								right: timeBoundParam(
-									timeField,
-									anchor.period.start,
-									anchor.timezone
-								)
-							}
-						],
-						columnAlias.previousMeasure(m)
-					)
-				} else {
-					registerColumn(m, [], columnAlias.measure(m))
-				}
-			}
-			if (anchor.previous && anchor.period && timeField) {
-				const currBound: ExprNode = {
-					kind: 'compare',
-					op: '>=',
-					left: timeField.column,
-					right: timeBoundParam(timeField, anchor.period.start, anchor.timezone)
-				}
-				const prevBound: ExprNode = {
-					kind: 'compare',
-					op: '<',
-					left: timeField.column,
-					right: timeBoundParam(timeField, anchor.period.start, anchor.timezone)
-				}
-				for (const item of currencySelectItems(dataset, ordered, {
-					extraWhere: currBound
-				})) {
-					registerRawColumn(item.alias, item.node, item.alias)
-				}
-				for (const item of currencySelectItems(dataset, ordered, {
-					extraWhere: prevBound,
-					previous: true
-				})) {
-					registerRawColumn(item.alias, item.node, item.alias)
-				}
-			} else {
-				for (const item of currencySelectItems(dataset, ordered)) {
-					registerRawColumn(item.alias, item.node, item.alias)
-				}
-			}
-		} else {
-			for (const item of cluster.items) {
-				const req = item.entry.request
-				const extraFilters: ExprNode[] = []
-				for (const [key, node] of item.filterByKey) {
-					if (!cluster.commonKeys.has(key)) extraFilters.push(node)
-				}
-				const currMap = new Map<string, string>()
-				const prevMap = new Map<string, string>()
-				const extraMap = new Map<string, string>()
-
-				const orderedReqMeasures = Object.keys(dataset.measures).filter((k) =>
-					req.measures.includes(k)
-				)
-				if (req.previous && req.period && timeField) {
-					const currSlice: ExprNode[] = [
-						...extraFilters,
-						{
-							kind: 'compare',
-							op: '>=',
-							left: timeField.column,
-							right: timeBoundParam(timeField, req.period.start, req.timezone)
-						}
-					]
-					if (req.period.end.getTime() < cluster.span.endMs) {
-						currSlice.push({
-							kind: 'compare',
-							op: '<',
-							left: timeField.column,
-							right: timeBoundParam(timeField, req.period.end, req.timezone)
-						})
-					}
-					const prevSlice: ExprNode[] = [
-						...extraFilters,
-						{
-							kind: 'compare',
-							op: '<',
-							left: timeField.column,
-							right: timeBoundParam(timeField, req.period.start, req.timezone)
-						}
-					]
-					if (req.previous.start.getTime() > cluster.span.startMs) {
-						prevSlice.push({
-							kind: 'compare',
-							op: '>=',
-							left: timeField.column,
-							right: timeBoundParam(timeField, req.previous.start, req.timezone)
-						})
-					}
-					for (const m of orderedReqMeasures) {
-						currMap.set(
-							m,
-							registerColumn(
-								m,
-								currSlice,
-								extraFilters.length === 0 ? columnAlias.measure(m) : null
-							)
-						)
-						prevMap.set(
-							m,
-							registerColumn(
-								m,
-								prevSlice,
-								extraFilters.length === 0
-									? columnAlias.previousMeasure(m)
-									: null
-							)
-						)
-					}
-					for (const curItem of currencySelectItems(
-						dataset,
-						orderedReqMeasures,
-						{ extraWhere: andNodes(currSlice) }
-					)) {
-						extraMap.set(
-							curItem.alias,
-							registerRawColumn(
-								curItem.alias,
-								curItem.node,
-								extraFilters.length === 0 ? curItem.alias : null
-							)
-						)
-					}
-					for (const curItem of currencySelectItems(
-						dataset,
-						orderedReqMeasures,
-						{ extraWhere: andNodes(prevSlice), previous: true }
-					)) {
-						extraMap.set(
-							curItem.alias,
-							registerRawColumn(
-								curItem.alias,
-								curItem.node,
-								extraFilters.length === 0 ? curItem.alias : null
-							)
-						)
-					}
-				} else {
-					const currSlice: ExprNode[] = [...extraFilters]
-					if (req.period && timeField) {
-						if (req.period.start.getTime() > cluster.span.startMs) {
-							currSlice.push({
-								kind: 'compare',
-								op: '>=',
-								left: timeField.column,
-								right: timeBoundParam(timeField, req.period.start, req.timezone)
-							})
-						}
-						if (req.period.end.getTime() < cluster.span.endMs) {
-							currSlice.push({
-								kind: 'compare',
-								op: '<',
-								left: timeField.column,
-								right: timeBoundParam(timeField, req.period.end, req.timezone)
-							})
-						}
-					}
-					for (const m of orderedReqMeasures) {
-						currMap.set(
-							m,
-							registerColumn(
-								m,
-								currSlice,
-								currSlice.length === 0 ? columnAlias.measure(m) : null
-							)
-						)
-					}
-					for (const curItem of currencySelectItems(
-						dataset,
-						orderedReqMeasures,
-						{
-							extraWhere: currSlice.length > 0 ? andNodes(currSlice) : null
-						}
-					)) {
-						extraMap.set(
-							curItem.alias,
-							registerRawColumn(
-								curItem.alias,
-								curItem.node,
-								currSlice.length === 0 ? curItem.alias : null
-							)
-						)
-					}
-				}
-				entryMappings.set(item.entry, {
-					curr: currMap,
-					prev: prevMap,
-					extra: extraMap
-				})
-			}
+		if (extras.every((nodes) => nodes.length > 0)) {
+			const guard = simplifyDisjunction(extras.map(and))
+			if (guard) where.push(guard)
 		}
 
-		if (select.length === 0) select.push(ROW_COUNT)
+		// Measures in definition order across the cluster, whichever request came first.
+		const columns = measureColumns(dataset)
+		const slices = entries.map((entry, i) =>
+			sliceOf(entry.request, extras[i] ?? [], span)
+		)
+		const projections = entries.map((): Projection => new Map())
+		const measures = new Set(entries.flatMap((entry) => entry.request.measures))
+		for (const m of definitionOrder(dataset, measures)) {
+			entries.forEach((entry, i) => {
+				const slice = slices[i]
+				const projection = projections[i]
+				if (!slice || !projection || !entry.request.measures.includes(m)) return
+				for (const [alias, column] of addSlice(columns, [m], slice)) {
+					projection.set(alias, column)
+				}
+			})
+		}
+		if (columns.select.length === 0) columns.select.push(ROW_COUNT)
 
-		const clusterEntries = cluster.items.map((item) => item.entry)
 		const statement = withComment(
 			{
 				from: dataset.from,
 				virtualJoins: [],
-				where: intersectTimeBounds(where),
-				select,
+				where,
+				select: columns.select,
 				groupBy: [],
 				orderBy: [],
 				limit: null,
-				now
+				now: anchor.now
 			},
-			clusterEntries.some((e) => e.request.commentTags),
+			entries.some((e) => e.request.commentTags),
 			dataset.key,
-			clusterEntries.map((e) => e.request.metric)
+			entries.map((e) => e.request.metric)
 		)
 
 		runShared(
-			clusterEntries,
+			entries,
 			(signal) => anchor.execute(statement, signal),
-			(entry, rows) => {
-				if (allExactSame) return rows
-				const mapping = entryMappings.get(entry)
-				if (!mapping) return rows
-				const raw = rows[0] ?? {}
-				const projected: Row = {}
-				for (const [m, alias] of mapping.curr) {
-					projected[columnAlias.measure(m)] = raw[alias]
-				}
-				for (const [m, alias] of mapping.prev) {
-					projected[columnAlias.previousMeasure(m)] = raw[alias]
-				}
-				for (const [targetAlias, srcAlias] of mapping.extra) {
-					projected[targetAlias] = raw[srcAlias]
-				}
-				return [projected]
-			}
+			(entry, rows) => [
+				project(rows[0] ?? {}, projections[entries.indexOf(entry)] ?? new Map())
+			]
 		)
 	}
+}
+
+type UngroupedCluster = {
+	span: Span
+	joinSig: string
+	commonKeys: ReadonlySet<string>
+	entries: PendingEntry[]
+}
+
+function definitionOrder(
+	dataset: AnyDataset,
+	measures: ReadonlySet<string>
+): string[] {
+	return Object.keys(dataset.measures).filter((key) => measures.has(key))
 }
 
 /**
@@ -1822,87 +1106,70 @@ function simplifyDisjunction(predicates: readonly ExprNode[]): ExprNode | null {
 	return { kind: 'logical', op: 'or', items }
 }
 
-function countGroupCols(
-	dataset: AnyDataset,
-	dims: readonly string[],
-	timezone: string
-): number {
-	let count = 0
-	for (const d of dims) {
-		const nodes = dimensionNodes(dataset, d, timezone)
-		count += nodes.label ? 2 : 1
-	}
-	return count
-}
-
-function buildComparisonSelect(
-	req: BatchRequest,
-	measures: readonly string[]
-): SelectItem[] {
-	const field = req.dataset.time[req.query.time]
-	if (!field || !req.period) return [ROW_COUNT]
-	const boundary = (op: '>=' | '<'): ExprNode => ({
-		kind: 'compare',
-		op,
-		left: field.column,
-		right: timeBoundParam(field, req.period?.start as Date, req.timezone)
-	})
-	const select: SelectItem[] = []
-	for (const key of measures) {
-		const node = measureNode(req.dataset, key)
-		select.push(
-			{
-				alias: columnAlias.measure(key),
-				node: onlyWhere(node, boundary('>='))
-			},
-			{
-				alias: columnAlias.previousMeasure(key),
-				node: onlyWhere(node, boundary('<'))
-			}
-		)
-	}
-	select.push(
-		...currencySelectItems(req.dataset, measures, {
-			extraWhere: boundary('>=')
-		}),
-		...currencySelectItems(req.dataset, measures, {
-			extraWhere: boundary('<'),
-			previous: true
-		})
-	)
-	return select.length > 0 ? select : [ROW_COUNT]
-}
-
-function buildGroupedStatement(
+/** The statement of `req` over `measures` alone, at `limit` rather than its own. */
+function plannedStatement(
 	req: BatchRequest,
 	measures: readonly string[],
-	limitOverride?: number
+	limit = req.limit
 ): SelectStatement {
 	const context: PlanContext = {
 		tenant: req.tenant,
 		timezone: req.timezone,
 		period: req.period,
 		now: req.now,
-		resolvedValues: new Map<string, readonly (string | number)[]>(),
+		resolvedValues: new Map(),
 		rowScope: req.rowScope
 	}
-	// Preserve resolved values in filters since req.filters already holds resolved keys.
+	// `req.filters` already holds resolved keys.
 	const query: NormalizedQuery = {
 		...req.query,
+		groupBy: [...req.groupBy],
 		filters: [...req.filters],
 		measures: [...measures],
 		sort: req.sort,
-		...(limitOverride !== undefined && { limit: limitOverride })
+		limit
 	}
-	if (req.previous && req.period) {
-		return planGroupedComparison(
-			req.dataset,
-			query,
-			{ ...context, period: req.period },
-			req.previous
-		)
+	return req.previous && req.period
+		? planComparison(
+				req.dataset,
+				query,
+				{ ...context, period: req.period },
+				req.previous
+			)
+		: planQuery(req.dataset, query, context, req.grouped)
+}
+
+/** Splits `entry` into one request per list of measures, resolving it with their rows merged. */
+function splitEntry(
+	entry: PendingEntry,
+	parts: readonly (readonly string[])[]
+): PendingEntry[] {
+	const req = entry.request
+	// The halves listen for the abort themselves once they run.
+	if (entry.onAbort && req.signal) {
+		req.signal.removeEventListener('abort', entry.onAbort)
+		entry.onAbort = undefined
 	}
-	return planQuery(req.dataset, query, context, true)
+	const results: (readonly Row[] | undefined)[] = parts.map(() => undefined)
+	let failed = false
+	return parts.map((measures, i) => ({
+		request: {
+			...req,
+			measures,
+			alone: () => plannedStatement(req, measures)
+		},
+		resolve: (rows) => {
+			results[i] = rows
+			if (failed || results.some((r) => r === undefined)) return
+			entry.resolve([Object.assign({}, ...results.map((r) => r?.[0]))])
+		},
+		reject: (error) => {
+			if (failed) return
+			failed = true
+			entry.reject(error)
+		},
+		aborted: entry.aborted
+	}))
 }
 
 /** Splits a single-scan grouped comparison row set into separate current and previous raw rows. */
@@ -1912,60 +1179,25 @@ export function splitGroupedComparisonRows(
 	rawRows: readonly Row[],
 	dialect: Dialect
 ): { currentRows: Row[]; previousRows: Row[] } {
+	const groupAliases = query.groupBy.flatMap((key) => [
+		columnAlias.groupKey(key),
+		columnAlias.groupLabel(key)
+	])
 	const currentRows: Row[] = []
 	const previousRows: Row[] = []
-	const groupAliases = new Set<string>()
-	for (const key of query.groupBy) {
-		groupAliases.add(columnAlias.groupKey(key))
-		groupAliases.add(columnAlias.groupLabel(key))
-	}
-
-	const curMinPrefix = columnAlias.currencyMin('')
-	const curMaxPrefix = columnAlias.currencyMax('')
-	const prevCurMinPrefix = columnAlias.prevCurrencyMin('')
-	const prevCurMaxPrefix = columnAlias.prevCurrencyMax('')
-
 	for (const row of rawRows) {
-		const currCount = dialect.decodeNumber(row[GROUPING_CURRENT_COUNT]) ?? 0
-		const prevCount = dialect.decodeNumber(row[GROUPING_PREVIOUS_COUNT]) ?? 0
-		if (currCount > 0) {
-			const curr: Row = {}
-			for (const [k, v] of Object.entries(row)) {
-				if (
-					groupAliases.has(k) ||
-					k.startsWith('m_') ||
-					k.startsWith(curMinPrefix) ||
-					k.startsWith(curMaxPrefix)
-				) {
-					curr[k] = v
-				}
-			}
-			currentRows.push(curr)
+		if ((dialect.decodeNumber(row[GROUPING_CURRENT_COUNT]) ?? 0) > 0) {
+			currentRows.push(row)
 		}
-		if (prevCount > 0) {
-			const prev: Row = {}
-			for (const [k, v] of Object.entries(row)) {
-				if (groupAliases.has(k)) prev[k] = v
-				else if (k.startsWith('p_')) {
-					prev[columnAlias.measure(k.slice(2))] = v
-				} else if (k.startsWith(prevCurMinPrefix)) {
-					prev[columnAlias.currencyMin(k.slice(prevCurMinPrefix.length))] = v
-				} else if (k.startsWith(prevCurMaxPrefix)) {
-					prev[columnAlias.currencyMax(k.slice(prevCurMaxPrefix.length))] = v
-				}
+		if ((dialect.decodeNumber(row[GROUPING_PREVIOUS_COUNT]) ?? 0) > 0) {
+			const previous = previousRow(row)
+			for (const alias of groupAliases) {
+				if (alias in row) previous[alias] = row[alias]
 			}
-			previousRows.push(prev)
+			previousRows.push(previous)
 		}
 	}
-
-	return {
-		currentRows: sortRawRows(dataset, query, currentRows, dialect).slice(
-			0,
-			query.limit + 1
-		),
-		previousRows: sortRawRows(dataset, query, previousRows, dialect).slice(
-			0,
-			query.limit + 1
-		)
-	}
+	const top = (rows: Row[]) =>
+		sortRawRows(dataset, query, rows, dialect).slice(0, query.limit + 1)
+	return { currentRows: top(currentRows), previousRows: top(previousRows) }
 }
