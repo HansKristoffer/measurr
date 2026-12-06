@@ -552,163 +552,161 @@ describe('a source over an API', () => {
 			})
 		).toThrow('cannot run exists() inside the join condition of regions')
 	})
+})
 
-	test('evaluates duration, min/max/percentile, formula, boolean, text matching, extended buckets, open filters, YoY, rowScope and listValues', async () => {
-		type Deal = {
-			id: string
-			tenantId: string
-			ownerId: string
-			name: string
-			amount: number
-			cost: number
-			closed: boolean
-			regionId: string | null
-			createdAt: Date
-			closedAt: Date | null
-		}
-		type Area = { id: string; tenantId: string; name: string }
+describe('the memory evaluator', () => {
+	type Deal = {
+		id: string
+		tenantId: string
+		ownerId: string
+		name: string
+		amount: number
+		cost: number
+		closed: boolean
+		regionId: string | null
+		createdAt: Date
+		closedAt: Date | null
+	}
+	type Area = { id: string; tenantId: string; name: string }
 
-		const deal = table<Deal>('deals')
-		const area = deal.leftJoin(table<Area>('areas'), (a) =>
-			eq(a.col('id'), deal.col('regionId'))
-		)
-		const deals = defineDataset({
-			key: 'deals',
-			label: 'Deals',
-			description: 'Sales deals.',
-			from: deal,
-			tenantColumn: deal.col('tenantId'),
-			time: { created: { column: deal.col('createdAt'), label: 'Created' } },
-			measures: {
-				count: measure.count({ label: 'Count' }),
-				revenue: measure.sum(deal.col('amount'), { label: 'Revenue' }),
-				cost: measure.sum(deal.col('cost'), { label: 'Cost' }),
-				minAmount: measure.min(deal.col('amount'), { label: 'Min' }),
-				maxAmount: measure.max(deal.col('amount'), { label: 'Max' }),
-				p75Amount: measure.percentile(deal.col('amount'), 0.75, {
-					label: 'P75'
-				}),
-				avgCloseHours: measure.avg(
-					duration(deal.col('closedAt'), deal.col('createdAt'), 'hours'),
-					{ label: 'Avg close hours' }
-				),
-				enterprise: measure.countWhere(contains(deal.col('name'), 'ENT'), {
-					label: 'Enterprise'
-				}),
-				startsAcme: measure.countWhere(startsWith(deal.col('name'), 'acme'), {
-					label: 'Acme'
-				}),
-				endsPro: measure.countWhere(endsWith(deal.col('name'), 'pro'), {
-					label: 'Pro'
-				}),
-				matchesPattern: measure.countWhere(
-					ilike(deal.col('name'), 'acme%pro'),
-					{
-						label: 'Pattern'
-					}
-				)
-			},
-			derivedMeasures: ({ formula }) => ({
-				profit: formula((m) => m('revenue').sub(m('cost')), {
-					label: 'Profit'
-				}),
-				margin: formula((m) => m('revenue').sub(m('cost')).div(m('revenue')), {
-					label: 'Margin',
-					result: 'ratio'
-				}),
-				takeHome: formula((m) => m(1).sub(m('cost').div(m('revenue'))), {
-					label: 'Net share',
-					result: 'ratio'
-				})
+	const deal = table<Deal>('deals')
+	const area = deal.leftJoin(table<Area>('areas'), (a) =>
+		eq(a.col('id'), deal.col('regionId'))
+	)
+	const deals = defineDataset({
+		key: 'deals',
+		label: 'Deals',
+		description: 'Sales deals.',
+		from: deal,
+		tenantColumn: deal.col('tenantId'),
+		time: { created: { column: deal.col('createdAt'), label: 'Created' } },
+		measures: {
+			count: measure.count({ label: 'Count' }),
+			revenue: measure.sum(deal.col('amount'), { label: 'Revenue' }),
+			cost: measure.sum(deal.col('cost'), { label: 'Cost' }),
+			minAmount: measure.min(deal.col('amount'), { label: 'Min' }),
+			maxAmount: measure.max(deal.col('amount'), { label: 'Max' }),
+			p75Amount: measure.percentile(deal.col('amount'), 0.75, {
+				label: 'P75'
 			}),
-			dimensions: (dim) => ({
-				closed: dim.boolean(deal.col('closed'), {
-					label: 'Closed',
-					labels: { true: 'Closed', false: 'Open' }
-				}),
-				amount: dim.number(deal.col('amount'), { label: 'Amount' }),
-				area: dim.relation({
-					label: 'Area',
-					key: area.col('id'),
-					name: area.col('name'),
-					lookup: { tenantColumn: area.col('tenantId') }
-				}),
-				hour: dim.timeBucket('created', 'hour'),
-				quarter: dim.timeBucket('created', 'quarter'),
-				year: dim.timeBucket('created', 'year')
+			avgCloseHours: measure.avg(
+				duration(deal.col('closedAt'), deal.col('createdAt'), 'hours'),
+				{ label: 'Avg close hours' }
+			),
+			enterprise: measure.countWhere(contains(deal.col('name'), 'ENT'), {
+				label: 'Enterprise'
+			}),
+			startsAcme: measure.countWhere(startsWith(deal.col('name'), 'acme'), {
+				label: 'Acme'
+			}),
+			endsPro: measure.countWhere(endsWith(deal.col('name'), 'pro'), {
+				label: 'Pro'
+			}),
+			matchesPattern: measure.countWhere(ilike(deal.col('name'), 'acme%pro'), {
+				label: 'Pattern'
 			})
+		},
+		derivedMeasures: ({ formula }) => ({
+			profit: formula((m) => m('revenue').sub(m('cost')), {
+				label: 'Profit'
+			}),
+			margin: formula((m) => m('revenue').sub(m('cost')).div(m('revenue')), {
+				label: 'Margin',
+				result: 'ratio'
+			}),
+			takeHome: formula((m) => m(1).sub(m('cost').div(m('revenue'))), {
+				label: 'Net share',
+				result: 'ratio'
+			})
+		}),
+		dimensions: (dim) => ({
+			closed: dim.boolean(deal.col('closed'), {
+				label: 'Closed',
+				labels: { true: 'Closed', false: 'Open' }
+			}),
+			amount: dim.number(deal.col('amount'), { label: 'Amount' }),
+			area: dim.relation({
+				label: 'Area',
+				key: area.col('id'),
+				name: area.col('name'),
+				lookup: { tenantColumn: area.col('tenantId') }
+			}),
+			hour: dim.timeBucket('created', 'hour'),
+			quarter: dim.timeBucket('created', 'quarter'),
+			year: dim.timeBucket('created', 'year')
 		})
+	})
 
-		const source = memorySource({
-			areas: [
-				{ id: 'eu', tenantId: 'A', name: 'Europe' },
-				{ id: 'us', tenantId: 'A', name: 'United States' },
-				{ id: 'ap', tenantId: 'A', name: 'Asia Pacific' }
-			],
-			deals: [
-				{
-					id: 'd1',
-					tenantId: 'A',
-					ownerId: 'u1',
-					name: 'Acme Ent Pro',
-					amount: 100,
-					cost: 40,
-					closed: true,
-					regionId: 'eu',
-					createdAt: new Date('2026-10-05T08:15:00Z'),
-					closedAt: new Date('2026-10-05T10:15:00Z') // 2h
-				},
-				{
-					id: 'd2',
-					tenantId: 'A',
-					ownerId: 'u1',
-					name: 'Beta Ent',
-					amount: 200,
-					cost: 50,
-					closed: false,
-					regionId: 'us',
-					createdAt: new Date('2026-10-05T08:45:00Z'),
-					closedAt: new Date('2026-10-05T14:45:00Z') // 6h
-				},
-				{
-					id: 'd3',
-					tenantId: 'A',
-					ownerId: 'u2',
-					name: 'Gamma Pro',
-					amount: 400,
-					cost: 100,
-					closed: true,
-					regionId: 'ap',
-					createdAt: new Date('2026-10-06T12:00:00Z'),
-					closedAt: null
-				},
-				// Same calendar window one year earlier for YoY comparison
-				{
-					id: 'd0',
-					tenantId: 'A',
-					ownerId: 'u1',
-					name: 'Acme Legacy',
-					amount: 50,
-					cost: 20,
-					closed: true,
-					regionId: 'eu',
-					createdAt: new Date('2025-10-05T09:00:00Z'),
-					closedAt: new Date('2025-10-05T10:00:00Z')
-				}
-			]
-		})
+	const source = memorySource({
+		areas: [
+			{ id: 'eu', tenantId: 'A', name: 'Europe' },
+			{ id: 'us', tenantId: 'A', name: 'United States' },
+			{ id: 'ap', tenantId: 'A', name: 'Asia Pacific' }
+		],
+		deals: [
+			{
+				id: 'd1',
+				tenantId: 'A',
+				ownerId: 'u1',
+				name: 'Acme Ent Pro',
+				amount: 100,
+				cost: 40,
+				closed: true,
+				regionId: 'eu',
+				createdAt: new Date('2026-10-05T08:15:00Z'),
+				closedAt: new Date('2026-10-05T10:15:00Z') // 2h
+			},
+			{
+				id: 'd2',
+				tenantId: 'A',
+				ownerId: 'u1',
+				name: 'Beta Ent',
+				amount: 200,
+				cost: 50,
+				closed: false,
+				regionId: 'us',
+				createdAt: new Date('2026-10-05T08:45:00Z'),
+				closedAt: new Date('2026-10-05T14:45:00Z') // 6h
+			},
+			{
+				id: 'd3',
+				tenantId: 'A',
+				ownerId: 'u2',
+				name: 'Gamma Pro',
+				amount: 400,
+				cost: 100,
+				closed: true,
+				regionId: 'ap',
+				createdAt: new Date('2026-10-06T12:00:00Z'),
+				closedAt: null
+			},
+			// Same calendar window one year earlier for YoY comparison
+			{
+				id: 'd0',
+				tenantId: 'A',
+				ownerId: 'u1',
+				name: 'Acme Legacy',
+				amount: 50,
+				cost: 20,
+				closed: true,
+				regionId: 'eu',
+				createdAt: new Date('2025-10-05T09:00:00Z'),
+				closedAt: new Date('2025-10-05T10:00:00Z')
+			}
+		]
+	})
 
-		type UserCtx = { tenantId: string; ownerId?: string }
-		const analytics = createAnalytics({
-			datasets: [deals],
-			sources: { main: source },
-			tenant: (c: UserCtx) => c.tenantId,
-			rowScope: (_ds, c) =>
-				c.ownerId ? eq(deal.col('ownerId'), c.ownerId) : allRows,
-			now: () => NOW
-		})
+	type UserCtx = { tenantId: string; ownerId?: string }
+	const analytics = createAnalytics({
+		datasets: [deals],
+		sources: { main: source },
+		tenant: (c: UserCtx) => c.tenantId,
+		rowScope: (_ds, c) =>
+			c.ownerId ? eq(deal.col('ownerId'), c.ownerId) : allRows,
+		now: () => NOW
+	})
 
-		// 1. Aggregates, duration, percentile, text matching, formula & YoY
+	test('min, max, percentiles and durations, and a year-over-year comparison', async () => {
 		const full = await analytics.query(
 			{
 				dataset: 'deals',
@@ -730,7 +728,9 @@ describe('a source over an API', () => {
 			timezone: 'UTC'
 		})
 		expect(full.previous.totals.minAmount).toBe(50)
+	})
 
+	test('formulas over measures', async () => {
 		const formulas = await analytics.query(
 			{
 				dataset: 'deals',
@@ -743,7 +743,9 @@ describe('a source over an API', () => {
 		expect(formulas.totals.margin).toBeCloseTo(510 / 700, 8)
 		expect(formulas.totals.takeHome).toBeCloseTo(510 / 700, 8)
 		expect(formulas.totals.enterprise).toBe(2)
+	})
 
+	test('text matching', async () => {
 		const textMatches = await analytics.query(
 			{
 				dataset: 'deals',
@@ -757,8 +759,9 @@ describe('a source over an API', () => {
 			endsPro: 2,
 			matchesPattern: 1
 		})
+	})
 
-		// 2. Boolean dimension + open-ended numeric filter + hourly time bucket
+	test('a boolean dimension, an open-ended number filter and hour buckets', async () => {
 		const byHour = await analytics.query(
 			{
 				dataset: 'deals',
@@ -780,8 +783,9 @@ describe('a source over an API', () => {
 			['2026-10-05T08:00', 'false', 'Open', 1],
 			['2026-10-06T12:00', 'true', 'Closed', 1]
 		])
+	})
 
-		// 3. One-sided between on time bucket & quarter/year buckets
+	test('a one-sided between on a bucket, and quarter and year buckets', async () => {
 		const byQuarter = await analytics.query(
 			{
 				dataset: 'deals',
@@ -795,8 +799,9 @@ describe('a source over an API', () => {
 		expect(
 			byQuarter.rows.map((r) => [r.quarter.key, r.year.key, r.count])
 		).toEqual([['2026-10-01', '2026-01-01', 3]])
+	})
 
-		// 4. rowScope restricts both query rows AND listValues (even on lookup-backed relation!)
+	test('a row scope limits the rows', async () => {
 		const scoped = await analytics.query(
 			{
 				dataset: 'deals',
@@ -806,7 +811,9 @@ describe('a source over an API', () => {
 			{ tenantId: 'A', ownerId: 'u1' }
 		)
 		expect(scoped.totals).toEqual({ count: 2, revenue: 300 })
+	})
 
+	test('a row scope limits listValues too, on a looked-up relation', async () => {
 		expect(
 			await analytics.listValues('deals', 'closed', { tenantId: 'A' })
 		).toEqual([

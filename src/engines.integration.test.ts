@@ -57,96 +57,20 @@ const TABLES = { ...orderTables, ...sprayTables, ...ledgerTables() }
 type TableName = keyof typeof TABLES
 
 type ColumnType = 'text' | 'int' | 'bool' | 'timestamp' | 'date'
-/** Column types by table; a column is nullable when a seeded row holds a null in it. */
-const COLUMNS: Record<TableName, Record<string, ColumnType>> = {
-	regions: { id: 'text', tenantId: 'text', name: 'text' },
-	tags: { id: 'text', tenantId: 'text', name: 'text' },
-	orders: {
-		id: 'text',
-		tenantId: 'text',
-		customerId: 'text',
-		status: 'text',
-		amount: 'int',
-		cost: 'int',
-		rating: 'int',
-		regionId: 'text',
-		isTest: 'bool',
-		createdAt: 'timestamp',
-		shippedAt: 'timestamp'
-	},
-	order_tags: { orderId: 'text', tagId: 'text' },
-	refunds: { id: 'text', orderId: 'text', createdAt: 'timestamp' },
-	maintenance: {
-		id: 'text',
-		kind: 'text',
-		technician: 'text',
-		cost: 'int',
-		createdAt: 'timestamp'
-	},
-	statuses: {
-		unitId: 'text',
-		createdAt: 'timestamp',
-		sprays: 'int',
-		batteryLevel: 'int',
-		liquidLow: 'int'
-	},
-	units: {
-		unitId: 'text',
-		organizationId: 'text',
-		placementType: 'text',
-		name: 'text'
-	},
-	ledger: {
-		id: 'text',
-		tenantId: 'text',
-		status: 'text',
-		regionId: 'text',
-		regionName: 'text',
-		currency: 'text',
-		amountMinor: 'int',
-		note: 'text',
-		isTest: 'bool',
-		createdAt: 'timestamp'
-	},
-	ledger_hourly: {
-		tenantId: 'text',
-		bucketHour: 'timestamp',
-		status: 'text',
-		regionId: 'text',
-		regionName: 'text',
-		currency: 'text',
-		eventCount: 'int',
-		paidCount: 'int',
-		amountSum: 'int',
-		amountMin: 'int',
-		amountMax: 'int'
-	},
-	ledger_daily: {
-		tenantId: 'text',
-		bucketDate: 'date',
-		status: 'text',
-		regionId: 'text',
-		regionName: 'text',
-		currency: 'text',
-		isTest: 'bool',
-		eventCount: 'int',
-		paidCount: 'int',
-		amountSum: 'int',
-		amountMin: 'int',
-		amountMax: 'int'
-	},
-	ledger_monthly: {
-		tenantId: 'text',
-		bucketMonth: 'timestamp',
-		status: 'text',
-		currency: 'text',
-		eventCount: 'int',
-		paidCount: 'int',
-		amountSum: 'int',
-		amountMin: 'int',
-		amountMax: 'int'
-	}
-}
+const rowsOf = (name: TableName) =>
+	TABLES[name] as readonly Record<string, unknown>[]
+/** Each column's type, read off the seeded values; `YYYY-MM-DD` text is a date. */
+const columnsOf = (name: TableName): [string, ColumnType][] =>
+	[...new Set(rowsOf(name).flatMap(Object.keys))].map((column) => {
+		const value = rowsOf(name)
+			.map((row) => row[column])
+			.find((v) => v !== null && v !== undefined)
+		if (value instanceof Date) return [column, 'timestamp']
+		if (typeof value === 'boolean') return [column, 'bool']
+		if (typeof value === 'number') return [column, 'int']
+		return [column, /^\d{4}-\d{2}-\d{2}$/.test(String(value)) ? 'date' : 'text']
+	})
+const TABLE_NAMES = Object.keys(TABLES) as TableName[]
 
 /** How one engine names column types and writes values in SQL. */
 type Sql = {
@@ -154,12 +78,11 @@ type Sql = {
 	literal(value: unknown, type: ColumnType): string
 }
 
+/** A column is nullable when a seeded row holds a null in it. */
 const nullable = (name: TableName, column: string) =>
-	(TABLES[name] as readonly Record<string, unknown>[]).some(
-		(row) => row[column] === null
-	)
+	rowsOf(name).some((row) => row[column] === null)
 const createTable = (sql: Sql, name: TableName, suffix = '') =>
-	`CREATE TABLE ${name} (${Object.entries(COLUMNS[name])
+	`CREATE TABLE ${name} (${columnsOf(name)
 		.map(
 			([column, type]) =>
 				`${column === column.toLowerCase() ? column : `"${column}"`} ${sql.type(type, nullable(name, column))}`
@@ -169,9 +92,9 @@ const insertRows = (
 	sql: Sql,
 	name: TableName,
 	quote = (c: string) => c,
-	rows = TABLES[name] as readonly Record<string, unknown>[]
+	rows = rowsOf(name)
 ) => {
-	const columns = Object.entries(COLUMNS[name])
+	const columns = columnsOf(name)
 	return `INSERT INTO ${name} (${columns.map(([c]) => quote(c)).join(', ')}) VALUES ${rows
 		.map(
 			(row) =>
@@ -234,7 +157,7 @@ const postgres = (
 			await client.unsafe(
 				`DROP SCHEMA IF EXISTS ${schema} CASCADE; CREATE SCHEMA ${schema}; SET search_path TO ${schema};`
 			)
-			for (const name of Object.keys(COLUMNS) as TableName[]) {
+			for (const name of TABLE_NAMES) {
 				await client.unsafe(createTable(quoted, name))
 				await client.unsafe(insertRows(quoted, name, (c) => `"${c}"`))
 			}
@@ -310,7 +233,7 @@ const clickhouse = (): Engine => {
 			}
 			await send(`DROP DATABASE IF EXISTS ${database}`, {}, false)
 			await send(`CREATE DATABASE ${database}`, {}, false)
-			for (const name of Object.keys(COLUMNS) as TableName[]) {
+			for (const name of TABLE_NAMES) {
 				await send(
 					createTable(sql, name, ' ENGINE = MergeTree ORDER BY tuple()')
 				)
@@ -361,7 +284,7 @@ const bigquery = (): Engine => {
 				client.query({ query, defaultDataset: { datasetId: 'measurr' } })
 			// The emulator panics dropping a table once it holds several, and its tables go with
 			// the container: so empty them instead, and leave them after.
-			for (const name of Object.keys(COLUMNS) as TableName[]) {
+			for (const name of TABLE_NAMES) {
 				await run(
 					createTable(sql, name)
 						.replace(/"/g, '`')
@@ -369,7 +292,7 @@ const bigquery = (): Engine => {
 				)
 				await run(`DELETE FROM ${name} WHERE TRUE`)
 				// The emulator fails on long statements, so a few rows at a time.
-				const rows = TABLES[name] as readonly Record<string, unknown>[]
+				const rows = rowsOf(name)
 				for (let start = 0; start < rows.length; start += 40) {
 					await run(
 						insertRows(sql, name, undefined, rows.slice(start, start + 40))
@@ -1000,29 +923,35 @@ for (const engine of ENGINES) {
 				const [onEngine, inMemory] = pair()
 				const ctx = { tenantId: 't1' }
 				const period = { from: '2025-01-01', to: '2025-02-28' } as const
-				for (const groupBy of ['status', 'region', 'day', 'hour'] as const) {
-					const cells = await onEngine.query(
-						{
-							dataset: 'ledger',
-							measures: ['count', 'revenue'],
-							groupBy: [groupBy],
-							period
-						},
-						ctx
-					)
-					for (const cell of cells.rows) {
-						const drill = await onEngine.rows(
-							{ dataset: 'ledger', period },
-							ctx,
+				// t3 has an entry without a status: its empty group must drill to that entry.
+				for (const tenantId of ['t1', 't3']) {
+					for (const groupBy of ['status', 'region', 'day', 'hour'] as const) {
+						const cells = await onEngine.query(
 							{
-								cell: { [groupBy]: cell[groupBy]?.key ?? null },
-								includeTotal: true
-							}
+								dataset: 'ledger',
+								measures: ['count', 'revenue'],
+								groupBy: [groupBy],
+								period
+							},
+							{ tenantId }
 						)
-						expect(drill.totalCount).toBe(cell.count)
-						expect(
-							drill.rows.reduce((sum, row) => sum + Number(row.amountMinor), 0)
-						).toBe(Number(cell.revenue))
+						for (const cell of cells.rows) {
+							const drill = await onEngine.rows(
+								{ dataset: 'ledger', period },
+								{ tenantId },
+								{
+									cell: { [groupBy]: cell[groupBy]?.key ?? null },
+									includeTotal: true
+								}
+							)
+							expect(drill.totalCount).toBe(cell.count)
+							expect(
+								drill.rows.reduce(
+									(sum, row) => sum + Number(row.amountMinor),
+									0
+								)
+							).toBe(Number(cell.revenue))
+						}
 					}
 				}
 
