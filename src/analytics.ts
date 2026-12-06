@@ -52,7 +52,6 @@ import {
 	moneyLeafMeasures,
 	normalizeQuery,
 	planComparison,
-	planGroupedComparison,
 	planGroupingSets,
 	planLookup,
 	planQuery,
@@ -4205,7 +4204,12 @@ function queryStatements(
 				previous,
 				measures: ungroupedLeafMeasures,
 				alone: () =>
-					planComparison(dataset, query, { ...context, period }, previous)
+					planComparison(
+						dataset,
+						{ ...query, groupBy: [] },
+						{ ...context, period },
+						previous
+					)
 			})
 		} else {
 			totalsCurrent = ungroupedOf(period)
@@ -4223,12 +4227,7 @@ function queryStatements(
 					previous,
 					measures: ungroupedLeafMeasures,
 					alone: () =>
-						planGroupedComparison(
-							dataset,
-							query,
-							{ ...context, period },
-							previous
-						)
+						planComparison(dataset, query, { ...context, period }, previous)
 				})
 			: null
 

@@ -14,12 +14,13 @@ import type {
 import {
 	type ExprNode,
 	type ParamValue,
+	type TableRef,
+	type TimeBucketUnit,
 	buildColumnMap,
 	rewriteColumnNodes,
 	someNode
 } from './expr.js'
 import {
-	type IsoDate,
 	type PeriodInput,
 	type ResolvedPeriod,
 	addDays,
@@ -144,10 +145,27 @@ export type PlanContext = {
 
 const param = (value: ParamValue): ExprNode => ({ kind: 'param', value })
 
-const and = (items: ExprNode[]): ExprNode =>
+export const and = (items: readonly ExprNode[]): ExprNode =>
 	items.length === 1 && items[0]
 		? items[0]
-		: { kind: 'logical', op: 'and', items }
+		: { kind: 'logical', op: 'and', items: [...items] }
+
+/** Deterministic JSON with sorted keys, for comparing expressions (a joined table by name). */
+export function canonicalJson(value: unknown): string {
+	if (value === null) return 'null'
+	if (typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
+	if (value instanceof Date) return JSON.stringify(value.toISOString())
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+	// A joined table's `join.on` refers back to the table.
+	if ('name' in value && 'alias' in value && 'join' in value) {
+		const ref = value as TableRef
+		return JSON.stringify([ref.schema ?? null, ref.name, ref.alias ?? null])
+	}
+	const entries = Object.entries(value)
+		.filter(([, item]) => item !== undefined)
+		.sort(([a], [b]) => (a < b ? -1 : 1))
+	return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`
+}
 
 function measureOf(dataset: AnyDataset, key: string): AnyMeasure {
 	const entry: AnyMeasure | undefined = dataset.measures[key]
@@ -161,6 +179,70 @@ function dimensionOf(dataset: AnyDataset, key: string): AnyDimension {
 	if (!entry) throw new Error(`Dataset ${dataset.key} has no dimension ${key}`)
 
 	return entry
+}
+
+export function timeFieldOf(dataset: AnyDataset, key: string): TimeField {
+	const field: TimeField | undefined = dataset.time[key]
+	if (!field) throw new Error(`Dataset ${dataset.key} has no time field ${key}`)
+
+	return field
+}
+
+/** `field <op> at`: a date column compares with the local day `at` starts, a timestamp with `at`. */
+export function timeBound(
+	field: TimeField,
+	op: '>=' | '<',
+	at: Date,
+	timezone: string
+): ExprNode {
+	return {
+		kind: 'compare',
+		op,
+		left: field.column,
+		right: param(field.columnType === 'date' ? localDate(at, timezone) : at)
+	}
+}
+
+const RANGE_OPS = { gt: '>', gte: '>=', lt: '<', lte: '<=' } as const
+
+/**
+ * The half-open bounds a range filter (`between`, `gt`, `gte`, `lt`, `lte`) on a `unit` bucket
+ * puts on the bucket's time column, so the database can use an index on it.
+ */
+export function bucketFilterBounds(
+	filter: NormalizedFilter,
+	unit: TimeBucketUnit,
+	timezone: string
+): { op: '>=' | '<'; at: Date }[] {
+	const bound = (value: string | number, op: '>=' | '>' | '<=' | '<') =>
+		bucketFilterBound(String(value), unit, op, timezone)
+	switch (filter.op) {
+		case 'between':
+			return [
+				...(filter.from === undefined ? [] : [bound(filter.from, '>=')]),
+				...(filter.to === undefined ? [] : [bound(filter.to, '<=')])
+			]
+		case 'gt':
+		case 'gte':
+		case 'lt':
+		case 'lte':
+			return [bound(filter.value, RANGE_OPS[filter.op])]
+		default:
+			return []
+	}
+}
+
+/** The bounds of the one `unit` bucket that starts at `key`. */
+export function bucketBounds(
+	key: string | number,
+	unit: TimeBucketUnit,
+	timezone: string
+): { op: '>=' | '<'; at: Date }[] {
+	return bucketFilterBounds(
+		{ dimension: '', op: 'between', from: key, to: key },
+		unit,
+		timezone
+	)
 }
 
 /** A measure as one aggregate expression; shares and ratios divide after aggregation. */
@@ -225,7 +307,6 @@ function formulaNode(dataset: AnyDataset, expr: FormulaExpr): ExprNode {
 }
 
 const onePassCache = new WeakMap<AnyDataset, Map<string, boolean>>()
-const onePassMultiCache = new WeakMap<AnyDataset, Map<string, boolean>>()
 
 /**
  * Whether the database computes a measure efficiently inside a shared scan:
@@ -240,13 +321,13 @@ export function isOnePass(
 	dialect?: Dialect
 ): boolean {
 	const allowMultiPass = Boolean(dialect?.capabilities?.coalesceMultiPass)
-	const store = allowMultiPass ? onePassMultiCache : onePassCache
-	let byMeasure = store.get(dataset)
+	let byMeasure = onePassCache.get(dataset)
 	if (!byMeasure) {
 		byMeasure = new Map()
-		store.set(dataset, byMeasure)
+		onePassCache.set(dataset, byMeasure)
 	}
-	const cached = byMeasure.get(key)
+	const cacheKey = `${allowMultiPass}:${key}`
+	const cached = byMeasure.get(cacheKey)
 	if (cached !== undefined) return cached
 
 	const onePass = !someNode(
@@ -261,7 +342,7 @@ export function isOnePass(
 					node.fn === 'percentile' ||
 					node.fn === 'approxPercentile'))
 	)
-	byMeasure.set(key, onePass)
+	byMeasure.set(cacheKey, onePass)
 	return onePass
 }
 
@@ -350,7 +431,7 @@ export function maxPossibleGroups(
 }
 
 /** True when a measure's grand total can be rolled up losslessly from disjoint group rows. */
-export function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
+function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
 	const entry = measureOf(dataset, key)
 	switch (entry.kind) {
 		case 'aggregate':
@@ -461,7 +542,7 @@ export function rollupRawTotals(
 	return totals
 }
 
-export type DimensionNodes = {
+type DimensionNodes = {
 	key: ExprNode
 	label: ExprNode | null
 	virtualJoin: JoinClause | null
@@ -489,11 +570,7 @@ export function dimensionNodes(
 			}
 		case 'timeBucket':
 		case 'timePart': {
-			const field = dataset.time[entry.time]
-			if (!field)
-				throw new Error(
-					`Dataset ${dataset.key} has no time field ${entry.time}`
-				)
+			const field = timeFieldOf(dataset, entry.time)
 			const dateOnly = field.columnType === 'date'
 			return {
 				key:
@@ -519,6 +596,36 @@ export function dimensionNodes(
 	}
 }
 
+/**
+ * The SELECT items of grouping by `keys`: each key, then its label when it has one, with the
+ * select indexes of each key's items.
+ */
+export function groupColumns(
+	dataset: AnyDataset,
+	keys: readonly string[],
+	timezone: string
+): {
+	select: SelectItem[]
+	indexes: Map<string, number[]>
+	virtualJoins: JoinClause[]
+} {
+	const select: SelectItem[] = []
+	const indexes = new Map<string, number[]>()
+	const virtualJoins: JoinClause[] = []
+	for (const key of keys) {
+		const nodes = dimensionNodes(dataset, key, timezone)
+		if (nodes.virtualJoin) virtualJoins.push(nodes.virtualJoin)
+		const own = [select.length]
+		select.push({ alias: columnAlias.groupKey(key), node: nodes.key })
+		if (nodes.label) {
+			own.push(select.length)
+			select.push({ alias: columnAlias.groupLabel(key), node: nodes.label })
+		}
+		indexes.set(key, own)
+	}
+	return { select, indexes, virtualJoins }
+}
+
 /** `column` scoped to `tenant`, which is not `allTenants`. */
 function tenantWhere(
 	column: ExprNode,
@@ -538,13 +645,7 @@ function tenantWhere(
 export function baseWhere(
 	dataset: AnyDataset,
 	tenant: Tenant,
-	period: {
-		time: string
-		start: Date
-		end: Date
-		from?: IsoDate | undefined
-		to?: IsoDate | undefined
-	} | null,
+	period: { time: string; start: Date; end: Date; timezone: string } | null,
 	rowScope?: ExprNode | null | undefined
 ): ExprNode[] {
 	const where: ExprNode[] = []
@@ -561,40 +662,11 @@ export function baseWhere(
 	if (rowScope) where.push(rowScope)
 
 	if (period) {
-		const field = dataset.time[period.time]
-		if (!field)
-			throw new Error(`Dataset ${dataset.key} has no time field ${period.time}`)
-		if (field.columnType === 'date' && period.from && period.to) {
-			where.push(
-				{
-					kind: 'compare',
-					op: '>=',
-					left: field.column,
-					right: param(period.from)
-				},
-				{
-					kind: 'compare',
-					op: '<',
-					left: field.column,
-					right: param(addDays(period.to, 1))
-				}
-			)
-		} else {
-			where.push(
-				{
-					kind: 'compare',
-					op: '>=',
-					left: field.column,
-					right: param(period.start)
-				},
-				{
-					kind: 'compare',
-					op: '<',
-					left: field.column,
-					right: param(period.end)
-				}
-			)
-		}
+		const field = timeFieldOf(dataset, period.time)
+		where.push(
+			timeBound(field, '>=', period.start, period.timezone),
+			timeBound(field, '<', period.end, period.timezone)
+		)
 	}
 
 	return where
@@ -748,69 +820,14 @@ export function filterNode(
 			filter.op === 'lt' ||
 			filter.op === 'lte')
 	) {
-		const field = dataset.time[entry.time]
-		if (!field) {
-			throw new Error(`Dataset ${dataset.key} has no time field ${entry.time}`)
+		const field = timeFieldOf(dataset, entry.time)
+		const bounds = bucketFilterBounds(filter, entry.unit, context.timezone)
+		if (bounds.length === 0) {
+			throw new Error(`${filter.dimension} between requires from or to`)
 		}
-		const boundParam = (at: Date) =>
-			field.columnType === 'date'
-				? param(localDate(at, context.timezone))
-				: param(at)
-		if (filter.op === 'between') {
-			const bounds: ExprNode[] = []
-			if (filter.from !== undefined) {
-				const lower = bucketFilterBound(
-					String(filter.from),
-					entry.unit,
-					'>=',
-					context.timezone
-				)
-				bounds.push({
-					kind: 'compare',
-					op: lower.op,
-					left: field.column,
-					right: boundParam(lower.at)
-				})
-			}
-			if (filter.to !== undefined) {
-				const upper = bucketFilterBound(
-					String(filter.to),
-					entry.unit,
-					'<=',
-					context.timezone
-				)
-				bounds.push({
-					kind: 'compare',
-					op: upper.op,
-					left: field.column,
-					right: boundParam(upper.at)
-				})
-			}
-			if (bounds.length === 0) {
-				throw new Error(`${filter.dimension} between requires from or to`)
-			}
-			return and(bounds)
-		}
-		const sqlOp =
-			filter.op === 'gt'
-				? '>'
-				: filter.op === 'gte'
-					? '>='
-					: filter.op === 'lt'
-						? '<'
-						: '<='
-		const bound = bucketFilterBound(
-			String(filter.value),
-			entry.unit,
-			sqlOp,
-			context.timezone
+		return and(
+			bounds.map(({ op, at }) => timeBound(field, op, at, context.timezone))
 		)
-		return {
-			kind: 'compare',
-			op: bound.op,
-			left: field.column,
-			right: boundParam(bound.at)
-		}
 	}
 
 	switch (filter.op) {
@@ -844,17 +861,13 @@ export function filterNode(
 		case 'gt':
 		case 'gte':
 		case 'lt':
-		case 'lte': {
-			const op =
-				filter.op === 'gt'
-					? '>'
-					: filter.op === 'gte'
-						? '>='
-						: filter.op === 'lt'
-							? '<'
-							: '<='
-			return { kind: 'compare', op, left: key, right: param(filter.value) }
-		}
+		case 'lte':
+			return {
+				kind: 'compare',
+				op: RANGE_OPS[filter.op],
+				left: key,
+				right: param(filter.value)
+			}
 		case 'in':
 		case 'notIn': {
 			const values =
@@ -994,29 +1007,136 @@ export const ROW_COUNT: SelectItem = {
 export const GROUPING_CURRENT_COUNT = '__c_curr'
 export const GROUPING_PREVIOUS_COUNT = '__c_prev'
 
-/** Formats a standardized SQL observability comment tag for a dataset and contributing metrics. */
-export function statementComment(
-	datasetKey: string,
-	metrics: readonly (string | undefined)[]
-): string {
-	const unique = [
-		...new Set(metrics.filter((m): m is string => Boolean(m)))
-	].sort()
-	return unique.length > 0
-		? `measurr: dataset=${datasetKey} metrics=${unique.join(',')}`
-		: `measurr: dataset=${datasetKey}`
-}
-
-/** Attaches `comment` to `statement` when `enabled` is true. */
+/** Tags `statement`, when `enabled`, with its dataset and the metrics it is read for. */
 export function withComment(
 	statement: SelectStatement,
 	enabled: boolean | undefined,
 	datasetKey: string,
 	metrics: readonly (string | undefined)[]
 ): SelectStatement {
-	return enabled
-		? { ...statement, comment: statementComment(datasetKey, metrics) }
-		: statement
+	if (!enabled) return statement
+	const unique = [
+		...new Set(metrics.filter((m): m is string => Boolean(m)))
+	].sort()
+	const comment =
+		unique.length > 0
+			? `measurr: dataset=${datasetKey} metrics=${unique.join(',')}`
+			: `measurr: dataset=${datasetKey}`
+	return { ...statement, comment }
+}
+
+type MeasureColumns = {
+	select: SelectItem[]
+	/**
+	 * Adds `keys` over the rows matching `where` (all rows when null) and returns the column
+	 * each usual alias (`p_` with `previous`) is read from. A column takes the usual alias when
+	 * it is free and `usual`; a slice of what the statement counts gets `s<n>_<key>` instead.
+	 */
+	measures: (
+		keys: readonly string[],
+		where: ExprNode | null,
+		previous?: boolean,
+		usual?: boolean
+	) => Map<string, string>
+	/** Adds the currency checks of `keys` the same way. */
+	currencies: (
+		keys: readonly string[],
+		where: ExprNode | null,
+		previous?: boolean,
+		usual?: boolean
+	) => Map<string, string>
+}
+
+/**
+ * A SELECT list of measures, each counted over the rows of its own condition. The same
+ * measure under the same condition twice shares one column.
+ */
+export function measureColumns(
+	dataset: AnyDataset,
+	select: SelectItem[] = []
+): MeasureColumns {
+	const columns = new Map<string, string>()
+	let slices = 0
+	const column = (
+		prefix: string,
+		node: ExprNode,
+		alias: string | null
+	): string => {
+		const key = `${prefix}\u0000${canonicalJson(node)}`
+		let name = columns.get(key)
+		if (name) return name
+		name =
+			alias && !select.some((item) => item.alias === alias)
+				? alias
+				: `s${slices++}_${prefix}`
+		columns.set(key, name)
+		select.push({ alias: name, node })
+		return name
+	}
+	return {
+		select,
+		measures: (keys, where, previous = false, usual = true) => {
+			const read = new Map<string, string>()
+			for (const key of keys) {
+				const node = measureNode(dataset, key)
+				const alias = previous
+					? columnAlias.previousMeasure(key)
+					: columnAlias.measure(key)
+				const counted = where ? onlyWhere(node, where) : node
+				read.set(alias, column(key, counted, usual ? alias : null))
+			}
+			return read
+		},
+		currencies: (keys, where, previous = false, usual = true) => {
+			const read = new Map<string, string>()
+			const items = currencySelectItems(dataset, keys, {
+				extraWhere: where,
+				previous
+			})
+			for (const item of items) {
+				read.set(
+					item.alias,
+					column(item.alias, item.node, usual ? item.alias : null)
+				)
+			}
+			return read
+		}
+	}
+}
+
+/**
+ * The columns of an adjacent comparison: every measure over the rows from `start` on (`m_`)
+ * and before it (`p_`), and with `counts` each period's row count, so a group missing from
+ * one period is dropped from it.
+ */
+export function addComparisonColumns(
+	columns: MeasureColumns,
+	measures: readonly string[],
+	field: TimeField,
+	start: Date,
+	timezone: string,
+	counts: boolean
+): void {
+	const current = timeBound(field, '>=', start, timezone)
+	const before = timeBound(field, '<', start, timezone)
+	if (counts) {
+		columns.select.push(
+			{
+				alias: GROUPING_CURRENT_COUNT,
+				node: { kind: 'aggregate', fn: 'count', arg: null, where: current }
+			},
+			{
+				alias: GROUPING_PREVIOUS_COUNT,
+				node: { kind: 'aggregate', fn: 'count', arg: null, where: before }
+			}
+		)
+	}
+	for (const key of measures) {
+		columns.measures([key], current)
+		columns.measures([key], before, true)
+	}
+	columns.currencies(measures, current)
+	columns.currencies(measures, before, true)
 }
 
 /**
@@ -1029,28 +1149,14 @@ export function planQuery(
 	context: PlanContext,
 	grouped: boolean
 ): SelectStatement {
-	const select: SelectItem[] = []
-	const groupBy: number[] = []
-	const virtualJoins: JoinClause[] = []
 	const groupKeys = grouped ? query.groupBy : []
-
-	for (const key of groupKeys) {
-		const nodes = dimensionNodes(dataset, key, context.timezone)
-		if (nodes.virtualJoin) virtualJoins.push(nodes.virtualJoin)
-
-		groupBy.push(select.length)
-		select.push({ alias: columnAlias.groupKey(key), node: nodes.key })
-		if (nodes.label) {
-			groupBy.push(select.length)
-			select.push({ alias: columnAlias.groupLabel(key), node: nodes.label })
-		}
-	}
-	const groupedSortBy =
-		groupKeys.length > 0 ? resolvedSort(dataset, query).by : undefined
+	const groups = groupColumns(dataset, groupKeys, context.timezone)
+	const select = groups.select
+	const groupBy = select.map((_, index) => index)
+	const isGrouped = groupKeys.length > 0
+	const groupedSortBy = isGrouped ? resolvedSort(dataset, query).by : undefined
 	const includeDerivedLeaves =
-		grouped &&
-		groupKeys.length > 0 &&
-		canRollupTotals(dataset, query, context.period)
+		isGrouped && canRollupTotals(dataset, query, context.period)
 	for (const key of sqlMeasures(
 		dataset,
 		query.measures,
@@ -1068,34 +1174,45 @@ export function planQuery(
 
 	return {
 		from: dataset.from,
-		virtualJoins,
+		virtualJoins: groups.virtualJoins,
 		where: queryWhere(dataset, query, context, context.period),
 		select,
 		groupBy,
-		orderBy: groupKeys.length > 0 ? orderBy(dataset, query, select) : [],
-		limit: grouped && groupKeys.length > 0 ? query.limit + 1 : null,
+		orderBy: isGrouped ? orderBy(dataset, query, select) : [],
+		limit: isGrouped ? query.limit + 1 : null,
 		now: context.now
 	}
 }
 
 /**
- * Computes the SQL `GROUPING(col_0, col_1, ...)` bitmask for one grouping set: bit
- * `totalGroupCols - 1 - pos` is 1 when select item `pos` is aggregated away (absent from
- * `setIndexes`), matching PostgreSQL and ClickHouse `GROUPING(...)` bit ordering.
+ * The `GROUPING SETS` of a statement whose first select items are `groups`, each set added
+ * once. `register` returns a set's `GROUPING(col_0, col_1, ...)` mask: bit
+ * `columns - 1 - pos` is 1 when select item `pos` is aggregated away, as PostgreSQL and
+ * ClickHouse order it.
  */
-export function groupingSetBitmask(
-	totalGroupCols: number,
-	setIndexes: readonly number[]
-): number {
-	const idxSet = new Set(setIndexes)
-	let gid = 0
-	for (let pos = 0; pos < totalGroupCols; pos++) {
-		if (!idxSet.has(pos)) gid |= 1 << (totalGroupCols - 1 - pos)
+export function groupingSets(groups: ReturnType<typeof groupColumns>): {
+	sets: number[][]
+	register: (keys: readonly string[]) => number
+} {
+	const columns = groups.select.length
+	const sets: number[][] = []
+	const seen = new Set<number>()
+	const register = (keys: readonly string[]): number => {
+		const indexes = keys.flatMap((key) => groups.indexes.get(key) ?? [])
+		let gid = 0
+		for (let pos = 0; pos < columns; pos++) {
+			if (!indexes.includes(pos)) gid |= 1 << (columns - 1 - pos)
+		}
+		if (!seen.has(gid)) {
+			seen.add(gid)
+			sets.push(indexes)
+		}
+		return gid
 	}
-	return gid
+	return { sets, register }
 }
 
-export type PlannedGroupingSets = {
+type PlannedGroupingSets = {
 	statement: SelectStatement
 	/** `__gid` for each entry in `query.groupingSets` (`-1` when every set is `[]` and no mask is emitted). */
 	setGids: number[]
@@ -1129,38 +1246,12 @@ export function planGroupingSets(
 		}
 	}
 
-	const select: SelectItem[] = []
-	const dimToSelectIndexes = new Map<string, number[]>()
-	for (const dimKey of groupDims) {
-		const nodes = dimensionNodes(dataset, dimKey, context.timezone)
-		const indexes = [select.length]
-		select.push({ alias: columnAlias.groupKey(dimKey), node: nodes.key })
-		if (nodes.label) {
-			indexes.push(select.length)
-			select.push({ alias: columnAlias.groupLabel(dimKey), node: nodes.label })
-		}
-		dimToSelectIndexes.set(dimKey, indexes)
-	}
+	const groups = groupColumns(dataset, groupDims, context.timezone)
+	const select = groups.select
 	const totalGroupCols = select.length
-
-	const sqlSets: number[][] = []
-	const seenGids = new Set<number>()
-	const registerSet = (dims: readonly string[]): number => {
-		const indexes: number[] = []
-		for (const dimKey of dims) {
-			const idxs = dimToSelectIndexes.get(dimKey)
-			if (idxs) indexes.push(...idxs)
-		}
-		const gid = groupingSetBitmask(totalGroupCols, indexes)
-		if (!seenGids.has(gid)) {
-			seenGids.add(gid)
-			sqlSets.push(indexes)
-		}
-		return gid
-	}
-
-	const setGids = requestedSets.map((set) => registerSet(set))
-	const totalsGid = includeTotals ? registerSet([]) : null
+	const sqlSets = groupingSets(groups)
+	const setGids = requestedSets.map(sqlSets.register)
+	const totalsGid = includeTotals ? sqlSets.register([]) : null
 
 	const firstSqlMeasure =
 		query.measures.find((key) => measureOf(dataset, key).kind !== 'resolved') ??
@@ -1219,7 +1310,7 @@ export function planGroupingSets(
 			where: queryWhere(dataset, query, context, context.period),
 			select,
 			groupBy: [],
-			groupingSets: sqlSets,
+			groupingSets: sqlSets.sets,
 			perGroupingSetLimit: {
 				limit: query.limit + 1,
 				orderBy: perSetOrder
@@ -1233,114 +1324,12 @@ export function planGroupingSets(
 	}
 }
 
-/**
- * Single-scan grouped comparison for adjacent `previousPeriod` queries with bounded cardinality
- * (no `timeBucket` and `maxPossibleGroups <= limit`). Computes both `m_<key>` and `p_<key>` plus
- * per-period row counts in one grouped scan so empty-period groups are dropped accurately.
- */
-export function planGroupedComparison(
-	dataset: AnyDataset,
-	query: NormalizedQuery,
-	context: PlanContext & { period: ResolvedPeriod },
-	previous: ResolvedPeriod
-): SelectStatement {
-	const field = dataset.time[query.time]
-	if (!field)
-		throw new Error(`Dataset ${dataset.key} has no time field ${query.time}`)
-	const boundary = (op: '>=' | '<'): ExprNode => ({
-		kind: 'compare',
-		op,
-		left: field.column,
-		right: param(
-			field.columnType === 'date' ? context.period.from : context.period.start
-		)
-	})
-
-	const select: SelectItem[] = []
-	const groupBy: number[] = []
-	const virtualJoins: JoinClause[] = []
-
-	for (const key of query.groupBy) {
-		const nodes = dimensionNodes(dataset, key, context.timezone)
-		if (nodes.virtualJoin) virtualJoins.push(nodes.virtualJoin)
-		groupBy.push(select.length)
-		select.push({ alias: columnAlias.groupKey(key), node: nodes.key })
-		if (nodes.label) {
-			groupBy.push(select.length)
-			select.push({ alias: columnAlias.groupLabel(key), node: nodes.label })
-		}
-	}
-	select.push(
-		{
-			alias: GROUPING_CURRENT_COUNT,
-			node: {
-				kind: 'aggregate',
-				fn: 'count',
-				arg: null,
-				where: boundary('>=')
-			}
-		},
-		{
-			alias: GROUPING_PREVIOUS_COUNT,
-			node: {
-				kind: 'aggregate',
-				fn: 'count',
-				arg: null,
-				where: boundary('<')
-			}
-		}
-	)
-	for (const key of sqlMeasures(dataset, query.measures)) {
-		const node = measureNode(dataset, key)
-		select.push(
-			{
-				alias: columnAlias.measure(key),
-				node: onlyWhere(node, boundary('>='))
-			},
-			{
-				alias: columnAlias.previousMeasure(key),
-				node: onlyWhere(node, boundary('<'))
-			}
-		)
-	}
-	select.push(
-		...currencySelectItems(dataset, query.measures, {
-			extraWhere: boundary('>=')
-		}),
-		...currencySelectItems(dataset, query.measures, {
-			extraWhere: boundary('<'),
-			previous: true
-		})
-	)
-
-	return {
-		from: dataset.from,
-		virtualJoins,
-		where: queryWhere(dataset, query, context, {
-			start: previous.start,
-			end: context.period.end,
-			from: previous.from,
-			to: context.period.to
-		}),
-		select,
-		groupBy,
-		orderBy: [],
-		limit: null,
-		now: context.now
-	}
-}
-
 /** Tenant, scope, the days from `period.start` up to `period.end`, and the query's filters. */
 function queryWhere(
 	dataset: AnyDataset,
 	query: NormalizedQuery,
 	context: PlanContext,
-	period: {
-		start: Date
-		end: Date
-		from?: IsoDate | undefined
-		to?: IsoDate | undefined
-	} | null
+	period: { start: Date; end: Date } | null
 ): ExprNode[] {
 	return [
 		...baseWhere(
@@ -1350,8 +1339,7 @@ function queryWhere(
 				time: query.time,
 				start: period.start,
 				end: period.end,
-				from: period.from,
-				to: period.to
+				timezone: context.timezone
 			},
 			context.rowScope
 		),
@@ -1450,57 +1438,17 @@ export function isUnsatisfiable(
 				tb = { start: null, end: null }
 				timeBounds.set(entry.time, tb)
 			}
-			const tighten = (bound: { op: '>=' | '<'; at: Date }) => {
+			for (const bound of bucketFilterBounds(
+				filter,
+				entry.unit,
+				context.timezone
+			)) {
 				const ms = bound.at.getTime()
 				if (bound.op === '>=') {
 					if (tb.start === null || ms > tb.start) tb.start = ms
 				} else if (tb.end === null || ms < tb.end) {
 					tb.end = ms
 				}
-			}
-			if (filter.op === 'between') {
-				if (filter.from !== undefined) {
-					tighten(
-						bucketFilterBound(
-							String(filter.from),
-							entry.unit,
-							'>=',
-							context.timezone
-						)
-					)
-				}
-				if (filter.to !== undefined) {
-					tighten(
-						bucketFilterBound(
-							String(filter.to),
-							entry.unit,
-							'<=',
-							context.timezone
-						)
-					)
-				}
-			} else if (
-				filter.op === 'gt' ||
-				filter.op === 'gte' ||
-				filter.op === 'lt' ||
-				filter.op === 'lte'
-			) {
-				const sqlOp =
-					filter.op === 'gt'
-						? '>'
-						: filter.op === 'gte'
-							? '>='
-							: filter.op === 'lt'
-								? '<'
-								: '<='
-				tighten(
-					bucketFilterBound(
-						String(filter.value),
-						entry.unit,
-						sqlOp,
-						context.timezone
-					)
-				)
 			}
 			continue
 		}
@@ -1583,9 +1531,10 @@ export function isUnsatisfiable(
 }
 
 /**
- * One ungrouped statement for a period and the one before it: the rows of both are read once,
+ * One statement for a period and the adjacent one before it: the rows of both are read once,
  * and every measure is computed twice, over the rows from `period.start` on and over the rows
- * before it (the `previousMeasure` columns). The periods are adjacent, so one range covers both.
+ * before it (the `previousMeasure` columns). Grouped, each group also counts its rows in
+ * each period, so a group with none in one is left out of that period.
  */
 export function planComparison(
 	dataset: AnyDataset,
@@ -1593,54 +1542,27 @@ export function planComparison(
 	context: PlanContext & { period: ResolvedPeriod },
 	previous: ResolvedPeriod
 ): SelectStatement {
-	const field = dataset.time[query.time]
-	if (!field)
-		throw new Error(`Dataset ${dataset.key} has no time field ${query.time}`)
-	const boundary = (op: '>=' | '<'): ExprNode => ({
-		kind: 'compare',
-		op,
-		left: field.column,
-		right: param(
-			field.columnType === 'date' ? context.period.from : context.period.start
-		)
-	})
-
-	const select: SelectItem[] = []
-	for (const key of sqlMeasures(dataset, query.measures)) {
-		const node = measureNode(dataset, key)
-		select.push(
-			{
-				alias: columnAlias.measure(key),
-				node: onlyWhere(node, boundary('>='))
-			},
-			{
-				alias: columnAlias.previousMeasure(key),
-				node: onlyWhere(node, boundary('<'))
-			}
-		)
-	}
-	select.push(
-		...currencySelectItems(dataset, query.measures, {
-			extraWhere: boundary('>=')
-		}),
-		...currencySelectItems(dataset, query.measures, {
-			extraWhere: boundary('<'),
-			previous: true
-		})
+	const groups = groupColumns(dataset, query.groupBy, context.timezone)
+	const columns = measureColumns(dataset, [...groups.select])
+	addComparisonColumns(
+		columns,
+		sqlMeasures(dataset, query.measures),
+		timeFieldOf(dataset, query.time),
+		context.period.start,
+		context.timezone,
+		query.groupBy.length > 0
 	)
-	if (select.length === 0) select.push(ROW_COUNT)
+	if (columns.select.length === 0) columns.select.push(ROW_COUNT)
 
 	return {
 		from: dataset.from,
-		virtualJoins: [],
+		virtualJoins: groups.virtualJoins,
 		where: queryWhere(dataset, query, context, {
 			start: previous.start,
-			end: context.period.end,
-			from: previous.from,
-			to: context.period.to
+			end: context.period.end
 		}),
-		select,
-		groupBy: [],
+		select: columns.select,
+		groupBy: groups.select.map((_, index) => index),
 		orderBy: [],
 		limit: null,
 		now: context.now
@@ -1800,7 +1722,7 @@ function orderBy(
 	return order
 }
 
-export type LookupOptions = {
+type LookupOptions = {
 	search?: string | undefined
 	limit?: number | undefined
 	rowScope?: ExprNode | null | undefined
@@ -1938,7 +1860,7 @@ function lookupWhere(
 export const ROW_CURRENCY_ALIAS = '__row_cur'
 
 /** Translates a clicked aggregate cell `{ [dim]: key | null }` into exact SQL WHERE predicates. */
-export function cellFilterNodes(
+function cellFilterNodes(
 	dataset: AnyDataset,
 	cell: Readonly<Record<string, string | number | null | undefined>>,
 	context: PlanContext
@@ -1977,38 +1899,14 @@ export function cellFilterNodes(
 		}
 
 		if (entry.kind === 'timeBucket') {
-			const field = dataset.time[entry.time]
-			if (!field) {
-				throw new Error(
-					`Dataset ${dataset.key} has no time field ${entry.time}`
-				)
+			const field = timeFieldOf(dataset, entry.time)
+			for (const { op, at } of bucketBounds(
+				value,
+				entry.unit,
+				context.timezone
+			)) {
+				predicates.push(timeBound(field, op, at, context.timezone))
 			}
-			const lower = bucketFilterBound(
-				String(value),
-				entry.unit,
-				'>=',
-				context.timezone
-			)
-			const upper = bucketFilterBound(
-				String(value),
-				entry.unit,
-				'<=',
-				context.timezone
-			)
-			predicates.push(
-				{
-					kind: 'compare',
-					op: lower.op,
-					left: field.column,
-					right: param(lower.at)
-				},
-				{
-					kind: 'compare',
-					op: upper.op,
-					left: field.column,
-					right: param(upper.at)
-				}
-			)
 			continue
 		}
 
@@ -2025,7 +1923,7 @@ export function cellFilterNodes(
 }
 
 /** Row-level predicate of a measure (an aggregate's `where`, or a share's numerator+denominator). */
-export function measureWhereNode(
+function measureWhereNode(
 	dataset: AnyDataset,
 	measureKey: string
 ): ExprNode | null {
@@ -2047,7 +1945,7 @@ export function measureWhereNode(
 	}
 }
 
-export type PlanRowsOptions = {
+type PlanRowsOptions = {
 	columns: readonly string[]
 	cell?:
 		| Readonly<Record<string, string | number | null | undefined>>
@@ -2081,7 +1979,8 @@ function rowsWhere(
 			context.period && {
 				time: query.time,
 				start: context.period.start,
-				end: context.period.end
+				end: context.period.end,
+				timezone: context.timezone
 			},
 			context.rowScope
 		),
