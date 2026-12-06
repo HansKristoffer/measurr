@@ -2788,7 +2788,10 @@ export function createAnalytics<
 			pushFor(period)
 			if (previous) pushFor(previous)
 			return statements.map((statement) =>
-				dialect.compile(withComment(statement, commentTags, dataset.key, []))
+				compileFor(
+					effectiveDataset,
+					withComment(statement, commentTags, dataset.key, [])
+				)
 			)
 		}
 		const plan = queryStatements(
@@ -3641,7 +3644,6 @@ export function createAnalytics<
 			includeTotal,
 			hasMoneyColumn
 		} = prepared
-		const { dialect } = sourceFor(dataset)
 		const planContext: PlanContext = {
 			tenant,
 			timezone,
@@ -3668,7 +3670,7 @@ export function createAnalytics<
 			statements.push(planRowsCount(dataset, query, planContext, planOpts))
 		}
 		return statements.map((stmt) =>
-			dialect.compile(withComment(stmt, commentTags, dataset.key, []))
+			compileFor(dataset, withComment(stmt, commentTags, dataset.key, []))
 		)
 	}
 
@@ -4437,6 +4439,8 @@ async function resolveOpenValues(
 			dataset: dataset.key,
 			dimension: dimensionKey,
 			tenant: tenantKey,
+			// The lookup period is days in the tenant's timezone.
+			timezone,
 			rowScope: rowScopeKey,
 			wanted: wanted ? [...wanted].sort() : null
 		})
