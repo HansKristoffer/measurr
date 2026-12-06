@@ -17,6 +17,7 @@ import {
 	type TableRef,
 	type TimeBucketUnit,
 	buildColumnMap,
+	escapeLike,
 	rewriteColumnNodes,
 	someNode
 } from './expr.js'
@@ -1728,13 +1729,6 @@ type LookupOptions = {
 	rowScope?: ExprNode | null | undefined
 	/** The tenant's timezone, for the days of the dataset's `lookupPeriod`. */
 	timezone?: string | undefined
-}
-
-function escapeLike(value: string): string {
-	return value
-		.replaceAll('\\', '\\\\')
-		.replaceAll('%', '\\%')
-		.replaceAll('_', '\\_')
 }
 
 /**
