@@ -637,10 +637,10 @@ describe('partitionDate and lookupPeriod', () => {
 		expect(shown(await sql.explainRows(rowsQuery, ctx))).toEqual(listed)
 	})
 
-	test('cached label lookups are per timezone, as the lookup period is', async () => {
+	const lookupsOver = (dataset: typeof events) => {
 		const lookups: unknown[][] = []
-		const cached = createAnalytics({
-			datasets: [events],
+		const analytics = createAnalytics({
+			datasets: [dataset],
 			sources: {
 				main: {
 					dialect: postgresDialect(),
@@ -656,11 +656,16 @@ describe('partitionDate and lookupPeriod', () => {
 			lookupCacheTtlMs: 60_000,
 			now: () => NOW
 		})
-		const byUnit = {
-			dataset: 'events',
-			measures: ['events'],
-			filters: [{ dimension: 'unit', op: 'in', values: ['Front desk'] }]
-		} as const
+		return { analytics, lookups }
+	}
+	const byUnit = {
+		dataset: 'events',
+		measures: ['events'],
+		filters: [{ dimension: 'unit', op: 'in', values: ['Front desk'] }]
+	} as const
+
+	test('cached label lookups are per timezone, as the lookup period is', async () => {
+		const { analytics: cached, lookups } = lookupsOver(events)
 
 		await cached.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
 		await cached.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
@@ -668,6 +673,30 @@ describe('partitionDate and lookupPeriod', () => {
 
 		expect(lookups).toHaveLength(2)
 		expect(lookups[1]).not.toEqual(lookups[0])
+	})
+
+	test('without a lookup period, a label lookup is shared across timezones', async () => {
+		const { analytics, lookups } = lookupsOver({
+			...events,
+			lookupPeriod: undefined
+		})
+
+		await analytics.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
+		await analytics.query(byUnit, {
+			tenantId: 't1',
+			timezone: 'Pacific/Auckland'
+		})
+		const batch = analytics.batch()
+		await Promise.all([
+			analytics.query(byUnit, { tenantId: 't2', timezone: 'UTC' }, { batch }),
+			analytics.query(
+				byUnit,
+				{ tenantId: 't2', timezone: 'Asia/Tokyo' },
+				{ batch }
+			)
+		])
+
+		expect(lookups).toHaveLength(2)
 	})
 
 	test('a label lookup reads only the lookup period, and its partitions', async () => {

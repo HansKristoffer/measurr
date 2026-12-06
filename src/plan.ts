@@ -1712,6 +1712,43 @@ function orderBy(
 	return order
 }
 
+/**
+ * Where a lookup reads an open dimension's values: its own `lookup` table (when there is no
+ * caller rowScope, or one that rewrites cleanly via `lookup.scopeColumns`) or every fact row.
+ */
+function lookupSource(
+	dataset: AnyDataset,
+	dimensionKey: string,
+	rowScope: ExprNode | null
+) {
+	const dimension = dimensionOf(dataset, dimensionKey)
+	const lookup =
+		dimension.kind === 'relation' || dimension.kind === 'manyToMany'
+			? dimension.lookup
+			: undefined
+	const rewrittenLookupScope =
+		lookup && rowScope && lookup.scopeColumns
+			? rewriteColumnNodes(rowScope, buildColumnMap(lookup.scopeColumns))
+			: null
+	const useLookup = Boolean(
+		lookup && (!rowScope || rewrittenLookupScope !== null)
+	)
+	return { lookup, rewrittenLookupScope, useLookup }
+}
+
+/** Whether a lookup reads fact rows within the dataset's `lookupPeriod`, whose days depend on the timezone. */
+export function lookupHasWindow(
+	dataset: AnyDataset,
+	dimensionKey: string,
+	rowScope: ExprNode | null
+): boolean {
+	return Boolean(
+		dataset.lookupPeriod &&
+			dataset.defaultTime &&
+			!lookupSource(dataset, dimensionKey, rowScope).useLookup
+	)
+}
+
 type LookupOptions = {
 	search?: string | undefined
 	limit?: number | undefined
@@ -1732,22 +1769,13 @@ export function planLookup(
 	now: Date,
 	options?: LookupOptions
 ): SelectStatement {
-	const dimension = dimensionOf(dataset, dimensionKey)
-	const lookup =
-		dimension.kind === 'relation' || dimension.kind === 'manyToMany'
-			? dimension.lookup
-			: undefined
 	const nodes = dimensionNodes(dataset, dimensionKey, 'UTC')
 	const label = nodes.label ?? nodes.key
 	const rowScope = options?.rowScope ?? null
-	// With `lookup` (and no caller rowScope, or a rowScope that rewrites cleanly via `lookup.scopeColumns`),
-	// values are read from their own table instead of every fact row.
-	const rewrittenLookupScope =
-		lookup && rowScope && lookup.scopeColumns
-			? rewriteColumnNodes(rowScope, buildColumnMap(lookup.scopeColumns))
-			: null
-	const useLookup = Boolean(
-		lookup && (!rowScope || rewrittenLookupScope !== null)
+	const { lookup, rewrittenLookupScope, useLookup } = lookupSource(
+		dataset,
+		dimensionKey,
+		rowScope
 	)
 	const window =
 		!useLookup && dataset.lookupPeriod && dataset.defaultTime

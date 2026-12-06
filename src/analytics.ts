@@ -58,6 +58,7 @@ import {
 	normalizeQuery,
 	planComparison,
 	planGroupingSets,
+	lookupHasWindow,
 	planLookup,
 	planQuery,
 	planRows,
@@ -3936,8 +3937,8 @@ async function resolveOpenValues(
 			dataset: dataset.key,
 			dimension: dimensionKey,
 			tenant: tenantKey,
-			// The lookup period is days in the tenant's timezone.
-			timezone,
+			// A lookup period is days in the tenant's timezone.
+			...(lookupHasWindow(dataset, dimensionKey, rowScope) && { timezone }),
 			rowScope: rowScopeKey,
 			wanted: wanted ? [...wanted].sort() : null
 		})
