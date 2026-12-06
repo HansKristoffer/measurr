@@ -2,16 +2,13 @@ import { describe, expect, test } from 'bun:test'
 import {
 	bucketCount,
 	bucketFilterBound,
+	bucketKeyOf,
 	bucketStarts,
 	comparisonPeriod,
 	hasWholeHourOffsets,
 	localDate,
 	localHour,
-	previousPeriod,
-	previousYearPeriod,
-	previousYearSameWeekdaysPeriod,
 	resolvePeriod,
-	sameWeekdaysPeriod,
 	startOfLocalDay,
 	startOfLocalHour
 } from './period.js'
@@ -76,7 +73,7 @@ describe('periods', () => {
 			'UTC',
 			NOW
 		)
-		const previous = previousPeriod(period)
+		const previous = comparisonPeriod(period, 'previousPeriod')
 		expect([previous.from, previous.to, previous.days]).toEqual([
 			'2026-08-02',
 			'2026-08-31',
@@ -156,6 +153,8 @@ describe('periods', () => {
 			'2026-02-01'
 		])
 		expect(bucketStarts('2026-05-10', '2026-05-01', 'day')).toEqual([])
+		// A hand-built result's period may not be zero-padded; it has no buckets, and no hang.
+		expect(bucketStarts('2026-1-5', '2026-2-1', 'month')).toEqual([])
 	})
 
 	test('quarter and year presets', () => {
@@ -186,13 +185,13 @@ describe('periods', () => {
 		])
 	})
 
-	test('previousYearPeriod shifts local dates back one year, clamping leap day', () => {
+	test('previousYear shifts local dates back one year, clamping leap day', () => {
 		const oct = resolvePeriod(
 			{ from: '2026-10-01', to: '2026-10-07' },
 			'Europe/Copenhagen',
 			NOW
 		)
-		const prevYear = previousYearPeriod(oct)
+		const prevYear = comparisonPeriod(oct, 'previousYear')
 		expect([prevYear.from, prevYear.to, prevYear.days]).toEqual([
 			'2025-10-01',
 			'2025-10-07',
@@ -204,17 +203,17 @@ describe('periods', () => {
 			'UTC',
 			new Date('2024-03-01T00:00:00Z')
 		)
-		const prevLeap = previousYearPeriod(leap)
+		const prevLeap = comparisonPeriod(leap, 'previousYear')
 		expect([prevLeap.from, prevLeap.to]).toEqual(['2023-02-28', '2023-02-28'])
 
-		// 731-day range spanning leap year does not fail when deriving previousYearPeriod (732 days)
+		// 731-day range spanning leap year does not fail when deriving previousYear (732 days)
 		const twoYear = resolvePeriod(
 			{ from: '2024-03-01', to: '2026-03-01' },
 			'UTC',
 			NOW
 		)
 		expect(twoYear.days).toBe(731)
-		const twoYearPrev = previousYearPeriod(twoYear)
+		const twoYearPrev = comparisonPeriod(twoYear, 'previousYear')
 		expect([twoYearPrev.from, twoYearPrev.to, twoYearPrev.days]).toEqual([
 			'2023-03-01',
 			'2025-03-01',
@@ -222,14 +221,14 @@ describe('periods', () => {
 		])
 	})
 
-	test('sameWeekdaysPeriod and previousYearSameWeekdaysPeriod align weekdays', () => {
+	test('sameWeekdays and previousYearSameWeekdays align weekdays', () => {
 		// 1-day Wednesday -> previous Wednesday (-7d)
 		const oneDay = resolvePeriod(
 			{ from: '2026-10-07', to: '2026-10-07' },
 			'UTC',
 			NOW
 		)
-		expect(sameWeekdaysPeriod(oneDay)).toMatchObject({
+		expect(comparisonPeriod(oneDay, 'sameWeekdays')).toMatchObject({
 			from: '2026-09-30',
 			to: '2026-09-30',
 			days: 1
@@ -241,7 +240,7 @@ describe('periods', () => {
 			'UTC',
 			NOW
 		)
-		expect(sameWeekdaysPeriod(fiveDay)).toMatchObject({
+		expect(comparisonPeriod(fiveDay, 'sameWeekdays')).toMatchObject({
 			from: '2026-09-28',
 			to: '2026-10-02',
 			days: 5
@@ -253,7 +252,7 @@ describe('periods', () => {
 			'UTC',
 			NOW
 		)
-		const sw7 = sameWeekdaysPeriod(sevenDay)
+		const sw7 = comparisonPeriod(sevenDay, 'sameWeekdays')
 		expect([sw7.from, sw7.to]).toEqual(['2026-09-24', '2026-09-30'])
 		expect(sw7.end.getTime()).toBe(sevenDay.start.getTime())
 
@@ -263,14 +262,16 @@ describe('periods', () => {
 			'UTC',
 			NOW
 		)
-		expect(sameWeekdaysPeriod(thirty)).toMatchObject({
+		expect(comparisonPeriod(thirty, 'sameWeekdays')).toMatchObject({
 			from: '2026-08-27',
 			to: '2026-09-25',
 			days: 30
 		})
 
 		// previousYearSameWeekdays -> -364d (52 weeks)
-		expect(previousYearSameWeekdaysPeriod(sevenDay)).toMatchObject({
+		expect(
+			comparisonPeriod(sevenDay, 'previousYearSameWeekdays')
+		).toMatchObject({
 			from: '2025-10-02',
 			to: '2025-10-08',
 			days: 7
@@ -324,6 +325,34 @@ describe('periods', () => {
 		expect(
 			bucketCount('2026-10-01', '2026-10-07', 'hour', 'Europe/Copenhagen')
 		).toBe(7 * 24)
+
+		// bucketCount counts what bucketStarts lists, and every listed key is its own bucket.
+		const units = ['hour', 'day', 'week', 'month', 'quarter', 'year'] as const
+		for (const [from, to] of [
+			['2024-12-30', '2026-03-31'],
+			['2026-03-28', '2026-03-30'],
+			['2026-10-24', '2026-10-26'],
+			['1999-02-28', '1999-03-01']
+		] as const) {
+			for (const timezone of ['UTC', 'Europe/Copenhagen']) {
+				for (const unit of units) {
+					const starts = bucketStarts(from, to, unit, timezone)
+					expect(bucketCount(from, to, unit, timezone)).toBe(starts.length)
+					const start = startOfLocalDay(from, timezone)
+					expect(starts[0]).toBe(bucketKeyOf(start, unit, timezone))
+				}
+			}
+		}
+		expect(
+			bucketKeyOf(
+				new Date('2026-05-31T22:30:00Z'),
+				'quarter',
+				'Europe/Copenhagen'
+			)
+		).toBe('2026-04-01')
+		expect(
+			bucketKeyOf(new Date('2026-05-31T22:30:00Z'), 'hour', 'Europe/Copenhagen')
+		).toBe('2026-06-01T00:00')
 
 		// hasWholeHourOffsets
 		const oct = resolvePeriod(

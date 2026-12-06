@@ -1442,6 +1442,11 @@ await assertMetricContract({ registry: metrics, ctx: seededOwner })
   everyone who may query the dataset unless `access` restricts it. The contract kit covers it
   without a new test.
 - **A dataset** is one `defineDataset` call added to `createAnalytics({ datasets })`.
+- **An aggregate** (a new `measure.*` kind) is one entry in `AGGREGATES` in `src/expr.ts`,
+  which says whether it can share a statement (`onePass`) and whether rollups and grouped
+  totals can combine it (`additive`), plus its `measure` builder in `src/dataset.ts`. The type
+  checker then points at each dialect and the in-memory evaluator in `src/rows.ts`; add it to
+  the fixtures so the engine comparison tests cover it.
 - **A computed value** is written with the expression builders (`caseWhen`, `exists`,
   `coalesce`, `toText`, `minutesAgo`, comparisons, `and`/`or`/`not`), never SQL. When a
   definition needs something they cannot say, add a builder and render it in every dialect.
@@ -1454,32 +1459,11 @@ await assertMetricContract({ registry: metrics, ctx: seededOwner })
 
 ## Stable API
 
-measurr follows strict semver (`1.0.0+`). Public exports across all ten package entrypoints
-(`measurr`, `measurr/postgres`, `measurr/clickhouse`, `measurr/bigquery`, `measurr/prisma`,
-`measurr/shapes`, `measurr/handler`, `measurr/metrics`, `measurr/rows`, and `measurr/testing`)
-are locked by `src/api-surface.test.ts`, including:
-
-- Core engine: `createAnalytics` (with `authorize`, `authorizeField`, `rowScope` / `allRows`,
-  `currency` / `mixedCurrency` / `minorUnits`, `cache`, `resolvers`, `maxLimit`, `maxMeasures`,
-  `maxGroupBy`, `maxPeriodDays`, `maxRowsPageSize`, `maxRowsOffset`, `concurrency`, `onQuery`,
-  `onStatement` / `StatementStats`), `analytics.query`, `analytics.rows`, `explain`,
-  `explainBatch`, `explainRows`, `querySchema`, `querySchemaFor`, `resultSchema`, `listDatasets`,
-  `listValues`, `period`, `scope`, `timezone`, `rowScope`, `currency`, `batch`, `defineQuery` /
-  `queryDefiner`.
-- Definitions & rollups: `defineDataset` (with `partitionDate` and `lookupPeriod`), `measure.*`,
-  `dimension.*`, `rowColumn`, `defineRollup`, `withRollups`, `table` / `Table`, typed expression
-  builders (including `mapColumn`), `hierarchySets`, `crossGroupingSets`, `allTenants`, `allRows`,
-  `mixedCurrency`, `MinorUnits`, `Ratio`.
-- Dialects, sources & handlers: `postgresDialect`, `clickhouseDialect` / `toQueryParams`,
-  `bigqueryDialect` / `bigquerySource`, `prismaSource` / `assertPrismaSchema` / `prismaTables`,
-  `rowSource` / `memorySource`, `queryBatch`, `streamBatch`, `toHttpError`.
-- Shapes, metrics & testing: `to*` / `present*` / `formatMoney` / `minorUnitsOf` / `pickRenderer`,
-  `createMetricRegistry` / `metricDefiner` / `MetricOutputSchema`, `checkDatasetContract` /
-  `assertDatasetContract`, `checkRollupParity` / `assertRollupParity`, `checkMetricContract` /
-  `assertMetricContract`.
-
-Low-level compiler AST types (`ExprNode`, `SelectStatement`) are exported for dialect authors
-and may grow new node kinds in minor releases.
+measurr follows strict semver (`1.0.0+`); see [docs/releasing.md](docs/releasing.md). The
+runtime exports of every entrypoint in `package.json` `exports` are locked by
+`src/api-surface.test.ts` and its snapshot. Low-level compiler AST types (`ExprNode`,
+`SelectStatement`) are exported for dialect authors and may grow new node kinds in minor
+releases.
 
 ## Install
 
@@ -1500,6 +1484,9 @@ docker run -d -p 9050:9050 ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test 
 ANALYTICS_TEST_DATABASE_URL=postgres://... ANALYTICS_TEST_CLICKHOUSE_URL=http://user:password@localhost:8123 ANALYTICS_TEST_BIGQUERY_URL=http://localhost:9050 bun test
 bun run build && bun run verify:package
 ```
+
+On a machine with Google Cloud credentials, the BigQuery client sends them to the emulator and
+fails; point `CLOUDSDK_CONFIG` at an empty directory for the test run.
 
 The integration test reads `ANALYTICS_TEST_DATABASE_URL`, not `DATABASE_URL`, because Bun
 loads `.env` files and that name may point at a real database. CI runs them against Postgres 17,

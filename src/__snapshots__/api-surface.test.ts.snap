@@ -1,6 +1,6 @@
 // Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
-exports[`public API surface lock exports match snapshot across all 10 package entrypoints 1`] = `
+exports[`the runtime exports of every package entrypoint match the snapshot 1`] = `
 {
   ".": [
     "AnalyticsError",

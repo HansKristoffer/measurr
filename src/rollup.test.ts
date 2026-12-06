@@ -1,875 +1,445 @@
 import { describe, expect, test } from 'bun:test'
 import { postgresDialect } from './dialects/postgres.js'
 import {
-	type AnalyticsQueryEvent,
+	baseLedger,
+	daily,
+	dailyRollup,
+	entry,
+	hourly,
+	type LedgerEntry,
+	ledger,
+	ledgerEntries,
+	ledgerTables,
+	monthlyRollup
+} from './fixtures/ledger.js'
+import {
+	type AnyDataset,
 	allRows,
 	allTenants,
 	createAnalytics,
-	defineDataset,
 	defineRollup,
 	eq,
 	gte,
 	mapColumn,
-	measure,
 	minutesAgo,
 	mixedCurrency,
-	rowColumn,
+	type RowScopeResult,
 	table,
 	withRollups
 } from './index.js'
-import { rowSource } from './rows.js'
+import { memorySource } from './rows.js'
 import {
 	assertDatasetContract,
 	assertRollupParity,
 	checkRollupParity
 } from './testing.js'
 
-type EventRow = {
-	id: string
-	tenantId: string
-	status: 'paid' | 'refunded'
-	regionId: string
-	regionName: string
-	currency: string
-	amountMinor: number
-	isTest: boolean
-	createdAt: Date
+type Ctx = { tenant: string | typeof allTenants; timezone?: string }
+type Counted = {
+	totals: Record<string, number>
+	rows: Record<string, unknown>[]
 }
+const t1: Ctx = { tenant: 't1' }
+const january = { from: '2025-01-01', to: '2025-01-31' } as const
 
-type HourlyRollupRow = {
-	tenantId: string
-	bucketHour: Date
-	status: 'paid' | 'refunded'
-	regionId: string
-	regionName: string
-	currency: string
-	eventCount: number
-	paidCount: number
-	amountSum: number
-	amountMin: number
-	amountMax: number
-}
-
-type DailyDateRollupRow = {
-	tenantId: string
-	bucketDate: string
-	status: 'paid' | 'refunded'
-	regionId: string
-	regionName: string
-	currency: string
-	isTest: boolean
-	eventCount: number
-	paidCount: number
-	amountSum: number
-	amountMin: number
-	amountMax: number
-}
-
-type MonthlyRollupRow = {
-	tenantId: string
-	bucketMonth: Date
-	status: 'paid' | 'refunded'
-	currency: string
-	eventCount: number
-	paidCount: number
-	amountSum: number
-	amountMin: number
-	amountMax: number
-}
-
-const ev = table<EventRow>('events')
-const rHourly = table<HourlyRollupRow>('events_hourly')
-const rDaily = table<DailyDateRollupRow>('events_daily')
-const rMonthly = table<MonthlyRollupRow>('events_monthly')
-
-const baseEvents = defineDataset({
-	key: 'events',
-	label: 'Events',
-	description: 'Transactional events.',
-	from: ev,
-	tenantColumn: ev.col('tenantId'),
-	currencyColumn: ev.col('currency'),
-	scope: eq(ev.col('isTest'), false),
-	time: {
-		created: { column: ev.col('createdAt'), label: 'Created' }
-	},
-	measures: {
-		count: measure.count({ label: 'Events' }),
-		uniqueIds: measure.countDistinct(ev.col('id'), { label: 'Unique IDs' }),
-		revenue: measure.sum(ev.col('amountMinor'), {
-			label: 'Revenue',
-			money: { unit: 'minor' }
+/** The ledger over memory, recording which rollup (or none) answered each query. */
+function routing(
+	options: {
+		dataset?: AnyDataset
+		tables?: Record<string, readonly object[]>
+		rowScope?: (ctx: Ctx & { scope?: string }) => RowScopeResult
+	} = {}
+) {
+	const routes: (string | undefined)[] = []
+	const analytics = createAnalytics({
+		datasets: [(options.dataset ?? ledger) as typeof ledger],
+		sources: { db: memorySource(options.tables ?? ledgerTables()) },
+		tenant: (ctx: Ctx & { scope?: string }) => ctx.tenant,
+		timezone: (ctx) => ctx.timezone ?? 'UTC',
+		currency: () => mixedCurrency,
+		...(options.rowScope && {
+			rowScope: (_dataset: unknown, ctx: Ctx & { scope?: string }) =>
+				options.rowScope?.(ctx) ?? allRows
 		}),
-		avgAmount: measure.avg(ev.col('amountMinor'), { label: 'Avg amount' }),
-		minAmount: measure.min(ev.col('amountMinor'), { label: 'Min amount' }),
-		maxAmount: measure.max(ev.col('amountMinor'), { label: 'Max amount' }),
-		paidShare: measure.share({
-			label: 'Paid share',
-			numerator: eq(ev.col('status'), 'paid')
-		})
-	},
-	dimensions: (d) => ({
-		status: d.enum(ev.col('status'), {
-			label: 'Status',
-			labels: { paid: 'Paid', refunded: 'Refunded' }
-		}),
-		region: d.relation({
-			label: 'Region',
-			key: ev.col('regionId'),
-			name: ev.col('regionName')
-		}),
-		hour: d.timeBucket('created', 'hour'),
-		day: d.timeBucket('created', 'day'),
-		week: d.timeBucket('created', 'week'),
-		month: d.timeBucket('created', 'month'),
-		weekday: d.timePart('created', 'isodow'),
-		hourOfDay: d.timePart('created', 'hour')
-	}),
-	rows: {
-		key: ev.col('id'),
-		columns: {
-			id: rowColumn(ev.col('id'), { label: 'ID' }),
-			status: rowColumn(ev.col('status'), { label: 'Status' }),
-			amountMinor: rowColumn(ev.col('amountMinor'), {
-				label: 'Amount',
-				money: { unit: 'minor' }
-			})
-		},
-		defaultSort: [{ by: 'id', direction: 'asc' }]
-	}
-})
-
-// Seed raw events spanning Jan 2025 and Feb 2025 (UTC).
-const seedEvents: EventRow[] = [
-	{
-		id: 'e1',
-		tenantId: 't1',
-		status: 'paid',
-		regionId: 'r1',
-		regionName: 'North',
-		currency: 'EUR',
-		amountMinor: 1000,
-		isTest: false,
-		createdAt: new Date('2025-01-05T10:15:00Z')
-	},
-	{
-		id: 'e2',
-		tenantId: 't1',
-		status: 'paid',
-		regionId: 'r1',
-		regionName: 'North',
-		currency: 'EUR',
-		amountMinor: 3000,
-		isTest: false,
-		createdAt: new Date('2025-01-05T10:45:00Z')
-	},
-	{
-		id: 'e3',
-		tenantId: 't1',
-		status: 'refunded',
-		regionId: 'r2',
-		regionName: 'South',
-		currency: 'EUR',
-		amountMinor: 500,
-		isTest: false,
-		createdAt: new Date('2025-01-20T14:00:00Z')
-	},
-	{
-		id: 'e4',
-		tenantId: 't1',
-		status: 'paid',
-		regionId: 'r2',
-		regionName: 'South',
-		currency: 'EUR',
-		amountMinor: 2000,
-		isTest: false,
-		createdAt: new Date('2025-02-10T08:30:00Z')
-	},
-	{
-		id: 'e-test',
-		tenantId: 't1',
-		status: 'paid',
-		regionId: 'r1',
-		regionName: 'North',
-		currency: 'EUR',
-		amountMinor: 99999,
-		isTest: true,
-		createdAt: new Date('2025-01-05T10:20:00Z')
-	},
-	{
-		id: 'e-t2',
-		tenantId: 't2',
-		status: 'paid',
-		regionId: 'r1',
-		regionName: 'North',
-		currency: 'USD',
-		amountMinor: 700,
-		isTest: false,
-		createdAt: new Date('2025-01-10T12:00:00Z')
-	}
-]
-
-function buildHourlyRollupRows(rows: EventRow[]): HourlyRollupRow[] {
-	const map = new Map<string, HourlyRollupRow>()
-	for (const r of rows) {
-		if (r.isTest) continue
-		const bucket = new Date(
-			Date.UTC(
-				r.createdAt.getUTCFullYear(),
-				r.createdAt.getUTCMonth(),
-				r.createdAt.getUTCDate(),
-				r.createdAt.getUTCHours()
-			)
-		)
-		const key = `${r.tenantId}|${bucket.toISOString()}|${r.status}|${r.regionId}|${r.currency}`
-		const existing = map.get(key)
-		if (!existing) {
-			map.set(key, {
-				tenantId: r.tenantId,
-				bucketHour: bucket,
-				status: r.status,
-				regionId: r.regionId,
-				regionName: r.regionName,
-				currency: r.currency,
-				eventCount: 1,
-				paidCount: r.status === 'paid' ? 1 : 0,
-				amountSum: r.amountMinor,
-				amountMin: r.amountMinor,
-				amountMax: r.amountMinor
-			})
-		} else {
-			existing.eventCount += 1
-			existing.paidCount += r.status === 'paid' ? 1 : 0
-			existing.amountSum += r.amountMinor
-			existing.amountMin = Math.min(existing.amountMin, r.amountMinor)
-			existing.amountMax = Math.max(existing.amountMax, r.amountMinor)
-		}
-	}
-	return [...map.values()]
-}
-
-function buildDailyDateRollupRows(rows: EventRow[]): DailyDateRollupRow[] {
-	// Intentionally includes isTest=true rows to test `preScoped: false` re-applying dataset.scope!
-	const map = new Map<string, DailyDateRollupRow>()
-	for (const r of rows) {
-		const bucketDate = r.createdAt.toISOString().slice(0, 10)
-		const key = `${r.tenantId}|${bucketDate}|${r.status}|${r.regionId}|${r.currency}|${r.isTest}`
-		const existing = map.get(key)
-		if (!existing) {
-			map.set(key, {
-				tenantId: r.tenantId,
-				bucketDate,
-				status: r.status,
-				regionId: r.regionId,
-				regionName: r.regionName,
-				currency: r.currency,
-				isTest: r.isTest,
-				eventCount: 1,
-				paidCount: r.status === 'paid' ? 1 : 0,
-				amountSum: r.amountMinor,
-				amountMin: r.amountMinor,
-				amountMax: r.amountMinor
-			})
-		} else {
-			existing.eventCount += 1
-			existing.paidCount += r.status === 'paid' ? 1 : 0
-			existing.amountSum += r.amountMinor
-			existing.amountMin = Math.min(existing.amountMin, r.amountMinor)
-			existing.amountMax = Math.max(existing.amountMax, r.amountMinor)
-		}
-	}
-	return [...map.values()]
-}
-
-function buildMonthlyRollupRows(rows: EventRow[]): MonthlyRollupRow[] {
-	const map = new Map<string, MonthlyRollupRow>()
-	for (const r of rows) {
-		if (r.isTest) continue
-		const bucket = new Date(
-			Date.UTC(r.createdAt.getUTCFullYear(), r.createdAt.getUTCMonth(), 1)
-		)
-		const key = `${r.tenantId}|${bucket.toISOString()}|${r.status}|${r.currency}`
-		const existing = map.get(key)
-		if (!existing) {
-			map.set(key, {
-				tenantId: r.tenantId,
-				bucketMonth: bucket,
-				status: r.status,
-				currency: r.currency,
-				eventCount: 1,
-				paidCount: r.status === 'paid' ? 1 : 0,
-				amountSum: r.amountMinor,
-				amountMin: r.amountMinor,
-				amountMax: r.amountMinor
-			})
-		} else {
-			existing.eventCount += 1
-			existing.paidCount += r.status === 'paid' ? 1 : 0
-			existing.amountSum += r.amountMinor
-			existing.amountMin = Math.min(existing.amountMin, r.amountMinor)
-			existing.amountMax = Math.max(existing.amountMax, r.amountMinor)
-		}
-	}
-	return [...map.values()]
-}
-
-const hourlyRollup = defineRollup(baseEvents, {
-	key: 'hourly',
-	from: rHourly,
-	tenantColumn: rHourly.col('tenantId'),
-	time: {
-		field: 'created',
-		grain: 'hour',
-		column: rHourly.col('bucketHour'),
-		timezone: 'UTC'
-	},
-	preScoped: true,
-	dimensions: {
-		status: rHourly.col('status'),
-		region: { key: rHourly.col('regionId'), name: rHourly.col('regionName') }
-	},
-	measures: {
-		count: rHourly.col('eventCount'),
-		revenue: rHourly.col('amountSum'),
-		avgAmount: {
-			sum: rHourly.col('amountSum'),
-			count: rHourly.col('eventCount')
-		},
-		minAmount: rHourly.col('amountMin'),
-		maxAmount: rHourly.col('amountMax'),
-		paidShare: {
-			numerator: rHourly.col('paidCount'),
-			denominator: rHourly.col('eventCount')
-		}
-	},
-	columns: [mapColumn(ev.col('currency'), rHourly.col('currency'))]
-})
-
-const dailyRollup = defineRollup(baseEvents, {
-	key: 'daily_date',
-	from: rDaily,
-	tenantColumn: rDaily.col('tenantId'),
-	time: {
-		field: 'created',
-		grain: 'day',
-		column: rDaily.col('bucketDate'),
-		columnType: 'date',
-		timezone: 'UTC'
-	},
-	preScoped: false,
-	dimensions: {
-		status: rDaily.col('status'),
-		region: { key: rDaily.col('regionId'), name: rDaily.col('regionName') }
-	},
-	measures: {
-		count: rDaily.col('eventCount'),
-		revenue: rDaily.col('amountSum'),
-		avgAmount: {
-			sum: rDaily.col('amountSum'),
-			count: rDaily.col('eventCount')
-		},
-		minAmount: rDaily.col('amountMin'),
-		maxAmount: rDaily.col('amountMax'),
-		paidShare: {
-			numerator: rDaily.col('paidCount'),
-			denominator: rDaily.col('eventCount')
-		}
-	},
-	columns: [
-		mapColumn(ev.col('currency'), rDaily.col('currency')),
-		mapColumn(ev.col('isTest'), rDaily.col('isTest'))
-	]
-})
-
-const monthlyRollup = defineRollup(baseEvents, {
-	key: 'monthly',
-	from: rMonthly,
-	tenantColumn: rMonthly.col('tenantId'),
-	time: {
-		field: 'created',
-		grain: 'month',
-		column: rMonthly.col('bucketMonth'),
-		timezone: 'UTC'
-	},
-	preScoped: true,
-	dimensions: {
-		status: rMonthly.col('status')
-	},
-	measures: {
-		count: rMonthly.col('eventCount'),
-		revenue: rMonthly.col('amountSum'),
-		avgAmount: {
-			sum: rMonthly.col('amountSum'),
-			count: rMonthly.col('eventCount')
-		},
-		minAmount: rMonthly.col('amountMin'),
-		maxAmount: rMonthly.col('amountMax'),
-		paidShare: {
-			numerator: rMonthly.col('paidCount'),
-			denominator: rMonthly.col('eventCount')
-		}
-	},
-	columns: [mapColumn(ev.col('currency'), rMonthly.col('currency'))]
-})
-
-const eventsWithRollups = withRollups(baseEvents, [
-	hourlyRollup,
-	dailyRollup,
-	monthlyRollup
-])
-
-function makeSource(overrideMonthly?: MonthlyRollupRow[]) {
-	const hourlyRows = buildHourlyRollupRows(seedEvents)
-	const dailyRows = buildDailyDateRollupRows(seedEvents)
-	const monthlyRows = overrideMonthly ?? buildMonthlyRollupRows(seedEvents)
-	return rowSource({
-		tables: {
-			events: () => seedEvents,
-			events_hourly: () => hourlyRows,
-			events_daily: () => dailyRows,
-			events_monthly: () => monthlyRows
-		}
+		onQuery: (event) => routes.push(event.rollup)
 	})
+	const run = async (
+		query: Record<string, unknown>,
+		ctx: Ctx & { scope?: string } = t1
+	) => {
+		const result = (await analytics.query(
+			{ dataset: 'ledger', period: january, ...query } as never,
+			ctx
+		)) as unknown as Counted
+		return { result, rollup: routes.at(-1) }
+	}
+	return { analytics, run }
 }
 
-type Ctx = {
-	tenant: string | typeof allTenants
-	timezone?: string
-	scope?: 'all' | 'r1' | 'recent'
-}
-
-describe('declarative rollups', () => {
-	test('routes by period alignment, coarsest grain, priority, and async eligible', async () => {
-		const routed: (string | undefined)[] = []
-		const analytics = createAnalytics({
-			datasets: [eventsWithRollups],
-			sources: { db: makeSource() },
-			tenant: (ctx: Ctx) => ctx.tenant,
-			timezone: (ctx) => ctx.timezone ?? 'UTC',
-			now: () => new Date('2025-03-01T00:00:00Z'),
-			onQuery: (e: AnalyticsQueryEvent) => routed.push(e.rollup)
+describe('a query goes to the coarsest rollup that can answer it', () => {
+	test('a whole month: the monthly rollup', async () => {
+		const { result, rollup } = await routing().run({
+			measures: ['count', 'revenue', 'avgAmount', 'paidShare']
 		})
 
-		// Full calendar month (Jan 1..Jan 31) with only status -> picks coarsest eligible rollup: monthly
-		const janRes = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count', 'revenue', 'avgAmount', 'paidShare'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(routed.at(-1)).toBe('monthly')
-		expect(janRes.totals.count).toBe(3)
-		expect(Number(janRes.totals.revenue)).toBe(4500)
-		expect(janRes.totals.avgAmount).toBe(1500)
-		expect(janRes.totals.paidShare).toBeCloseTo(2 / 3, 9)
+		expect(rollup).toBe('monthly')
+		// e1, e2 and e3; the test entry is out of scope.
+		expect(result.totals.count).toBe(3)
+		expect(Number(result.totals.revenue)).toBe(4500)
+		expect(result.totals.avgAmount).toBe(1500)
+		expect(result.totals.paidShare).toBeCloseTo(2 / 3, 9)
+	})
 
-		// Unaligned mid-month period (Jan 15..Feb 14) MUST NOT hit monthly -> falls back to daily_date
-		const midMonth = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count', 'revenue'],
-				period: { from: '2025-01-15', to: '2025-02-14' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(routed.at(-1)).toBe('daily_date')
-		expect(midMonth.totals.count).toBe(2) // e3 (Jan 20) + e4 (Feb 10)
-		expect(Number(midMonth.totals.revenue)).toBe(2500)
+	test('a period that is not whole months: the daily rollup', async () => {
+		const { result, rollup } = await routing().run({
+			measures: ['count', 'revenue'],
+			period: { from: '2025-01-15', to: '2025-02-14' }
+		})
 
-		// Mid-month time filter on day disqualifies monthly even when period is Jan 1..Jan 31
-		const filteredMid = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' },
-				filters: [{ dimension: 'day', op: 'gte', value: '2025-01-15' }]
-			},
-			{ tenant: 't1' }
-		)
-		expect(routed.at(-1)).toBe('daily_date')
-		expect(filteredMid.totals.count).toBe(1) // e3 only
+		expect(rollup).toBe('daily_date')
+		expect(result.totals.count).toBe(2)
+		expect(Number(result.totals.revenue)).toBe(2500)
+	})
 
-		// Grouping by region (absent from monthly) -> picks daily_date
-		const byRegion = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count', 'revenue'],
-				groupBy: ['region'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(routed.at(-1)).toBe('daily_date')
-		expect(byRegion.totals.count).toBe(3)
+	test('a filter that cuts a month: the daily rollup', async () => {
+		const { result, rollup } = await routing().run({
+			measures: ['count'],
+			filters: [{ dimension: 'day', op: 'gte', value: '2025-01-15' }]
+		})
 
-		// Grouping by hourOfDay -> only hourly can serve it
-		const byHour = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				groupBy: ['hourOfDay'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(routed.at(-1)).toBe('hourly')
-		expect(byHour.totals.count).toBe(3)
+		expect(rollup).toBe('daily_date')
+		expect(result.totals.count).toBe(1)
+	})
 
-		// Unmapped countDistinct measure -> falls back to base table (rollup: undefined)
-		const distinct = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['uniqueIds'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(routed.at(-1)).toBeUndefined()
-		expect(distinct.totals.uniqueIds).toBe(3)
+	test('a dimension the monthly rollup lacks: the daily rollup', async () => {
+		const { result, rollup } = await routing().run({
+			measures: ['count', 'revenue'],
+			groupBy: ['region']
+		})
 
-		// Empty tenant returns count: 0 (coalesce(SUM, 0)), never null!
-		const emptyTenant = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count', 'revenue', 'avgAmount'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
+		expect(rollup).toBe('daily_date')
+		expect(result.totals.count).toBe(3)
+	})
+
+	test('the hour of the day: only the hourly rollup', async () => {
+		const { result, rollup } = await routing().run({
+			measures: ['count'],
+			groupBy: ['hourOfDay']
+		})
+
+		expect(rollup).toBe('hourly')
+		expect(result.totals.count).toBe(3)
+	})
+
+	test('a measure no rollup maps: the raw rows', async () => {
+		const { result, rollup } = await routing().run({ measures: ['uniqueIds'] })
+
+		expect(rollup).toBeUndefined()
+		expect(result.totals.uniqueIds).toBe(3)
+	})
+
+	test('a tenant without rows counts zero on a rollup, and sums nothing', async () => {
+		const { result, rollup } = await routing().run(
+			{ measures: ['count', 'revenue', 'avgAmount'] },
 			{ tenant: 'nobody' }
 		)
-		expect(routed.at(-1)).toBe('monthly')
-		expect(emptyTenant.totals.count).toBe(0)
-		expect(emptyTenant.totals.revenue).toBeNull()
-		expect(emptyTenant.totals.avgAmount).toBeNull()
 
-		// Priority override and async eligible check
-		let allowPriority = true
-		const preferredDaily = defineRollup(baseEvents, {
+		expect(rollup).toBe('monthly')
+		expect(result.totals as object).toEqual({
+			count: 0,
+			revenue: null,
+			avgAmount: null
+		})
+	})
+
+	test('a higher priority wins while its eligible check allows it', async () => {
+		let eligible = true
+		const preferred = defineRollup(baseLedger, {
 			key: 'daily_priority',
-			from: rDaily,
-			tenantColumn: rDaily.col('tenantId'),
+			from: daily,
+			tenantColumn: daily.col('tenantId'),
 			time: {
 				field: 'created',
 				grain: 'day',
-				column: rDaily.col('bucketDate'),
+				column: daily.col('bucketDate'),
 				columnType: 'date',
 				timezone: 'UTC'
 			},
 			preScoped: false,
 			priority: 10,
-			eligible: async () => allowPriority,
-			dimensions: { status: rDaily.col('status') },
-			measures: { count: rDaily.col('eventCount') },
-			columns: [mapColumn(ev.col('isTest'), rDaily.col('isTest'))]
+			eligible: async () => eligible,
+			dimensions: { status: daily.col('status') },
+			measures: { count: daily.col('eventCount') },
+			columns: [mapColumn(entry.col('isTest'), daily.col('isTest'))]
 		})
-		const prioDs = withRollups(baseEvents, [monthlyRollup, preferredDaily])
-		const prioRouted: (string | undefined)[] = []
-		const prioAnalytics = createAnalytics({
-			datasets: [prioDs],
-			sources: { db: makeSource() },
-			tenant: (ctx: Ctx) => ctx.tenant,
-			timezone: () => 'UTC',
-			onQuery: (e) => prioRouted.push(e.rollup)
+		const { run } = routing({
+			dataset: withRollups(baseLedger, [monthlyRollup, preferred])
 		})
-		await prioAnalytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(prioRouted.at(-1)).toBe('daily_priority')
 
-		allowPriority = false
-		await prioAnalytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
-		)
-		expect(prioRouted.at(-1)).toBe('monthly')
+		expect((await run({ measures: ['count'] })).rollup).toBe('daily_priority')
+		eligible = false
+		expect((await run({ measures: ['count'] })).rollup).toBe('monthly')
 	})
 
-	test('enforces timezone soundness: whole-hour offsets, half-hour rejection, and per-tenant date timezone', async () => {
-		const routed: (string | undefined)[] = []
-		const analytics = createAnalytics({
-			datasets: [eventsWithRollups],
-			sources: { db: makeSource() },
-			tenant: (ctx: Ctx) => ctx.tenant,
-			timezone: (ctx) => ctx.timezone ?? 'UTC',
-			onQuery: (e) => routed.push(e.rollup)
+	test('a week rollup serves weeks but never months, which weeks do not nest in', async () => {
+		type Weekly = { tenantId: string; bucketWeek: Date; eventCount: number }
+		const weekly = table<Weekly>('ledger_weekly')
+		const weeklyRollup = defineRollup(baseLedger, {
+			key: 'weekly',
+			from: weekly,
+			tenantColumn: weekly.col('tenantId'),
+			time: {
+				field: 'created',
+				grain: 'week',
+				column: weekly.col('bucketWeek'),
+				timezone: 'UTC'
+			},
+			preScoped: true,
+			dimensions: {},
+			measures: { count: weekly.col('eventCount') }
 		})
+		// The week of Monday 27 January holds one entry in January and one in February.
+		const [first, second] = ledgerEntries as [LedgerEntry, LedgerEntry]
+		const { run } = routing({
+			dataset: withRollups(baseLedger, [weeklyRollup]),
+			tables: {
+				ledger: [
+					{ ...first, createdAt: new Date('2025-01-28T10:00:00Z') },
+					{ ...second, createdAt: new Date('2025-02-01T10:00:00Z') }
+				],
+				ledger_weekly: [
+					{
+						tenantId: 't1',
+						bucketWeek: new Date('2025-01-27T00:00:00Z'),
+						eventCount: 2
+					}
+				]
+			}
+		})
+		const period = { from: '2025-01-27', to: '2025-02-09' }
 
-		// Europe/Copenhagen (+01:00 in Jan) has whole-hour offsets -> hourly UTC rollup IS eligible!
-		const cph = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count', 'revenue'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', timezone: 'Europe/Copenhagen' }
+		const byWeek = await run({ measures: ['count'], groupBy: ['week'], period })
+		expect(byWeek.rollup).toBe('weekly')
+		expect(byWeek.result.totals.count).toBe(2)
+
+		const byMonth = await run({
+			measures: ['count'],
+			groupBy: ['month'],
+			period
+		})
+		expect(byMonth.rollup).toBeUndefined()
+		expect(
+			byMonth.result.rows.map((row: Record<string, unknown>) => [
+				(row.month as { key: string }).key,
+				row.count
+			])
+		).toEqual([
+			['2025-01-01', 1],
+			['2025-02-01', 1]
+		])
+	})
+})
+
+describe('a rollup answers only in a timezone it can bucket exactly', () => {
+	test('whole-hour offsets can use the hourly rollup', async () => {
+		const { result, rollup } = await routing().run(
+			{ measures: ['count', 'revenue'] },
+			{ ...t1, timezone: 'Europe/Copenhagen' }
 		)
-		expect(routed.at(-1)).toBe('hourly')
-		expect(cph.totals.count).toBe(3)
 
-		// Asia/Kolkata (+05:30) does NOT have whole-hour offsets -> falls back to base table!
-		const kolkata = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', timezone: 'Asia/Kolkata' }
+		expect(rollup).toBe('hourly')
+		expect(result.totals.count).toBe(3)
+	})
+
+	test('a half-hour offset reads the raw rows', async () => {
+		const { result, rollup } = await routing().run(
+			{ measures: ['count'] },
+			{ ...t1, timezone: 'Asia/Kolkata' }
 		)
-		expect(routed.at(-1)).toBeUndefined()
-		expect(kolkata.totals.count).toBe(3)
 
-		// All-time (period: null) in non-UTC zone -> cannot verify offsets over unbounded time -> base table!
-		await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { all: true }
-			},
-			{ tenant: 't1', timezone: 'Europe/Copenhagen' }
+		expect(rollup).toBeUndefined()
+		expect(result.totals.count).toBe(3)
+	})
+
+	test('all time outside UTC reads the raw rows: its offsets cannot be checked', async () => {
+		const { rollup } = await routing().run(
+			{ measures: ['count'], period: { all: true } },
+			{ ...t1, timezone: 'Europe/Copenhagen' }
 		)
-		expect(routed.at(-1)).toBeUndefined()
 
-		// Hourly rollup stored in Asia/Kolkata queried in UTC MUST also be rejected (both zones checked!)
-		const kolkataHourly = defineRollup(baseEvents, {
+		expect(rollup).toBeUndefined()
+	})
+
+	test('a rollup bucketed at a half-hour offset is refused even for UTC callers', async () => {
+		const kolkata = defineRollup(baseLedger, {
 			key: 'hourly_kolkata',
-			from: rHourly,
-			tenantColumn: rHourly.col('tenantId'),
+			from: hourly,
+			tenantColumn: hourly.col('tenantId'),
 			time: {
 				field: 'created',
 				grain: 'hour',
-				column: rHourly.col('bucketHour'),
+				column: hourly.col('bucketHour'),
 				timezone: 'Asia/Kolkata'
 			},
 			preScoped: true,
 			dimensions: {},
-			measures: { count: rHourly.col('eventCount') }
+			measures: { count: hourly.col('eventCount') }
 		})
-		const kRouted: (string | undefined)[] = []
-		const kAnalytics = createAnalytics({
-			datasets: [withRollups(baseEvents, [kolkataHourly])],
-			sources: { db: makeSource() },
-			tenant: (ctx: Ctx) => ctx.tenant,
-			timezone: (ctx) => ctx.timezone ?? 'UTC',
-			onQuery: (e) => kRouted.push(e.rollup)
-		})
-		await kAnalytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', timezone: 'UTC' }
-		)
-		expect(kRouted.at(-1)).toBeUndefined()
+		const { rollup } = await routing({
+			dataset: withRollups(baseLedger, [kolkata])
+		}).run({ measures: ['count'] })
 
-		// Per-tenant timezone resolver on date rollup requires exact match and rejects allTenants
-		const tenantTzRollup = defineRollup(baseEvents, {
+		expect(rollup).toBeUndefined()
+	})
+
+	test('a date rollup in each tenant’s timezone serves only that timezone, one tenant at a time', async () => {
+		const perTenant = defineRollup(baseLedger, {
 			key: 'daily_per_tenant',
-			from: rDaily,
-			tenantColumn: rDaily.col('tenantId'),
+			from: daily,
+			tenantColumn: daily.col('tenantId'),
 			time: {
 				field: 'created',
 				grain: 'day',
-				column: rDaily.col('bucketDate'),
+				column: daily.col('bucketDate'),
 				columnType: 'date',
 				timezone: async (tenantId) =>
 					tenantId === 't1' ? 'Europe/Copenhagen' : 'America/New_York'
 			},
 			preScoped: false,
 			dimensions: {},
-			measures: { count: rDaily.col('eventCount') },
-			columns: [mapColumn(ev.col('isTest'), rDaily.col('isTest'))]
+			measures: { count: daily.col('eventCount') },
+			columns: [mapColumn(entry.col('isTest'), daily.col('isTest'))]
 		})
-		const tRouted: (string | undefined)[] = []
-		const tAnalytics = createAnalytics({
-			datasets: [withRollups(baseEvents, [tenantTzRollup])],
-			sources: { db: makeSource() },
-			tenant: (ctx: Ctx) => ctx.tenant,
-			timezone: (ctx) => ctx.timezone ?? 'UTC',
-			onQuery: (e) => tRouted.push(e.rollup)
+		const { run } = routing({ dataset: withRollups(baseLedger, [perTenant]) })
+		const count = { measures: ['count'] }
+
+		expect(
+			(await run(count, { ...t1, timezone: 'Europe/Copenhagen' })).rollup
+		).toBe('daily_per_tenant')
+		expect(
+			(await run(count, { ...t1, timezone: 'UTC' })).rollup
+		).toBeUndefined()
+		expect(
+			(await run(count, { tenant: allTenants, timezone: 'Europe/Copenhagen' }))
+				.rollup
+		).toBeUndefined()
+	})
+})
+
+describe('rollups and row scopes', () => {
+	const scoped = () =>
+		routing({
+			rowScope: (ctx) => {
+				if (ctx.scope === 'r1') return eq(entry.col('regionId'), 'r1')
+				if (ctx.scope === 'recent')
+					return gte(entry.col('createdAt'), minutesAgo(60))
+				return allRows
+			}
 		})
 
-		// Matching timezone -> hits rollup
-		await tAnalytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', timezone: 'Europe/Copenhagen' }
+	test('a row scope is rewritten onto a rollup that maps its column', async () => {
+		const { result, rollup } = await scoped().run(
+			{ measures: ['count', 'revenue'] },
+			{ ...t1, scope: 'r1' }
 		)
-		expect(tRouted.at(-1)).toBe('daily_per_tenant')
 
-		// Mismatched caller timezone -> rejects rollup
-		await tAnalytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', timezone: 'UTC' }
-		)
-		expect(tRouted.at(-1)).toBeUndefined()
-
-		// allTenants -> rejects per-tenant timezone rollup
-		await tAnalytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: allTenants, timezone: 'Europe/Copenhagen' }
-		)
-		expect(tRouted.at(-1)).toBeUndefined()
+		// The monthly rollup has no region, so the daily one answers.
+		expect(rollup).toBe('daily_date')
+		expect(result.totals.count).toBe(2)
+		expect(Number(result.totals.revenue)).toBe(4000)
 	})
 
-	test('rewrites rowScope onto rollups, rejects minutesAgo, partitions BatchPlanner, and never routes analytics.rows', async () => {
-		const routed: (string | undefined)[] = []
+	test('a row scope relative to now reads the raw rows', async () => {
+		const { rollup } = await scoped().run(
+			{ measures: ['count'] },
+			{ ...t1, scope: 'recent' }
+		)
+
+		expect(rollup).toBeUndefined()
+	})
+
+	test('a batch shares a statement per rollup, apart from raw-row queries; rows never use one', async () => {
 		const analytics = createAnalytics({
-			datasets: [eventsWithRollups],
-			sources: { db: makeSource() },
-			tenant: (ctx: Ctx) => ctx.tenant,
-			timezone: () => 'UTC',
-			rowScope: (_ds, ctx) => {
-				if (ctx.scope === 'r1') return eq(ev.col('regionId'), 'r1')
-				if (ctx.scope === 'recent')
-					return gte(ev.col('createdAt'), minutesAgo(60))
-				return allRows
-			},
-			onQuery: (e) => routed.push(e.rollup)
-		})
-
-		// rowScope on regionId: monthly lacks regionId so it skips monthly and routes to daily_date!
-		const r1Res = await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count', 'revenue'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', scope: 'r1' }
-		)
-		expect(routed.at(-1)).toBe('daily_date')
-		expect(r1Res.totals.count).toBe(2) // e1 + e2 (excludes test row and r2!)
-		expect(Number(r1Res.totals.revenue)).toBe(4000)
-
-		// rowScope using minutesAgo -> falls back to base table
-		await analytics.query(
-			{
-				dataset: 'events',
-				measures: ['count'],
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1', scope: 'recent' }
-		)
-		expect(routed.at(-1)).toBeUndefined()
-
-		// BatchPlanner partitions rollup queries separately from base-table queries,
-		// and coalesces two queries on the same rollup into 1 statement!
-		const pgAnalytics = createAnalytics({
-			datasets: [eventsWithRollups],
+			datasets: [ledger],
 			sources: { db: { dialect: postgresDialect(), execute: async () => [] } },
 			tenant: (ctx: Ctx) => ctx.tenant,
 			timezone: () => 'UTC',
 			rowScope: () => allRows
 		})
-		const batchStmts = await pgAnalytics.explainBatch(
-			[
-				{
-					dataset: 'events',
-					measures: ['count'],
-					period: { from: '2025-01-01', to: '2025-01-31' }
-				},
-				{
-					dataset: 'events',
-					measures: ['revenue'],
-					period: { from: '2025-01-01', to: '2025-01-31' }
-				},
-				{
-					dataset: 'events',
-					measures: ['uniqueIds'],
-					period: { from: '2025-01-01', to: '2025-01-31' }
-				}
-			],
-			{ tenant: 't1' }
-		)
-		// Queries 1 + 2 coalesce on monthly rollup; Query 3 runs solo on base table -> 2 statements!
-		expect(batchStmts.length).toBe(2)
-		const monthlyStmt = batchStmts.find((s) => s.rollup === 'monthly')
-		const baseStmt = batchStmts.find((s) => s.rollup === undefined)
-		expect(monthlyStmt?.text).toContain('"events_monthly"')
-		expect(baseStmt?.text).toContain('"events"')
+		const query = (measure: 'count' | 'revenue' | 'uniqueIds') =>
+			({ dataset: 'ledger', measures: [measure], period: january }) as const
 
-		// analytics.rows NEVER routes to a rollup
-		const rowsStmts = await pgAnalytics.explainRows(
-			{
-				dataset: 'events',
-				period: { from: '2025-01-01', to: '2025-01-31' }
-			},
-			{ tenant: 't1' }
+		const statements = await analytics.explainBatch(
+			[query('count'), query('revenue'), query('uniqueIds')],
+			t1
 		)
-		expect(rowsStmts[0]?.text).toContain('"events"')
-		expect(rowsStmts[0]?.text).not.toContain('events_monthly')
-		expect(rowsStmts[0]?.text).not.toContain('events_daily')
+		expect(statements.map((s) => s.rollup ?? 'raw').sort()).toEqual([
+			'monthly',
+			'raw'
+		])
+
+		const [rows] = await analytics.explainRows(
+			{ dataset: 'ledger', period: january },
+			t1
+		)
+		expect(rows?.text).toContain('FROM "ledger"')
+		expect(rows?.text).not.toContain('ledger_')
 	})
+})
 
-	test('assertRollupParity and assertDatasetContract verify parity and catch rollup drift', async () => {
-		const report = await assertRollupParity({
-			dataset: eventsWithRollups,
-			source: makeSource(),
-			tenant: 't1',
-			timezone: 'UTC',
-			period: { from: '2025-01-01', to: '2025-02-28' },
-			now: () => new Date('2025-03-01T00:00:00Z'),
-			currency: mixedCurrency
-		})
-		expect(report.ok).toBe(true)
+describe('rollup parity', () => {
+	const parity = {
+		dataset: ledger,
+		tenant: 't1',
+		timezone: 'UTC',
+		period: { from: '2025-01-01', to: '2025-02-28' },
+		now: () => new Date('2025-03-01T00:00:00Z'),
+		currency: mixedCurrency
+	} as const
+
+	test('the contract kit checks every rollup against the raw rows', async () => {
+		const source = memorySource(ledgerTables())
+		const report = await assertRollupParity({ ...parity, source })
 		expect(report.checks.length).toBeGreaterThan(5)
 
-		// assertDatasetContract automatically includes rollup parity checks!
-		const contract = await assertDatasetContract({
-			dataset: eventsWithRollups,
-			source: makeSource(),
-			tenant: 't1',
-			timezone: 'UTC',
-			period: { from: '2025-01-01', to: '2025-02-28' },
-			now: () => new Date('2025-03-01T00:00:00Z'),
-			currency: mixedCurrency
-		})
-		expect(contract.ok).toBe(true)
+		const contract = await assertDatasetContract({ ...parity, source })
 		expect(
-			contract.checks.some((c) => c.name.startsWith('rollup monthly:'))
+			contract.checks.some((check) => check.name.startsWith('rollup monthly:'))
 		).toBe(true)
+	})
 
-		// Corrupted monthly rollup row is caught by checkRollupParity!
-		const driftedMonthly = buildMonthlyRollupRows(seedEvents).map((row) => ({
-			...row,
-			amountSum: row.amountSum + 1
-		}))
-		const badReport = await checkRollupParity({
-			dataset: eventsWithRollups,
-			source: makeSource(driftedMonthly),
-			tenant: 't1',
-			timezone: 'UTC',
-			period: { from: '2025-01-01', to: '2025-02-28' },
-			now: () => new Date('2025-03-01T00:00:00Z'),
-			currency: mixedCurrency
+	test('a rollup that drifted from its rows fails parity on the measure', async () => {
+		const tables = ledgerTables()
+		const report = await checkRollupParity({
+			...parity,
+			source: memorySource({
+				...tables,
+				ledger_monthly: tables.ledger_monthly.map((row) => ({
+					...row,
+					amountSum: row.amountSum + 1
+				}))
+			})
 		})
-		expect(badReport.ok).toBe(false)
+
+		expect(report.ok).toBe(false)
 		expect(
-			badReport.checks.some(
-				(c) =>
-					!c.ok && c.name.includes('monthly') && c.message?.includes('revenue')
+			report.checks.some(
+				(check) =>
+					!check.ok &&
+					check.name.includes('monthly') &&
+					check.message?.includes('revenue')
 			)
 		).toBe(true)
 	})
+})
+
+// The daily rollup is not pre-scoped: the test entry it holds must stay out.
+test('a rollup that is not pre-scoped applies the dataset scope', async () => {
+	const { result, rollup } = await routing().run({
+		measures: ['count', 'maxAmount'],
+		groupBy: ['region']
+	})
+
+	expect(rollup).toBe(dailyRollup.key)
+	expect(result.totals.maxAmount).toBe(3000)
 })

@@ -5,24 +5,19 @@
  */
 import { describe, expect, test } from 'bun:test'
 import { postgresDialect } from './dialects/postgres.js'
+import { entry, ledger } from './fixtures/ledger.js'
 import { orders } from './fixtures/orders.js'
 import {
 	type MinorUnits,
 	allRows,
 	createAnalytics,
 	crossGroupingSets,
-	defineDataset,
-	defineRollup,
 	eq,
 	hierarchySets,
-	mapColumn,
-	measure,
-	mixedCurrency,
-	rowColumn,
-	table,
-	withRollups
+	mixedCurrency
 } from './index.js'
 import { createMetricRegistry, metricDefiner } from './metrics.js'
+import { rowSource } from './rows.js'
 import { formatMoney, presentKpi, presentTimeseries } from './shapes.js'
 
 const analytics = createAnalytics({
@@ -56,88 +51,12 @@ async function volumeTrend(groupBy: keyof typeof SERIES | undefined) {
 	})
 }
 
-type PaymentRow = {
-	id: string
-	tenantId: string
-	status: 'paid' | 'refunded'
-	currency: string
-	amountMinor: number
-	note: string | null
-	createdAt: Date
-}
-type PaymentDailyRow = {
-	tenantId: string
-	bucketDate: string
-	status: 'paid' | 'refunded'
-	currency: string
-	cnt: number
-	amtSum: number
-}
-
-const pay = table<PaymentRow>('consumer_payments')
-const payDaily = table<PaymentDailyRow>('consumer_payments_daily')
-
-const basePayments = defineDataset({
-	key: 'payments',
-	label: 'Payments',
-	description: 'Payments.',
-	from: pay,
-	tenantColumn: pay.col('tenantId'),
-	currencyColumn: pay.col('currency'),
-	time: { created: { column: pay.col('createdAt'), label: 'Created' } },
-	measures: {
-		count: measure.count({ label: 'Count' }),
-		gross: measure.sum(pay.col('amountMinor'), {
-			label: 'Gross',
-			money: { unit: 'minor' }
-		})
-	},
-	dimensions: (d) => ({
-		status: d.enum(pay.col('status'), {
-			label: 'Status',
-			labels: { paid: 'Paid', refunded: 'Refunded' }
-		}),
-		day: d.timeBucket('created', 'day'),
-		hour: d.timeBucket('created', 'hour')
-	}),
-	rows: {
-		key: pay.col('id'),
-		columns: {
-			id: rowColumn(pay.col('id'), { label: 'ID' }),
-			amountMinor: rowColumn(pay.col('amountMinor'), {
-				label: 'Amount',
-				money: { unit: 'minor' }
-			}),
-			note: rowColumn(pay.col('note'), { label: 'Note', searchable: true })
-		},
-		defaultSort: [{ by: 'id', direction: 'asc', nulls: 'last' }]
-	}
-})
-
-const dailyRollup = defineRollup(basePayments, {
-	key: 'daily',
-	from: payDaily,
-	tenantColumn: payDaily.col('tenantId'),
-	time: {
-		field: 'created',
-		grain: 'day',
-		column: payDaily.col('bucketDate'),
-		columnType: 'date',
-		timezone: 'UTC'
-	},
-	preScoped: true,
-	dimensions: { status: payDaily.col('status') },
-	measures: { count: payDaily.col('cnt'), gross: payDaily.col('amtSum') },
-	columns: [mapColumn(pay.col('currency'), payDaily.col('currency'))]
-})
-
-const payments = withRollups(basePayments, [dailyRollup])
-
 const consumerAnalytics = createAnalytics({
-	datasets: [payments],
+	datasets: [ledger],
 	sources: { main: { dialect: postgresDialect(), execute: async () => [] } },
 	tenant: (ctx: { tenantId: string; scope?: string }) => ctx.tenantId,
-	rowScope: (_ds, ctx) => (ctx.scope ? eq(pay.col('status'), 'paid') : allRows),
+	rowScope: (_ds, ctx) =>
+		ctx.scope ? eq(entry.col('status'), 'paid') : allRows,
 	currency: () => mixedCurrency,
 	maxMeasures: 6,
 	maxGroupBy: 3,
@@ -152,8 +71,8 @@ async function exerciseNewApis(
 ) {
 	const gs = await consumerAnalytics.query(
 		{
-			dataset: 'payments',
-			measures: ['count', 'gross'],
+			dataset: 'ledger',
+			measures: ['count', 'revenue'],
 			groupBy: ['status', 'day'],
 			groupingSets: hierarchySets(['status', 'day']),
 			compare: optionalCompare
@@ -161,9 +80,9 @@ async function exerciseNewApis(
 		{ tenantId: 't1' }
 	)
 	const cross = crossGroupingSets([['status'], []], [['day'], []])
-	const kpi = presentKpi(gs, 'gross', { scale: 'major' })
+	const kpi = presentKpi(gs, 'revenue', { scale: 'major' })
 	const drill = await consumerAnalytics.rows(
-		{ dataset: 'payments', period: { from: '2026-01-01', to: '2026-01-31' } },
+		{ dataset: 'ledger', period: { from: '2026-01-01', to: '2026-01-31' } },
 		{ tenantId: 't1' },
 		{
 			columns: ['id', 'amountMinor'],
@@ -183,11 +102,11 @@ async function exerciseNewApis(
 
 	const def = metricDefiner<typeof consumerAnalytics>()
 	const hourlyMetric = def({
-		key: 'payments.trend',
+		key: 'ledger.trend',
 		description: 'Trend',
 		kind: 'timeseries',
 		query: ({ bucket }) => ({
-			dataset: 'payments',
+			dataset: 'ledger',
 			measures: ['count'],
 			groupBy: [bucket === 'hour' ? 'hour' : 'day']
 		}),
@@ -202,7 +121,13 @@ async function exerciseNewApis(
 		metrics: [hourlyMetric]
 	})
 
-	return { gs, cross, kpi, drill, formatted, registry }
+	// An async client factory types the client without a schema.
+	const api = rowSource({
+		client: async () => ({ listUsers: async () => [{ id: 'u1' }] }),
+		tables: { users: ({ client }) => client.listUsers() }
+	})
+
+	return { gs, cross, kpi, drill, formatted, registry, api }
 }
 
 describe('consumer tsconfig compatibility', () => {

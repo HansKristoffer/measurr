@@ -18,7 +18,8 @@ import {
 	sha256,
 	stableJson
 } from './analytics.js'
-import type { AnyDataset } from './dataset.js'
+import { type AnyDataset, MONEY_UNITS } from './dataset.js'
+import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
 import {
 	type IsoDate,
 	type PeriodInput,
@@ -27,12 +28,14 @@ import {
 	localDate
 } from './period.js'
 import type { Tenant } from './plan.js'
+import type { BatchPlanner, BatchSlot } from './planner.js'
 import { didYouMeanSuffix } from './suggest.js'
 import {
 	COMPARISON_MODES,
 	type ComparisonMode,
 	type DatasetQuery,
 	type DefaultQueryCaps,
+	type IsUnion,
 	type QueryCaps,
 	type QueryRules,
 	type ResultOf,
@@ -40,12 +43,7 @@ import {
 	buildPeriodSchema,
 	periodOutput
 } from './query.js'
-import {
-	type Shared,
-	createTimeoutSignal,
-	share,
-	streamSettled
-} from './share.js'
+import { type Shared, createRunSignal, share, streamSettled } from './share.js'
 import type {
 	MetricOutput,
 	OutputForKind,
@@ -55,7 +53,7 @@ import type {
 } from './shapes.js'
 
 /** The buckets a time series is grouped by. */
-export type MetricBucket = 'hour' | 'day' | 'week' | 'month'
+export type MetricBucket = Exclude<TimeBucketUnit, 'quarter' | 'year'>
 
 /** What a metric's `query` and `shape` are run with. */
 export type MetricRun<Filters, Ctx = unknown> = {
@@ -446,12 +444,6 @@ export type RunOptions = {
 	includeExecution?: boolean | undefined
 }
 
-type IsUnion<T, Whole = T> = T extends unknown
-	? [Whole] extends [T]
-		? false
-		: true
-	: never
-
 type HasDefinite<R, K extends string> = K extends keyof R
 	? undefined extends R[K]
 		? false
@@ -500,15 +492,18 @@ type CheckMetrics<M extends readonly AnyMetric[]> = M extends readonly []
 		? { readonly duplicateMetricKey: DuplicateMetricKey<M> }
 		: unknown
 
+/** A request entry for any metric of `M`, its filters unchecked. */
+type AnyMetricItem<M extends readonly AnyMetric[]> = {
+	readonly key: M[number]['key']
+	readonly requestKey?: string | undefined
+	readonly filters?: unknown
+}
+
 type CheckedMetricItem<M extends readonly AnyMetric[], Item> = Item extends {
 	readonly key: infer K extends M[number]['key']
 }
 	? IsUnion<K> extends true
-		? {
-				readonly key: M[number]['key']
-				readonly requestKey?: string | undefined
-				readonly filters?: unknown
-			}
+		? AnyMetricItem<M>
 		: {
 				readonly key: K
 				readonly requestKey?: string | undefined
@@ -516,11 +511,7 @@ type CheckedMetricItem<M extends readonly AnyMetric[], Item> = Item extends {
 					| z.input<FilterSchemaOf<Extract<M[number], { key: K }>>>
 					| undefined
 			}
-	: {
-			readonly key: M[number]['key']
-			readonly requestKey?: string | undefined
-			readonly filters?: unknown
-		}
+	: AnyMetricItem<M>
 
 export type CheckedMetricsRequest<
 	M extends readonly AnyMetric[],
@@ -533,11 +524,7 @@ export type CheckedMetricsRequest<
 			? number extends Items['length']
 				? readonly CheckedMetricItem<M, Items[number]>[]
 				: { readonly [I in keyof Items]: CheckedMetricItem<M, Items[I]> }
-			: readonly {
-					readonly key: M[number]['key']
-					readonly requestKey?: string | undefined
-					readonly filters?: unknown
-				}[]
+			: readonly AnyMetricItem<M>[]
 	}
 
 type IsSnapshotMetric<Metric> = Metric extends {
@@ -578,17 +565,16 @@ type MetricComparedFor<Metric, Req> =
 					: boolean
 			: 'compare' extends keyof Req
 				? Req extends { readonly compare: undefined }
-					? 'compareToPrevious' extends keyof Req
-						? Req extends { readonly compareToPrevious: false | undefined }
-							? false
-							: boolean
-						: false
+					? ComparedByFlag<Req>
 					: boolean
-				: 'compareToPrevious' extends keyof Req
-					? Req extends { readonly compareToPrevious: false | undefined }
-						? false
-						: boolean
-					: false
+				: ComparedByFlag<Req>
+
+/** Whether a request without a definite `compare` compares, by its `compareToPrevious`. */
+type ComparedByFlag<Req> = 'compareToPrevious' extends keyof Req
+	? Req extends { readonly compareToPrevious: false | undefined }
+		? false
+		: boolean
+	: false
 
 type RequestedEntries<Req> = Req extends {
 	readonly metrics: infer Items extends readonly unknown[]
@@ -801,15 +787,6 @@ export type MetricRegistryOptions<
 		| undefined
 } & CheckMetrics<NoInfer<M>>
 
-const GRANULARITIES = [
-	'hour',
-	'day',
-	'week',
-	'month',
-	'quarter',
-	'year'
-] as const satisfies readonly TimeGranularity[]
-
 const NO_FILTERS = z.object({})
 
 export function createMetricRegistry<
@@ -862,7 +839,7 @@ export function createMetricRegistry<
 		).optional(),
 		from: z.date().optional(),
 		to: z.date().optional(),
-		granularity: z.enum(GRANULARITIES).optional(),
+		granularity: z.enum(TIME_BUCKET_UNITS).optional(),
 		compareToPrevious: z.boolean().default(false),
 		compare: z.enum(COMPARISON_MODES).optional()
 	})
@@ -870,66 +847,26 @@ export function createMetricRegistry<
 	/** In-flight `resolve` metric runs by cache key, for deduplication when `cache` is set. */
 	const resolveInFlight = new Map<string, Shared<MetricOutput>>()
 
-	type ResolveCacheGate = {
-		get(
-			key: string,
-			entry: MetricCacheEntry<Ctx, Metric['key']>
-		): Promise<unknown>
-		skip(): void
-	}
-
-	const createResolveCacheGate = (
-		expected: number
-	): ResolveCacheGate | null => {
-		const getMany = options.cache?.getMany
-		if (!getMany || expected <= 0) return null
-		let remaining = expected
-		const items: {
-			key: string
-			entry: MetricCacheEntry<Ctx, Metric['key']>
-			resolve: (value: unknown) => void
-		}[] = []
-		const flush = () => {
-			if (items.length === 0) return
-			const batchItems = items.splice(0, items.length)
-			const keysList = batchItems.map((item) => item.key)
-			const entriesList = batchItems.map((item) => item.entry)
-			Promise.resolve()
-				.then(() => getMany(keysList, entriesList))
-				.then(
-					(values) => {
-						for (let i = 0; i < batchItems.length; i++) {
-							batchItems[i]?.resolve(Array.isArray(values) ? values[i] : null)
-						}
-					},
-					() => {
-						for (const item of batchItems) item.resolve(null)
-					}
-				)
-		}
-		return {
-			get(key, entry) {
-				return new Promise((resolve) => {
-					items.push({ key, entry, resolve })
-					if (--remaining <= 0) flush()
-				})
-			},
-			skip() {
-				if (--remaining <= 0) flush()
-			}
-		}
-	}
-
+	/**
+	 * The cached output, or null; a failing or malformed entry is a miss. With `getMany`, every
+	 * read of the run goes in one call: `slot` joined the batch before the key was hashed.
+	 */
 	const cachedResolve = async (
 		metric: Metric,
 		key: string,
 		entry: MetricCacheEntry<Ctx, Metric['key']>,
-		gate: ResolveCacheGate | null
+		batch: BatchPlanner,
+		slot: BatchSlot | undefined
 	): Promise<MetricOutput | null> => {
+		const getMany = options.cache?.getMany
 		try {
-			const value = gate
-				? await gate.get(key, entry)
-				: await options.cache?.get(key, entry)
+			const pending =
+				getMany && slot
+					? batch.cacheGet(key, entry, getMany, slot)
+					: options.cache?.get(key, entry)
+			// After the read is queued, or the batch's other reads and statements wait for it.
+			slot?.done()
+			const value = await pending
 			if (value === null || value === undefined) return null
 			const parsed = metricOutputSchemas[metric.kind].safeParse(value)
 			return parsed.success ? parsed.data : null
@@ -996,63 +933,154 @@ export function createMetricRegistry<
 		)
 	}
 
+	/** The request's period, its granularity and bucket, and the comparison it asks for. */
+	const planPeriod = async (
+		request: MetricsRequest<Metric['key']>,
+		ctx: Ctx
+	) => {
+		const timezone = await analytics.timezone(ctx)
+		const period = await periodOf(request, timezone, ctx)
+		const granularity =
+			request.granularity ?? inferGranularity(period?.days ?? null)
+		const compare: ComparisonMode | null =
+			request.compare ?? (request.compareToPrevious ? 'previousPeriod' : null)
+		return {
+			timezone,
+			period,
+			granularity,
+			bucket: bucketFor(granularity),
+			compare
+		}
+	}
+
+	type Planned =
+		| {
+				key: string
+				requestKey: string
+				metric: Metric
+				metricRun: MetricRun<unknown, Ctx>
+				/** The request's period, or null for a snapshot. */
+				period: ResolvedPeriod | null
+				code?: undefined
+		  }
+		| {
+				key: string
+				requestKey: string
+				metric: Metric | undefined
+				code: MetricErrorCode
+				error: string
+		  }
+
+	/** Each requested metric ready to run, or why it cannot. */
+	const planMetrics = async (
+		request: MetricsRequest<Metric['key']>,
+		ctx: Ctx,
+		{ period, granularity, bucket }: Awaited<ReturnType<typeof planPeriod>>
+	): Promise<Planned[]> => {
+		// Asked up front, so every metric then starts in the same tick and the queries that
+		// count the same rows share a statement.
+		const allowed = await Promise.all(
+			request.metrics.map((requested) => {
+				const metric = byKey.get(requested.key)
+				return metric ? canRun(metric, ctx) : false
+			})
+		)
+		return request.metrics.map((requested, index): Planned => {
+			const { key } = requested
+			const requestKey = requested.requestKey ?? key
+			const metric = byKey.get(key)
+			const fail = (code: MetricErrorCode, error: string): Planned => ({
+				key,
+				requestKey,
+				metric,
+				code,
+				error
+			})
+			// The keys are public in `requestSchema`, so naming the closest one leaks nothing.
+			if (!metric)
+				return fail(
+					'unknown_metric',
+					`Unknown metric${didYouMeanSuffix(String(key), keys)}`
+				)
+			if (!allowed[index]) return fail('forbidden', 'Access denied')
+			const filters = (metric.filterSchema ?? NO_FILTERS).safeParse(
+				requested.filters ?? {}
+			)
+			if (!filters.success)
+				return fail(
+					'invalid_filters',
+					`Invalid filters: ${filters.error.message}`
+				)
+			return {
+				key,
+				requestKey,
+				metric,
+				metricRun: { filters: filters.data, bucket, granularity, ctx },
+				period: metric.supportsTimeRange !== false ? period : null
+			}
+		})
+	}
+
+	/**
+	 * The query a dataset metric runs: the request's period and comparison, no totals for a
+	 * grouped query unless it asks, and every row for a series or a grid.
+	 */
+	const datasetQuery = (
+		metricQuery: NonNullable<Metric['query']>,
+		kind: OutputKind,
+		metricRun: MetricRun<unknown, Ctx>,
+		period: ResolvedPeriod | null,
+		compare: ComparisonMode | null
+	) => {
+		const query = metricQuery(metricRun)
+		const grouped = (query.groupBy?.length ?? 0) > 0
+		// A series or a grid needs every row: 20 groups would cut it short.
+		const everyRow = kind === 'timeseries' || kind === 'pivot'
+		return {
+			...query,
+			...(grouped && query.totals === undefined && { totals: false }),
+			...(everyRow &&
+				query.limit === undefined && { limit: analytics.maxLimit }),
+			period: period ? { from: period.from, to: period.to } : { all: true },
+			...(compare !== null && period !== null
+				? { compare }
+				: { compareToPrevious: false })
+		} as DatasetQuery<DS[number]>
+	}
+
 	async function* run(
 		request: MetricsRequest<Metric['key']>,
 		ctx: Ctx,
 		runOptions: RunOptions = {}
 	): AsyncGenerator<Chunk, void, undefined> {
-		runOptions.signal?.throwIfAborted()
-		const { signal: boundedSignal, dispose } = createTimeoutSignal(
+		const { signal, dispose } = createRunSignal(
 			runOptions.signal,
 			runOptions.timeoutMs
 		)
-		// Our own signal too, so a consumer that stops reading stops the statements.
-		const controller = new AbortController()
-		const signal = boundedSignal
-			? AbortSignal.any([boundedSignal, controller.signal])
-			: controller.signal
 		const bypassCache = runOptions.bypassCache ?? false
 		const includeExecution = runOptions.includeExecution ?? false
 
 		try {
-			const timezone = await analytics.timezone(ctx)
-			const period = await periodOf(request, timezone, ctx)
+			const planned = await planPeriod(request, ctx)
+			const { timezone, compare } = planned
 			const rowScopeCacheKey =
 				options.cache && options.rowScopeKey
 					? await options.rowScopeKey(ctx)
 					: null
 			const currencyCacheKey =
 				options.cache && analytics.hasCurrency
-					? (() =>
-							analytics.currency(ctx).then((raw) => {
-								if (raw === null) return null
-								if (raw === mixedCurrency) return 'mixed'
-								if (Array.isArray(raw))
-									return `list:${[...new Set(raw)].sort().join(',')}`
-								return `single:${String(raw)}`
-							}))()
+					? currencyKey(await analytics.currency(ctx))
 					: null
-			const resolvedCurrencyCacheKey = currencyCacheKey
-				? await currencyCacheKey
-				: null
 			const todayStartMs = options.cache
 				? ((
 						await analytics.period({ preset: 'today' }, ctx)
 					)?.start.getTime() ?? Number.NEGATIVE_INFINITY)
 				: Number.NEGATIVE_INFINITY
-			const granularity =
-				request.granularity ?? inferGranularity(period?.days ?? null)
-			const bucket = bucketFor(granularity)
-			const compare: ComparisonMode | null =
-				request.compare ?? (request.compareToPrevious ? 'previousPeriod' : null)
-			const allTime: ResultPeriod = { all: true, timezone }
+			const items = await planMetrics(request, ctx, planned)
+			const batch = analytics.batch()
 
 			type ChunkBody = (
-				| {
-						key: string
-						requestKey: string
-						result: MetricResult
-				  }
+				| { key: string; requestKey: string; result: MetricResult }
 				| {
 						key: string
 						requestKey: string
@@ -1061,94 +1089,27 @@ export function createMetricRegistry<
 				  }
 			) & { execution?: MetricExecution }
 			const failed: ChunkBody[] = []
-			const tasks = new Map<string, Promise<ChunkBody>>()
-			// Asked up front, so every metric then starts in the same tick and the queries that
-			// count the same rows share a statement.
-			const allowed = await Promise.all(
-				request.metrics.map((requested) => {
-					const metric = byKey.get(requested.key)
-					return metric ? canRun(metric, ctx) : false
-				})
-			)
-			const batch = analytics.batch()
-
-			// Pre-parse valid metrics so we know the exact count of `resolve` cache reads up front
-			// and coalesce them into one deterministic `cache.getMany` call even across async SHA-256.
-			type ReadyItem = {
-				metric: Metric
-				requestKey: string
-				filters: unknown
-				supportsTimeRange: boolean
-				metricPeriod: ResolvedPeriod | null
-			}
-			const ready: ReadyItem[] = []
-			let resolveCacheReads = 0
-
-			for (const [index, requested] of request.metrics.entries()) {
-				const requestKey = requested.requestKey ?? requested.key
-				const metric = byKey.get(requested.key)
-				const fail = (code: MetricErrorCode, message: string) => {
-					failed.push({
-						key: requested.key,
-						requestKey,
-						error: message,
-						code,
-						...(includeExecution && { execution: { durationMs: 0 } })
-					})
-					void report(
-						new MetricError(code, message, requested.key),
-						{ key: requested.key, requestKey, code, metric },
-						ctx
-					)
-				}
-				if (!metric) {
-					// The keys are public in `requestSchema`, so naming the closest one leaks nothing.
-					fail(
-						'unknown_metric',
-						`Unknown metric${didYouMeanSuffix(String(requested.key), keys)}`
-					)
-					continue
-				}
-				if (!allowed[index]) {
-					fail('forbidden', 'Access denied')
-					continue
-				}
-				const filters = (metric.filterSchema ?? NO_FILTERS).safeParse(
-					requested.filters ?? {}
-				)
-				if (!filters.success) {
-					fail('invalid_filters', `Invalid filters: ${filters.error.message}`)
-					continue
-				}
-				const supportsTimeRange = metric.supportsTimeRange !== false
-				const metricPeriod = supportsTimeRange ? period : null
-				if (metric.resolve && options.cache?.getMany && !bypassCache) {
-					resolveCacheReads += compare !== null && metricPeriod !== null ? 2 : 1
-				}
-				ready.push({
-					metric,
+			for (const item of items) {
+				if (item.code === undefined) continue
+				const { key, requestKey, code, error, metric } = item
+				failed.push({
+					key,
 					requestKey,
-					filters: filters.data,
-					supportsTimeRange,
-					metricPeriod
+					error,
+					code,
+					...(includeExecution && { execution: { durationMs: 0 } })
 				})
+				void report(
+					new MetricError(code, error, key),
+					{ key, requestKey, code, metric },
+					ctx
+				)
 			}
 
-			const resolveGate = createResolveCacheGate(resolveCacheReads)
-
-			for (const {
-				metric,
-				requestKey,
-				filters,
-				supportsTimeRange,
-				metricPeriod
-			} of ready) {
-				const metricRun: MetricRun<unknown, Ctx> = {
-					filters,
-					bucket,
-					granularity,
-					ctx
-				}
+			const tasks = new Map<string, Promise<ChunkBody>>()
+			for (const item of items) {
+				if (item.code !== undefined) continue
+				const { key, requestKey, metric, metricRun, period } = item
 				const startedAt = performance.now()
 				let sawCache = false
 				let allCached = true
@@ -1166,7 +1127,7 @@ export function createMetricRegistry<
 					runMetric(
 						metric,
 						metricRun,
-						metricPeriod,
+						period,
 						timezone,
 						todayStartMs,
 						compare,
@@ -1174,23 +1135,22 @@ export function createMetricRegistry<
 						batch,
 						bypassCache,
 						onCache,
-						resolveGate,
 						rowScopeCacheKey,
-						resolvedCurrencyCacheKey
+						currencyCacheKey
 					).then(
 						(result): ChunkBody => ({
-							key: metric.key,
+							key,
 							requestKey,
 							result: {
 								...result,
-								supportsTimeRange,
-								period: metricPeriod
+								supportsTimeRange: metric.supportsTimeRange !== false,
+								period: period
 									? {
-											from: metricPeriod.from,
-											to: metricPeriod.to,
-											timezone: metricPeriod.timezone
+											from: period.from,
+											to: period.to,
+											timezone: period.timezone
 										}
-									: allTime
+									: { all: true, timezone }
 							},
 							...(includeExecution && { execution: executionOf() })
 						}),
@@ -1198,11 +1158,11 @@ export function createMetricRegistry<
 							const { code, message } = describe(error)
 							void report(
 								error instanceof ShapeError ? error.cause : error,
-								{ key: metric.key, requestKey, code, metric },
+								{ key, requestKey, code, metric },
 								ctx
 							)
 							return {
-								key: metric.key,
+								key,
 								requestKey,
 								error: message,
 								code,
@@ -1224,7 +1184,6 @@ export function createMetricRegistry<
 				yield next(chunk)
 			}
 		} finally {
-			controller.abort()
 			dispose()
 		}
 	}
@@ -1241,103 +1200,80 @@ export function createMetricRegistry<
 		batch: QueryBatch,
 		bypassCache: boolean,
 		onCache: (hit: boolean) => void,
-		resolveGate: ResolveCacheGate | null,
 		rowScopeCacheKey: string | null,
 		currencyCacheKey: string | null
 	): Promise<{ current: MetricOutput; previous?: MetricOutput }> => {
-		const withPrevious = compare !== null && period !== null
-
 		if (metric.resolve) {
 			const resolve = metric.resolve
 			const tenant = analytics.scope(metricRun.ctx)
-			const runOne = async (
-				target: ResolvedPeriod | null
-			): Promise<MetricOutput> => {
-				if (!options.cache) {
-					return resolve({
-						...metricRun,
-						period: target,
-						tenant,
-						signal,
-						batch
-					})
-				}
-				let cacheKey: string
-				try {
-					cacheKey = await resolveCacheKey(
-						metric,
-						metricRun,
-						tenant,
-						timezone,
-						target,
-						rowScopeCacheKey,
-						currencyCacheKey
-					)
-				} catch (error) {
-					resolveGate?.skip()
-					throw error
-				}
-				const entryPeriod: ResultPeriod = target
-					? { from: target.from, to: target.to, timezone: target.timezone }
-					: { all: true, timezone }
-				const entry: MetricCacheEntry<Ctx, Metric['key']> = {
-					metric: metric.key,
-					ctx: metricRun.ctx,
-					period: entryPeriod,
-					historical: Boolean(target && target.end.getTime() <= todayStartMs)
-				}
-				const cached = !bypassCache
-					? await cachedResolve(metric, cacheKey, entry, resolveGate)
-					: null
-				onCache(cached !== null)
-				if (cached) return cached
-
-				if (!bypassCache) {
-					return share(
-						resolveInFlight,
-						cacheKey,
-						async (shared) => {
-							const fresh = await resolve({
-								...metricRun,
-								period: target,
-								tenant,
-								signal: shared,
-								batch
-							})
-							storeResolve(cacheKey, fresh, entry)
-							return fresh
-						},
-						signal
-					)
-				}
-				const fresh = await resolve({
+			const call = (target: ResolvedPeriod | null, callSignal: AbortSignal) =>
+				resolve({
 					...metricRun,
 					period: target,
 					tenant,
-					signal,
+					signal: callSignal,
 					batch
 				})
-				storeResolve(cacheKey, fresh, entry)
-				return fresh
+			const runOne = async (
+				target: ResolvedPeriod | null
+			): Promise<MetricOutput> => {
+				if (!options.cache) return call(target, signal)
+				const planner = batch as unknown as BatchPlanner
+				// Joined before hashing, so every read of the run goes in one `getMany`.
+				const slot =
+					options.cache.getMany && !bypassCache ? planner.join() : undefined
+				let cacheKey: string
+				try {
+					const text = stableJson({
+						metric: metric.key,
+						kind: metric.kind,
+						tenant: scopeKey(tenant),
+						timezone,
+						granularity: metricRun.granularity,
+						filters: metricRun.filters,
+						period: target ? [target.from, target.to] : null,
+						...(rowScopeCacheKey !== null && { rowScope: rowScopeCacheKey }),
+						...(currencyCacheKey !== null && { currency: currencyCacheKey })
+					})
+					cacheKey = `measurr:metric:${metric.key}:${await sha256(text)}`
+				} catch (error) {
+					slot?.done()
+					throw error
+				}
+				const entry: MetricCacheEntry<Ctx, Metric['key']> = {
+					metric: metric.key,
+					ctx: metricRun.ctx,
+					period: target
+						? { from: target.from, to: target.to, timezone: target.timezone }
+						: { all: true, timezone },
+					historical: Boolean(target && target.end.getTime() <= todayStartMs)
+				}
+				const cached = bypassCache
+					? null
+					: await cachedResolve(metric, cacheKey, entry, planner, slot)
+				onCache(cached !== null)
+				if (cached) return cached
+				const fresh = async (freshSignal: AbortSignal) => {
+					const output = await call(target, freshSignal)
+					storeResolve(cacheKey, output, entry)
+					return output
+				}
+				return bypassCache
+					? fresh(signal)
+					: share(resolveInFlight, cacheKey, fresh, signal)
 			}
 
-			const prevPeriod =
-				withPrevious && period && compare
-					? comparisonPeriod(period, compare)
-					: null
+			const previousPeriod =
+				compare && period ? comparisonPeriod(period, compare) : null
 			const [current, previous] = await Promise.all([
 				runOne(period),
-				prevPeriod ? runOne(prevPeriod) : undefined
+				previousPeriod ? runOne(previousPeriod) : undefined
 			])
 			return previous
 				? { current, previous: alignPrevious(previous, current) }
 				: { current }
 		}
 
-		const query = metric.query(metricRun)
-		const grouped = (query.groupBy?.length ?? 0) > 0
-		// A series or a grid needs every row: 20 groups would cut it short.
-		const everyRow = metric.kind === 'timeseries' || metric.kind === 'pivot'
 		// Built here, so `query` checks it when it runs: `never` skips the rules for a query
 		// written in place, which cannot be shown for a generic `DS`.
 		const queryOptions = {
@@ -1351,16 +1287,13 @@ export function createMetricRegistry<
 			string,
 			unknown
 		> = await analytics.query(
-			{
-				...query,
-				...(grouped && query.totals === undefined && { totals: false }),
-				...(everyRow &&
-					query.limit === undefined && { limit: analytics.maxLimit }),
-				period: period ? { from: period.from, to: period.to } : { all: true },
-				...(withPrevious && compare
-					? { compare }
-					: { compareToPrevious: false })
-			} as never,
+			datasetQuery(
+				metric.query,
+				metric.kind,
+				metricRun,
+				period,
+				compare
+			) as never,
 			metricRun.ctx,
 			queryOptions
 		)
@@ -1409,55 +1342,24 @@ export function createMetricRegistry<
 		request: MetricsRequest<Metric['key']>,
 		ctx: Ctx
 	): Promise<ExplainedStatement[]> => {
-		const timezone = await analytics.timezone(ctx)
-		const period = await periodOf(request, timezone, ctx)
-		const granularity =
-			request.granularity ?? inferGranularity(period?.days ?? null)
-		const bucket = bucketFor(granularity)
-		const compare: ComparisonMode | null =
-			request.compare ?? (request.compareToPrevious ? 'previousPeriod' : null)
-		const allowed = await Promise.all(
-			request.metrics.map((requested) => {
-				const metric = byKey.get(requested.key)
-				return metric ? canRun(metric, ctx) : false
-			})
-		)
-
+		const planned = await planPeriod(request, ctx)
 		const queries: DatasetQuery<DS[number]>[] = []
 		const metricKeys: string[] = []
-		for (const [index, requested] of request.metrics.entries()) {
-			const metric = byKey.get(requested.key)
-			if (!metric || !allowed[index] || metric.resolve) continue
-			const filters = (metric.filterSchema ?? NO_FILTERS).safeParse(
-				requested.filters ?? {}
+		for (const item of await planMetrics(request, ctx, planned)) {
+			if (item.code !== undefined) continue
+			const { metric, metricRun, period } = item
+			if (!metric.query) continue
+			queries.push(
+				datasetQuery(
+					metric.query,
+					metric.kind,
+					metricRun,
+					period,
+					planned.compare
+				)
 			)
-			if (!filters.success) continue
-			const metricRun: MetricRun<unknown, Ctx> = {
-				filters: filters.data,
-				bucket,
-				granularity,
-				ctx
-			}
-			const supportsTimeRange = metric.supportsTimeRange !== false
-			const metricPeriod = supportsTimeRange ? period : null
-			const withPrevious = compare !== null && metricPeriod !== null
-			const q = metric.query(metricRun)
-			const grouped = (q.groupBy?.length ?? 0) > 0
-			const everyRow = metric.kind === 'timeseries' || metric.kind === 'pivot'
-			queries.push({
-				...q,
-				...(grouped && q.totals === undefined && { totals: false }),
-				...(everyRow && q.limit === undefined && { limit: analytics.maxLimit }),
-				period: metricPeriod
-					? { from: metricPeriod.from, to: metricPeriod.to }
-					: { all: true },
-				...(withPrevious && compare
-					? { compare }
-					: { compareToPrevious: false })
-			} as DatasetQuery<DS[number]>)
 			metricKeys.push(metric.key)
 		}
-
 		return analytics.explainBatch(queries as never, ctx, {
 			metrics: metricKeys
 		})
@@ -1494,27 +1396,13 @@ export function createMetricRegistry<
 	}
 }
 
-async function resolveCacheKey(
-	metric: AnyMetric,
-	metricRun: MetricRun<unknown, unknown>,
-	tenant: Tenant,
-	timezone: string,
-	period: ResolvedPeriod | null,
-	rowScopeKey: string | null,
-	currencyKey: string | null
-): Promise<string> {
-	const text = stableJson({
-		metric: metric.key,
-		kind: metric.kind,
-		tenant: scopeKey(tenant),
-		timezone,
-		granularity: metricRun.granularity,
-		filters: metricRun.filters,
-		period: period ? [period.from, period.to] : null,
-		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
-		...(currencyKey !== null && { currency: currencyKey })
-	})
-	return `measurr:metric:${metric.key}:${await sha256(text)}`
+/** The caller's currency scope, as a `resolve` metric's cache key holds it. */
+function currencyKey(scope: unknown): string | null {
+	if (scope === null) return null
+	if (scope === mixedCurrency) return 'mixed'
+	if (Array.isArray(scope))
+		return `list:${[...new Set(scope)].sort().join(',')}`
+	return `single:${String(scope)}`
 }
 
 /** A `shape` that threw, kept apart from a failed query. */
@@ -1534,10 +1422,9 @@ function describe(error: unknown): { code: MetricErrorCode; message: string } {
 }
 
 function bucketFor(granularity: TimeGranularity): MetricBucket {
-	if (granularity === 'hour') return 'hour'
-	if (granularity === 'day') return 'day'
-	if (granularity === 'week') return 'week'
-	return 'month'
+	return granularity === 'quarter' || granularity === 'year'
+		? 'month'
+		: granularity
 }
 
 function inferGranularity(days: number | null): TimeGranularity {
@@ -1595,7 +1482,7 @@ const scalarMeta = z.record(
 const moneyMetaSchema = z.object({
 	currency: z.string().nullable(),
 	minorUnits: z.number().int().min(0).nullable(),
-	unit: z.enum(['minor', 'major'])
+	unit: z.enum(MONEY_UNITS)
 })
 
 const kpiSchema = z.object({
@@ -1610,7 +1497,7 @@ const kpiSchema = z.object({
 })
 const timeseriesSchema = z.object({
 	kind: z.literal('timeseries'),
-	granularity: z.enum(GRANULARITIES),
+	granularity: z.enum(TIME_BUCKET_UNITS),
 	series: z.array(
 		z.object({
 			key: z.string(),
@@ -1697,27 +1584,55 @@ const pivotSchema = z.object({
 	truncated: truncatedFlag
 })
 
-/** One schema per output kind. */
-export const metricOutputSchemas = {
+const outputSchemas = {
 	kpi: kpiSchema,
 	timeseries: timeseriesSchema,
 	distribution: distributionSchema,
 	table: tableSchema,
 	leaderboard: leaderboardSchema,
 	pivot: pivotSchema
-} as unknown as { [K in OutputKind]: z.ZodType<OutputKindMap[K]> }
+}
+
+/** True when `A` and `B` are the same type. */
+type Same<A, B> =
+	(<T>() => T extends A ? 1 : 2) extends <T>() => T extends B ? 1 : 2
+		? true
+		: false
+// A schema that drifts from the output type it parses to fails here.
+const schemasMatchOutputs: {
+	[K in OutputKind]: Same<z.output<(typeof outputSchemas)[K]>, OutputKindMap[K]>
+} = {
+	kpi: true,
+	timeseries: true,
+	distribution: true,
+	table: true,
+	leaderboard: true,
+	pivot: true
+}
+void schemasMatchOutputs
+
+/** One schema per output kind. */
+export const metricOutputSchemas: {
+	[K in OutputKind]: z.ZodType<OutputKindMap[K]>
+} = outputSchemas
 
 /** Any metric output, discriminated by `kind`. */
-export const MetricOutputSchema = z.discriminatedUnion('kind', [
-	kpiSchema,
-	timeseriesSchema,
-	distributionSchema,
-	tableSchema,
-	leaderboardSchema,
-	pivotSchema
-]) as unknown as z.ZodType<MetricOutput>
+export const MetricOutputSchema: z.ZodType<MetricOutput> = z.discriminatedUnion(
+	'kind',
+	[
+		kpiSchema,
+		timeseriesSchema,
+		distributionSchema,
+		tableSchema,
+		leaderboardSchema,
+		pivotSchema
+	]
+)
 
-/** A `MetricResult`, as `run`, `collect` and `one` give it. */
+/**
+ * A `MetricResult`, as `run`, `collect` and `one` give it. Cast: its period parses to plain
+ * strings, not the `IsoDate` template `ResultPeriod` holds.
+ */
 export const MetricResultSchema = z.object({
 	current: MetricOutputSchema,
 	previous: MetricOutputSchema.optional(),

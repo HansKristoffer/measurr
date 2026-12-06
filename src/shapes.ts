@@ -6,18 +6,11 @@
 import type { MoneyUnit } from './dataset.js'
 import type { TimeBucketUnit } from './expr.js'
 import { type TimeBucketKey, bucketStarts } from './period.js'
-import type { ResultFields } from './query.js'
+import type { IsUnion, ResultFields } from './query.js'
 
-type BucketUnit = TimeBucketUnit
 type DimensionValue = { key: string | number | null; label: string }
 type Measures = Record<string, number | null>
 type Key = string | number | null
-
-type IsUnion<T, Whole = T> = T extends unknown
-	? [Whole] extends [T]
-		? false
-		: true
-	: never
 
 type LoosePeriod =
 	| { from: string; to: string; timezone: string }
@@ -251,7 +244,7 @@ export type SeriesPoint = {
 
 export type TimeseriesShape<Compared extends boolean = boolean> = {
 	kind: 'timeseries'
-	unit: BucketUnit
+	unit: TimeBucketUnit
 	series: ({
 		key: string | number | null
 		label: string
@@ -350,7 +343,7 @@ export function toTimeseries<
 		 * What one bucket is. Read from the result's `fields` when omitted; only a result built
 		 * by hand, without `fields`, needs it.
 		 */
-		unit?: BucketUnit | undefined
+		unit?: TimeBucketUnit | undefined
 		measure: MeasureOf<R>
 		series?: S
 		/** Series to draw even without rows (zero lanes), first. */
@@ -362,56 +355,37 @@ export function toTimeseries<
 	const unit = bucketUnit(result, bucket, options.unit)
 	const fill = options.fill === undefined ? 0 : options.fill
 
-	// Index rows by series lane in a single pass instead of rescanning every row per series.
+	// Each lane's values by bucket start, in one pass over the rows.
 	const indexRows = (rows: readonly Record<string, unknown>[]) => {
 		const byLane = new Map<Key, Map<string, number | null>>()
-		const foundLanes: DimensionValue[] = []
-		const seenLanes = new Set<Key>()
-		for (let i = 0; i < rows.length; i++) {
-			const row = rows[i]
-			if (!row) continue
-			const lane = series
-				? dimensionValue(row, series)
-				: { key: measure as Key, label: measure }
-			if (series && !seenLanes.has(lane.key)) {
-				seenLanes.add(lane.key)
-				foundLanes.push({ key: lane.key, label: lane.label })
-			}
+		for (const row of rows) {
+			const lane = series ? dimensionValue(row, series).key : measure
 			const start = dimensionValue(row, bucket).key
 			if (start === null) continue
-			let values = byLane.get(lane.key)
+			let values = byLane.get(lane)
 			if (!values) {
 				values = new Map()
-				byLane.set(lane.key, values)
+				byLane.set(lane, values)
 			}
 			values.set(String(start), measureValue(row, measure))
 		}
-		return { byLane, foundLanes }
+		return byLane
 	}
-
-	const currentIndexed = indexRows(result.rows)
-	const { previous } = result
-	const previousIndexed = previous ? indexRows(previous.rows) : null
-
-	// Compute the period's bucket sequence once and share it across every lane.
-	const currentStarts =
-		'all' in result.period
+	// The period's buckets, shared by every lane; null for all time.
+	const startsOf = (period: LoosePeriod) =>
+		'all' in period
 			? null
-			: bucketStarts(
-					result.period.from,
-					result.period.to,
-					unit,
-					result.period.timezone
-				)
-	const previousStarts =
-		previous && !('all' in previous.period)
-			? bucketStarts(
-					previous.period.from,
-					previous.period.to,
-					unit,
-					previous.period.timezone
-				)
-			: null
+			: bucketStarts(period.from, period.to, unit, period.timezone)
+
+	const { previous } = result
+	const current = {
+		byLane: indexRows(result.rows),
+		starts: startsOf(result.period)
+	}
+	const before = previous && {
+		byLane: indexRows(previous.rows),
+		starts: startsOf(previous.period)
+	}
 
 	const buildPoints = (
 		starts: readonly string[] | null,
@@ -430,7 +404,12 @@ export function toTimeseries<
 	}
 
 	const lanes = series
-		? withKeys(result, series, currentIndexed.foundLanes, options.seriesKeys)
+		? withKeys(
+				result,
+				series,
+				distinct(result.rows.map((row) => dimensionValue(row, series))),
+				options.seriesKeys
+			)
 		: [{ key: measure, label: measure }]
 	return {
 		kind: 'timeseries',
@@ -438,9 +417,9 @@ export function toTimeseries<
 		series: lanes.map(({ key, label }) => ({
 			key,
 			label,
-			points: buildPoints(currentStarts, currentIndexed.byLane.get(key)),
-			...(previousIndexed && {
-				previous: buildPoints(previousStarts, previousIndexed.byLane.get(key))
+			points: buildPoints(current.starts, current.byLane.get(key)),
+			...(before && {
+				previous: buildPoints(before.starts, before.byLane.get(key))
 			})
 		})),
 		truncated: result.truncated
@@ -458,21 +437,15 @@ export function toDistribution<R extends AnyResult, By extends DimensionOf<R>>(
 ): DistributionShape<HasPrevious<R>> {
 	const { by, measure } = options
 	const total = result.totals ? (result.totals[measure] ?? null) : null
-	const previous =
-		result.previous &&
+	const valuesOf = (rows: AnyResult['rows']) =>
 		new Map(
-			result.previous.rows.map((row) => [
+			rows.map((row) => [
 				dimensionValue(row, by).key,
 				measureValue(row, measure)
 			])
 		)
-
-	const values = new Map(
-		result.rows.map((row) => [
-			dimensionValue(row, by).key,
-			measureValue(row, measure)
-		])
-	)
+	const previous = result.previous && valuesOf(result.previous.rows)
+	const values = valuesOf(result.rows)
 	const found = result.rows.map((row) => dimensionValue(row, by))
 	const segments = options.segmentKeys
 		? withKeys(result, by, found, options.segmentKeys)
@@ -519,16 +492,8 @@ export function toPivot<
 		)
 	const rows = rowsOf(options.rows)
 	const columns = rowsOf(options.columns)
-	const rowIndex = new Map<Key, number>()
-	for (let i = 0; i < rows.length; i++) {
-		const entry = rows[i]
-		if (entry) rowIndex.set(entry.key, i)
-	}
-	const colIndex = new Map<Key, number>()
-	for (let i = 0; i < columns.length; i++) {
-		const entry = columns[i]
-		if (entry) colIndex.set(entry.key, i)
-	}
+	const rowIndex = new Map(rows.map((entry, i) => [entry.key, i]))
+	const colIndex = new Map(columns.map((entry, i) => [entry.key, i]))
 	const values = rows.map(() => columns.map(() => fill))
 
 	for (const row of result.rows) {
@@ -580,8 +545,8 @@ export function toLeaderboard<R extends AnyResult>(
 function bucketUnit(
 	result: AnyResult,
 	bucket: string,
-	unit: BucketUnit | undefined
-): BucketUnit {
+	unit: TimeBucketUnit | undefined
+): TimeBucketUnit {
 	const known =
 		unit ?? result.fields?.groupBy.find((field) => field.key === bucket)?.unit
 	if (known) return known
@@ -774,13 +739,7 @@ function moneyScaling(
 // Presentation: what a dashboard draws. Keys are strings, a missing value is 0, a share is
 // 0-100, and labels, units and chart types are the caller's to choose.
 
-export type TimeGranularity =
-	| 'hour'
-	| 'day'
-	| 'week'
-	| 'month'
-	| 'quarter'
-	| 'year'
+export type TimeGranularity = TimeBucketUnit
 
 /** Scalar values a series or a leaderboard row can carry along. */
 export type ScalarMeta = Record<string, string | number | boolean | null>
@@ -887,11 +846,13 @@ export type PivotOutput = {
 	values: number[][]
 	/** Same shape as `values`; empty strings for cells without one. */
 	cellTooltips?: string[][] | undefined
-	totals?: {
-		rowTotals?: number[] | undefined
-		columnTotals?: number[] | undefined
-		grandTotal?: number | undefined
-	}
+	totals?:
+		| {
+				rowTotals?: number[] | undefined
+				columnTotals?: number[] | undefined
+				grandTotal?: number | undefined
+		  }
+		| undefined
 	/** Present for `money` measures; carries currency code, exponent and emitted unit. */
 	money?: MoneyMeta | undefined
 	/** Set when the query's rows were cut at its `limit`. */
@@ -1052,24 +1013,16 @@ export function presentKpi(
 			: soleMeasure(result)
 	const { percent, scale, ...rest } =
 		typeof measureOrDisplay === 'object' ? measureOrDisplay : display
-	const raw = toKpi(result, measure as never).value ?? 0
 	const { divisor, meta } = moneyScaling(result, measure, scale)
-	const value = raw / divisor
+	const value = (toKpi(result, measure as never).value ?? 0) / divisor
 
-	return percent
-		? {
-				kind: 'kpi',
-				value: value * 100,
-				unit: 'PERCENTAGE',
-				...rest,
-				...(meta && { money: meta })
-			}
-		: {
-				kind: 'kpi',
-				value,
-				...rest,
-				...(meta && { money: meta })
-			}
+	return {
+		kind: 'kpi',
+		value: percent ? value * 100 : value,
+		...(percent && { unit: 'PERCENTAGE' }),
+		...rest,
+		...(meta && { money: meta })
+	}
 }
 
 export function presentTimeseries<
@@ -1108,7 +1061,9 @@ export function presentTimeseries<
 	}
 ): TimeSeriesOutput {
 	const { divisor, meta } = moneyScaling(result, options.measure, options.scale)
-	const shape = toTimeseries(result, {
+	// The previous period is drawn by its own call, as `shape` is in a metric.
+	const { previous: _, ...current } = result
+	const shape = toTimeseries(current as R, {
 		bucket: options.bucket,
 		measure: options.measure,
 		series: options.series,
@@ -1116,46 +1071,19 @@ export function presentTimeseries<
 	})
 	const keys = options.keys as Renames | undefined
 	const labels = options.labels as Renames | undefined
-	// Parse each unique bucket date or hour to epoch ms once across all series.
+	// Each bucket date or hour parsed once across all series.
 	const bucketMs = new Map<string, number>()
 	const tsOf = (bucket: string) => {
 		let ms = bucketMs.get(bucket)
 		if (ms === undefined) {
-			if (
-				bucket.length === 10 &&
-				bucket.charCodeAt(4) === 45 &&
-				bucket.charCodeAt(7) === 45
-			) {
-				ms = Date.UTC(
-					(bucket.charCodeAt(0) - 48) * 1000 +
-						(bucket.charCodeAt(1) - 48) * 100 +
-						(bucket.charCodeAt(2) - 48) * 10 +
-						(bucket.charCodeAt(3) - 48),
-					(bucket.charCodeAt(5) - 48) * 10 + (bucket.charCodeAt(6) - 48) - 1,
-					(bucket.charCodeAt(8) - 48) * 10 + (bucket.charCodeAt(9) - 48)
-				)
-			} else if (
-				bucket.length === 16 &&
-				bucket.charCodeAt(4) === 45 &&
-				bucket.charCodeAt(7) === 45 &&
-				bucket.charCodeAt(10) === 84 &&
-				bucket.charCodeAt(13) === 58
-			) {
-				ms = Date.UTC(
-					(bucket.charCodeAt(0) - 48) * 1000 +
-						(bucket.charCodeAt(1) - 48) * 100 +
-						(bucket.charCodeAt(2) - 48) * 10 +
-						(bucket.charCodeAt(3) - 48),
-					(bucket.charCodeAt(5) - 48) * 10 + (bucket.charCodeAt(6) - 48) - 1,
-					(bucket.charCodeAt(8) - 48) * 10 + (bucket.charCodeAt(9) - 48),
-					(bucket.charCodeAt(11) - 48) * 10 + (bucket.charCodeAt(12) - 48),
-					(bucket.charCodeAt(14) - 48) * 10 + (bucket.charCodeAt(15) - 48)
-				)
-			} else {
-				ms = bucket.includes('T')
-					? Date.parse(`${bucket}:00.000Z`)
-					: Date.parse(`${bucket}T00:00:00.000Z`)
-			}
+			// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`, as UTC.
+			ms = Date.UTC(
+				Number(bucket.slice(0, 4)),
+				Number(bucket.slice(5, 7)) - 1,
+				Number(bucket.slice(8, 10)),
+				Number(bucket.slice(11, 13)),
+				Number(bucket.slice(14, 16))
+			)
 			bucketMs.set(bucket, ms)
 		}
 		return new Date(ms)
@@ -1164,17 +1092,14 @@ export function presentTimeseries<
 	let seriesList = shape.series.map((series) => {
 		const key = rename(keys, series.key)
 		return {
-			rawKey: series.key,
-			entry: {
-				key,
-				label: labels?.[key] ?? series.label,
-				points: series.points.map((point) => ({
-					ts: tsOf(point.bucket),
-					bucket: point.bucket,
-					value: (point.value ?? 0) / divisor
-				})),
-				...(options.chartType && { chartType: options.chartType })
-			}
+			key,
+			label: labels?.[key] ?? series.label,
+			points: series.points.map((point) => ({
+				ts: tsOf(point.bucket),
+				bucket: point.bucket,
+				value: (point.value ?? 0) / divisor
+			})),
+			...(options.chartType && { chartType: options.chartType })
 		}
 	})
 
@@ -1185,69 +1110,45 @@ export function presentTimeseries<
 			)
 		}
 		if (seriesList.length > options.maxSeries) {
-			const pinnedRaw = Array.isArray(options.seriesKeys)
-				? new Set<Key>(options.seriesKeys)
-				: null
-			const pinned: typeof seriesList = []
-			const unpinned: {
-				item: (typeof seriesList)[number]
-				total: number
-				index: number
-			}[] = []
-			for (let i = 0; i < seriesList.length; i++) {
-				const item = seriesList[i]
-				if (!item) continue
-				if (pinnedRaw?.has(item.rawKey)) {
-					pinned.push(item)
-				} else {
-					let total = 0
-					for (const point of item.entry.points) total += point.value
-					unpinned.push({ item, total, index: i })
-				}
-			}
-			unpinned.sort((a, b) => b.total - a.total || a.index - b.index)
-			const keptCount = options.maxSeries
-			const unpinnedKeep = Math.max(0, keptCount - pinned.length)
-			const kept = [
-				...pinned.slice(0, keptCount),
-				...unpinned.slice(0, unpinnedKeep).map((entry) => entry.item)
-			]
-			const rest = [
-				...pinned.slice(keptCount),
-				...unpinned.slice(unpinnedKeep).map((entry) => entry.item)
-			]
-			const summed = new Map<string, { ts: Date; value: number }>()
-			for (const point of kept[0]?.entry.points ?? []) {
-				if (point.bucket !== undefined) {
-					summed.set(point.bucket, { ts: point.ts, value: 0 })
-				}
-			}
-			for (const item of rest) {
-				for (const point of item.entry.points) {
-					const bucket = point.bucket ?? point.ts.toISOString()
-					const existing = summed.get(bucket)
-					if (existing) existing.value += point.value
-					else summed.set(bucket, { ts: point.ts, value: point.value })
-				}
-			}
-			const otherPoints = [...summed.entries()]
-				.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-				.map(([bucket, entry]) => ({
-					ts: entry.ts,
-					bucket,
-					value: entry.value
+			const pinnedKeys = new Set<Key>(
+				Array.isArray(options.seriesKeys) ? options.seriesKeys : []
+			)
+			// Pinned `seriesKeys` first in their order, then the rest by sum.
+			const ranked = seriesList
+				.map((entry, index) => ({
+					entry,
+					index,
+					pinned: pinnedKeys.has(shape.series[index]?.key ?? null),
+					total: entry.points.reduce((sum, point) => sum + point.value, 0)
 				}))
-			const otherKey = options.otherKey ?? 'other'
+				.sort(
+					(a, b) =>
+						Number(b.pinned) - Number(a.pinned) ||
+						(a.pinned ? 0 : b.total - a.total) ||
+						a.index - b.index
+				)
+				.map(({ entry }) => entry)
+			const kept = ranked.slice(0, options.maxSeries)
+			const summed = new Map<string, { ts: Date; value: number }>()
+			for (const point of kept[0]?.points ?? []) {
+				summed.set(point.bucket, { ts: point.ts, value: 0 })
+			}
+			for (const entry of ranked.slice(options.maxSeries)) {
+				for (const point of entry.points) {
+					const existing = summed.get(point.bucket)
+					if (existing) existing.value += point.value
+					else summed.set(point.bucket, { ts: point.ts, value: point.value })
+				}
+			}
 			seriesList = [
 				...kept,
 				{
-					rawKey: otherKey,
-					entry: {
-						key: otherKey,
-						label: options.otherLabel ?? 'Other',
-						points: otherPoints,
-						...(options.chartType && { chartType: options.chartType })
-					}
+					key: options.otherKey ?? 'other',
+					label: options.otherLabel ?? 'Other',
+					points: [...summed.entries()]
+						.sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+						.map(([bucket, { ts, value }]) => ({ ts, bucket, value })),
+					...(options.chartType && { chartType: options.chartType })
 				}
 			]
 		}
@@ -1256,7 +1157,7 @@ export function presentTimeseries<
 	return {
 		kind: 'timeseries',
 		granularity: shape.unit,
-		series: seriesList.map((item) => item.entry),
+		series: seriesList,
 		...(meta && { money: meta }),
 		...truncation(result)
 	}
@@ -1324,16 +1225,11 @@ export function presentDistribution<
 	})
 	const { order } = options
 	if (order) {
-		const rankByKey = new Map<string, number>()
-		for (let i = 0; i < order.length; i++) {
-			const key = order[i]
-			if (key !== undefined && !rankByKey.has(key)) rankByKey.set(key, i)
+		const rank = (key: string) => {
+			const index = (order as readonly string[]).indexOf(key)
+			return index < 0 ? order.length : index
 		}
-		const fallback = order.length
-		segments.sort(
-			(a, b) =>
-				(rankByKey.get(a.key) ?? fallback) - (rankByKey.get(b.key) ?? fallback)
-		)
+		segments.sort((a, b) => rank(a.key) - rank(b.key))
 	}
 	if (options.maxSegments !== undefined) {
 		if (!Number.isInteger(options.maxSegments) || options.maxSegments < 1) {
@@ -1342,17 +1238,16 @@ export function presentDistribution<
 			)
 		}
 		if (segments.length > options.maxSegments) {
-			const kept = segments.slice(0, options.maxSegments)
-			let otherValue = 0
-			for (let i = options.maxSegments; i < segments.length; i++) {
-				otherValue += segments[i]?.value ?? 0
-			}
-			kept.push({
-				key: options.otherKey ?? 'other',
-				label: options.otherLabel ?? 'Other',
-				value: otherValue
-			})
-			segments = kept
+			segments = [
+				...segments.slice(0, options.maxSegments),
+				{
+					key: options.otherKey ?? 'other',
+					label: options.otherLabel ?? 'Other',
+					value: segments
+						.slice(options.maxSegments)
+						.reduce((sum, segment) => sum + segment.value, 0)
+				}
+			]
 		}
 	}
 	const total = segments.reduce((sum, segment) => sum + segment.value, 0)
@@ -1443,22 +1338,15 @@ export function presentPivot<
 	)
 	let totals: PivotOutput['totals']
 	if (options.totals) {
-		const rowTotals = new Array<number>(values.length)
-		const columnTotals = new Array<number>(shape.columns.length).fill(0)
-		let grandTotal = 0
-		for (let r = 0; r < values.length; r++) {
-			const cells = values[r]
-			if (!cells) continue
-			let rowSum = 0
-			for (let c = 0; c < cells.length; c++) {
-				const cell = cells[c] ?? 0
-				rowSum += cell
-				columnTotals[c] = (columnTotals[c] ?? 0) + cell
-			}
-			rowTotals[r] = rowSum
-			grandTotal += rowSum
+		const sum = (cells: number[]) => cells.reduce((a, b) => a + b, 0)
+		const rowTotals = values.map(sum)
+		totals = {
+			rowTotals,
+			columnTotals: shape.columns.map((_, c) =>
+				sum(values.map((cells) => cells[c] ?? 0))
+			),
+			grandTotal: sum(rowTotals)
 		}
-		totals = { rowTotals, columnTotals, grandTotal }
 	}
 
 	return {
@@ -1480,6 +1368,14 @@ export function presentPivot<
 	}
 }
 
+/** The columns a table has: the ones named, or every dimension and measure. */
+type ColumnKeyOf<
+	R extends AnyResult,
+	Cols
+> = Cols extends readonly (infer C extends string)[]
+	? C
+	: DimensionOf<R> | MeasureOf<R>
+
 /**
  * The rows as a table: a column per grouped dimension (its label; a time bucket's date) and
  * per measure, in query order, or the `columns` named. Labels come from `fields`.
@@ -1494,30 +1390,11 @@ export function presentTable<
 	options: {
 		columns?: Cols
 		/** Column labels by key, where the dataset's are not the ones to show. */
-		labels?:
-			| Partial<
-					Record<
-						Cols extends readonly (infer C extends string)[]
-							? C
-							: DimensionOf<R> | MeasureOf<R>,
-						string
-					>
-			  >
-			| undefined
+		labels?: Partial<Record<ColumnKeyOf<R, Cols>, string>> | undefined
 		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
 		scale?: MoneyUnit | undefined
 	} = {}
-): TableOutput<
-	TableRowOf<
-		R,
-		Cols extends readonly (infer C extends string)[]
-			? C
-			: DimensionOf<R> | MeasureOf<R>
-	>,
-	Cols extends readonly (infer C extends string)[]
-		? C
-		: DimensionOf<R> | MeasureOf<R>
-> {
+): TableOutput<TableRowOf<R, ColumnKeyOf<R, Cols>>, ColumnKeyOf<R, Cols>> {
 	const labels = options.labels as Renames | undefined
 	const [first] = result.rows
 	const fields = result.fields
@@ -1555,16 +1432,9 @@ export function presentTable<
 				label: key,
 				type: typeof value === 'object' && value !== null ? 'string' : 'number'
 			}))
+	const byKey = new Map(all.map((column) => [column.key, column]))
 	const picked = options.columns
-		? (() => {
-				const byKey = new Map(all.map((column) => [column.key, column]))
-				const selected: TableColumn[] = []
-				for (const key of options.columns) {
-					const column = byKey.get(key)
-					if (column) selected.push(column)
-				}
-				return selected
-			})()
+		? options.columns.flatMap((key) => byKey.get(key) ?? [])
 		: all
 	const columns = picked.map((column) => ({
 		...column,
@@ -1592,15 +1462,5 @@ export function presentTable<
 			return record
 		}),
 		...truncation(result)
-	} as TableOutput<
-		TableRowOf<
-			R,
-			Cols extends readonly (infer C extends string)[]
-				? C
-				: DimensionOf<R> | MeasureOf<R>
-		>,
-		Cols extends readonly (infer C extends string)[]
-			? C
-			: DimensionOf<R> | MeasureOf<R>
-	>
+	} as TableOutput<TableRowOf<R, ColumnKeyOf<R, Cols>>, ColumnKeyOf<R, Cols>>
 }

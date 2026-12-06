@@ -10,6 +10,23 @@ import {
 	walk
 } from './expr.js'
 
+/** Seconds in each `duration` unit; a dialect scales it to the clock it subtracts with. */
+export const SECONDS_PER: Readonly<Record<DurationUnit, number>> = {
+	seconds: 1,
+	minutes: 60,
+	hours: 3600,
+	days: 86400
+}
+
+/**
+ * `value` between two `quote`s, with a backslash escaping backslashes and the quote: a
+ * ClickHouse or GoogleSQL string literal (`'`) or identifier (`` ` ``).
+ */
+export function backslashQuoted(value: string, quote: "'" | '`'): string {
+	const escaped = value.replaceAll('\\', '\\\\').replaceAll(quote, `\\${quote}`)
+	return `${quote}${escaped}${quote}`
+}
+
 /** Column alias holding the SQL standard `GROUPING(...)` bitmask in `groupingSets` queries. */
 export const GROUPING_MASK_ALIAS = '__gid'
 
@@ -214,189 +231,123 @@ class RenderContext {
 
 	render(statement: SelectStatement): CompiledStatement {
 		const r = this.renderer
-		const nodes = new Array<ExprNode>(
-			statement.select.length + statement.where.length
-		)
-		let n = 0
-		for (let i = 0; i < statement.select.length; i++) {
-			const item = statement.select[i]
-			if (item) nodes[n++] = item.node
+		const { select, where } = statement
+		const itemAt = (index: number, clause: string): SelectItem => {
+			const item = select[index]
+			if (!item) {
+				throw new CompileError(
+					`${clause} refers to missing select item ${index}`
+				)
+			}
+			return item
 		}
-		for (let i = 0; i < statement.where.length; i++) {
-			const item = statement.where[i]
-			if (item) nodes[n++] = item
-		}
+		// Explicit NULLS everywhere, at Postgres' defaults (last ascending, first descending):
+		// ClickHouse and BigQuery default otherwise, and rows sorted in JavaScript (merged scans,
+		// the row source) follow Postgres.
+		const orderTerm = ({
+			index,
+			direction,
+			nulls = direction === 'asc' ? 'last' : 'first'
+		}: {
+			index: number
+			direction: 'asc' | 'desc'
+			nulls?: 'first' | 'last' | undefined
+		}) =>
+			`${r.quote(itemAt(index, 'ORDER BY').alias)} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
 		const joins = collectJoins(
-			nodes,
+			[...select.map((item) => item.node), ...where],
 			statement.from,
 			statement.virtualJoins,
-			statement.where
+			where
 		)
-
-		const renderedExprs = statement.select.map((item) => this.expr(item.node))
-		const select = statement.select.map(
-			(item, index) => `${renderedExprs[index]} AS ${r.quote(item.alias)}`
+		const exprs = select.map((item) => this.expr(item.node))
+		const columns = select.map(
+			(item, index) => `${exprs[index]} AS ${r.quote(item.alias)}`
 		)
+		const gid = r.quote(GROUPING_MASK_ALIAS)
 
-		let groupingClause: string | null = null
-		let hasGroupingMask = false
+		let groupBy: string | undefined
+		let masked = false
 		if (statement.groupingSets && statement.groupingSets.length > 0) {
-			const allGroupIndexes: number[] = []
-			const seen = new Set<number>()
-			for (const set of statement.groupingSets) {
-				for (const index of set) {
-					if (!statement.select[index]) {
-						throw new CompileError(
-							`GROUPING SETS refers to missing select item ${index}`
-						)
-					}
-					if (!seen.has(index)) {
-						seen.add(index)
-						allGroupIndexes.push(index)
-					}
-				}
+			const indexes = [...new Set(statement.groupingSets.flat())]
+			for (const index of indexes) itemAt(index, 'GROUPING SETS')
+			if (indexes.length > 0) {
+				masked = true
+				const grouped = indexes.map((index) => exprs[index] as string)
+				const mask =
+					r.groupingMask?.(grouped) ?? `GROUPING(${grouped.join(', ')})`
+				columns.unshift(`${mask} AS ${gid}`)
 			}
-			if (allGroupIndexes.length > 0) {
-				hasGroupingMask = true
-				const grouped = allGroupIndexes.map(
-					(index) => renderedExprs[index] as string
-				)
-				const mask = r.groupingMask
-					? r.groupingMask(grouped)
-					: `GROUPING(${grouped.join(', ')})`
-				select.unshift(`${mask} AS ${r.quote(GROUPING_MASK_ALIAS)}`)
-			}
-			const setsSql = statement.groupingSets
-				.map((set) =>
-					set.length === 0
-						? '()'
-						: `(${set.map((index) => renderedExprs[index]).join(', ')})`
-				)
-				.join(', ')
-			groupingClause = `GROUP BY GROUPING SETS (${setsSql})`
-		}
-
-		const lines: string[] = []
-		const commentLine = statement.comment
-			? (() => {
-					const clean = statement.comment
-						.replaceAll('/*', '')
-						.replaceAll('*/', '')
-						.replace(/[\r\n]+/g, ' ')
-						.trim()
-					return clean ? `/* ${clean} */` : null
-				})()
-			: null
-		if (
-			commentLine &&
-			!(
-				statement.perGroupingSetLimit &&
-				hasGroupingMask &&
-				!r.limitByGroupingMask
+			const sets = statement.groupingSets.map(
+				(set) => `(${set.map((index) => exprs[index]).join(', ')})`
 			)
-		) {
-			lines.push(commentLine)
-		}
-		lines.push(
-			`SELECT ${select.join(', ')}`,
-			`FROM ${this.tableSource(statement.from, joins)}`
-		)
-
-		if (statement.where.length > 0) {
-			lines.push(
-				`WHERE ${statement.where.map((node) => this.expr(node)).join(' AND ')}`
-			)
-		}
-		if (groupingClause) {
-			lines.push(groupingClause)
+			groupBy = `GROUP BY GROUPING SETS (${sets.join(', ')})`
 		} else if (statement.groupBy.length > 0) {
 			// By position: a repeated expression would bind its parameters again, and Postgres
 			// treats `$1` in SELECT and `$3` in GROUP BY as different expressions.
 			const refs = statement.groupBy.map((index) => {
-				if (!statement.select[index])
-					throw new CompileError(
-						`GROUP BY refers to missing select item ${index}`
-					)
-				return String(index + 1)
+				itemAt(index, 'GROUP BY')
+				return index + 1
 			})
-			lines.push(`GROUP BY ${refs.join(', ')}`)
+			groupBy = `GROUP BY ${refs.join(', ')}`
 		}
-		if (statement.perGroupingSetLimit && hasGroupingMask) {
-			const cap = Math.trunc(statement.perGroupingSetLimit.limit)
-			const orderItems = statement.perGroupingSetLimit.orderBy.map(
-				({ index, direction }) => {
-					const item = statement.select[index]
-					if (!item) {
-						throw new CompileError(
-							`ORDER BY refers to missing select item ${index}`
-						)
-					}
-					return {
-						alias: r.quote(item.alias),
-						dir: direction === 'asc' ? 'ASC' : 'DESC'
-					}
-				}
-			)
-			const gidCol = r.quote(GROUPING_MASK_ALIAS)
+
+		let lines = [
+			`SELECT ${columns.join(', ')}`,
+			`FROM ${this.tableSource(statement.from, joins)}`
+		]
+		if (where.length > 0) {
+			lines.push(`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`)
+		}
+		if (groupBy) lines.push(groupBy)
+
+		const perSet = masked ? statement.perGroupingSetLimit : undefined
+		if (perSet) {
+			const cap = Math.trunc(perSet.limit)
+			const order = perSet.orderBy.map(orderTerm)
 			if (r.limitByGroupingMask) {
-				const orderSql = [
-					`${gidCol} ASC`,
-					...orderItems.map((o) => `${o.alias} ${o.dir}`)
-				].join(', ')
-				lines.push(`ORDER BY ${orderSql}`, `LIMIT ${cap} BY ${gidCol}`)
-				return { text: lines.join('\n'), values: this.values }
+				lines.push(
+					`ORDER BY ${[`${gid} ASC`, ...order].join(', ')}`,
+					`LIMIT ${cap} BY ${gid}`
+				)
+			} else {
+				// No LIMIT BY: number each set's rows in a window and keep the first `cap`.
+				const [gs, lim, rn] = ['_gs', '_lim', '__rn'].map((name) =>
+					r.quote(name)
+				)
+				const outer = [gid, ...select.map((item) => r.quote(item.alias))]
+				const partOrder =
+					order.length > 0
+						? ` ORDER BY ${order.map((o) => `${gs}.${o}`).join(', ')}`
+						: ''
+				lines = [
+					`SELECT ${outer.map((column) => `${lim}.${column}`).join(', ')}`,
+					'FROM (',
+					`SELECT ${gs}.*, row_number() OVER (PARTITION BY ${gs}.${gid}${partOrder}) AS ${rn}`,
+					'FROM (',
+					...lines,
+					`) AS ${gs}`,
+					`) AS ${lim}`,
+					`WHERE ${lim}.${rn} <= ${cap}`
+				]
 			}
-			const innerSql = lines.join('\n')
-			const gsAlias = r.quote('_gs')
-			const limAlias = r.quote('_lim')
-			const rnCol = r.quote('__rn')
-			const partOrder =
-				orderItems.length > 0
-					? ` ORDER BY ${orderItems.map((o) => `${gsAlias}.${o.alias} ${o.dir}`).join(', ')}`
-					: ''
-			const outCols = [
-				`${limAlias}.${gidCol}`,
-				...statement.select.map((item) => `${limAlias}.${r.quote(item.alias)}`)
-			].join(', ')
-			const wrapped = [
-				...(commentLine ? [commentLine] : []),
-				`SELECT ${outCols}`,
-				`FROM (`,
-				`SELECT ${gsAlias}.*, row_number() OVER (PARTITION BY ${gsAlias}.${gidCol}${partOrder}) AS ${rnCol}`,
-				`FROM (`,
-				innerSql,
-				`) AS ${gsAlias}`,
-				`) AS ${limAlias}`,
-				`WHERE ${limAlias}.${rnCol} <= ${cap}`
-			].join('\n')
-			return { text: wrapped, values: this.values }
+		} else {
+			if (statement.orderBy.length > 0) {
+				lines.push(`ORDER BY ${statement.orderBy.map(orderTerm).join(', ')}`)
+			}
+			if (statement.limit !== null) {
+				lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+			}
+			const offset = statement.offset ?? 0
+			if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
 		}
-		if (statement.orderBy.length > 0) {
-			const refs = statement.orderBy.map(({ index, direction, nulls }) => {
-				const item = statement.select[index]
-				if (!item)
-					throw new CompileError(
-						`ORDER BY refers to missing select item ${index}`
-					)
-				const nullsSql =
-					nulls === 'first'
-						? ' NULLS FIRST'
-						: nulls === 'last'
-							? ' NULLS LAST'
-							: ''
-				return `${r.quote(item.alias)} ${direction === 'asc' ? 'ASC' : 'DESC'}${nullsSql}`
-			})
-			lines.push(`ORDER BY ${refs.join(', ')}`)
-		}
-		if (statement.limit !== null)
-			lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
-		if (
-			statement.offset !== undefined &&
-			statement.offset !== null &&
-			statement.offset > 0
-		) {
-			lines.push(`OFFSET ${Math.trunc(statement.offset)}`)
-		}
+
+		const comment = statement.comment
+			?.replaceAll('/*', '')
+			.replaceAll('*/', '')
+			.replace(/[\r\n]+/g, ' ')
+			.trim()
+		if (comment) lines.unshift(`/* ${comment} */`)
 
 		return { text: lines.join('\n'), values: this.values }
 	}

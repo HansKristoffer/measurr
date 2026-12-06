@@ -11,7 +11,11 @@
  *   table, schema and column referenced by your datasets exists in Prisma's datamodel.
  */
 import type { AnalyticsSource, Row } from './analytics.js'
-import type { AnyDataset, AnyDimension, AnyMeasure } from './dataset.js'
+import {
+	type AnyDataset,
+	type TimeField,
+	datasetExpressions
+} from './dataset.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
 	type ColumnKey,
@@ -27,6 +31,7 @@ import {
 } from './expr.js'
 import type { ResolvedPeriod } from './period.js'
 import { type Tenant, type TenantId, allTenants } from './plan.js'
+import { raceWithAbort } from './share.js'
 
 // ---------------------------------------------------------------------------------------------
 // 1. prismaSource
@@ -66,35 +71,9 @@ export type PrismaSourceOptions = {
 	maxWaitMs?: number | undefined
 }
 
-type PrismaTx = {
-	$queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>
-	$executeRawUnsafe(query: string, ...values: unknown[]): Promise<unknown>
-}
-
-function raceWithAbort<T>(
-	promise: Promise<T>,
-	signal: AbortSignal | undefined
-): Promise<T> {
-	if (!signal) return promise
-	if (signal.aborted) {
-		promise.catch(() => {})
-		return Promise.reject(signal.reason)
-	}
-	return new Promise<T>((resolve, reject) => {
-		const onAbort = () => reject(signal.reason)
-		signal.addEventListener('abort', onAbort, { once: true })
-		promise.then(
-			(value) => {
-				signal.removeEventListener('abort', onAbort)
-				resolve(value)
-			},
-			(error) => {
-				signal.removeEventListener('abort', onAbort)
-				reject(error)
-			}
-		)
-	})
-}
+type PrismaTx = Required<
+	Pick<PrismaClientLike, '$queryRawUnsafe' | '$executeRawUnsafe'>
+>
 
 /**
  * Builds a Postgres `AnalyticsSource` backed by any `PrismaClient` (or `$extends` client).
@@ -259,7 +238,6 @@ type NormalizedField = {
 	readonly kind: string
 	readonly type: string
 	readonly dbName: string
-	readonly isId: boolean
 	readonly isList: boolean
 	readonly relationName: string | undefined
 	readonly relationFromFields: readonly string[]
@@ -357,7 +335,6 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 				kind: rawField.kind,
 				type: rawField.type,
 				dbName: fieldDbName,
-				isId: Boolean(rawField.isId),
 				isList: Boolean(rawField.isList),
 				relationName: rawField.relationName ?? undefined,
 				relationFromFields: rawField.relationFromFields ?? [],
@@ -370,7 +347,7 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 				if (normalized.dbName !== normalized.name) {
 					columnMap[normalized.name] = normalized.dbName
 				}
-				if (normalized.isId && !idField) idField = normalized
+				if (rawField.isId && !idField) idField = normalized
 			}
 		}
 
@@ -405,23 +382,36 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 						: true)
 			)
 			if (!back) continue
-			const [first, second] =
-				model.name <= other.name
-					? [model.name, other.name]
-					: [other.name, model.name]
-			const firstModel = modelsByName.get(first)
-			const tableName = `_${field.relationName ?? `${first}To${second}`}`
-			const schema = firstModel?.schema
-			implicitJoinTables.set(dbTableKey(schema, tableName), {
-				tableName,
-				schema,
-				modelA: first,
-				modelB: second
-			})
+			const table = implicitJoinTable(
+				modelsByName,
+				model.name,
+				other.name,
+				field
+			)
+			implicitJoinTables.set(dbTableKey(table.schema, table.tableName), table)
 		}
 	}
 
 	return { modelsByName, modelsByDbTable, implicitJoinTables, slim }
+}
+
+/**
+ * Prisma's implicit many-to-many table between two models: `_<relationName>`, or
+ * `_<A>To<B>` with the model names sorted, in model A's schema; `"A"` references model A.
+ */
+function implicitJoinTable(
+	modelsByName: ReadonlyMap<string, NormalizedModel>,
+	model: string,
+	other: string,
+	field: NormalizedField
+): ImplicitJoinTableMeta {
+	const [modelA, modelB] = model <= other ? [model, other] : [other, model]
+	return {
+		tableName: `_${field.relationName ?? `${modelA}To${modelB}`}`,
+		schema: modelsByName.get(modelA)?.schema,
+		modelA,
+		modelB
+	}
 }
 
 /** A list relation without foreign keys; on the slim runtime model, any relation (see `slim`). */
@@ -517,8 +507,37 @@ export type PrismaTables<Models extends Record<string, object>> = {
 	): PrismaManyToManyLink<Models[TargetName]>
 }
 
-function columnExpr(ref: TableRef, dbColumn: string): ExprNode {
-	return { kind: 'column', table: ref, column: dbColumn }
+/** `left.leftColumn = right.rightColumn`, by database column names. */
+function columnsEqual(
+	left: TableRef,
+	leftColumn: string,
+	right: TableRef,
+	rightColumn: string
+): Expr<'boolean'> {
+	return new Expr({
+		kind: 'compare',
+		op: '=',
+		left: { kind: 'column', table: left, column: leftColumn },
+		right: { kind: 'column', table: right, column: rightColumn }
+	})
+}
+
+/** The database columns of `relation`'s foreign key: `[column of from, column of to]` pairs. */
+function foreignKeyColumns(
+	from: NormalizedModel,
+	to: NormalizedModel,
+	relation: NormalizedField
+): [string, string][] {
+	return relation.relationFromFields.flatMap((fromName, i) => {
+		const toName = relation.relationToFields[i]
+		if (!toName) return []
+		return [
+			[
+				from.fields.get(fromName)?.dbName ?? fromName,
+				to.fields.get(toName)?.dbName ?? toName
+			]
+		]
+	})
 }
 
 /**
@@ -556,6 +575,33 @@ export function prismaTables<Models extends Record<string, object>>(
 		return handle
 	}
 
+	/** The relation field `relationField` of the model `parent` was built from, pointing to `targetModelName`. */
+	const relationOf = (
+		parent: TableRef,
+		relationField: string,
+		targetModelName: string,
+		isRelation: (field: NormalizedField) => boolean,
+		notARelation: (parentModelName: string) => string
+	) => {
+		const parentModelName = tableModels.get(parent)
+		if (!parentModelName) {
+			throw new Error(
+				`Parent table "${parent.name}" was not created by prismaTables().table()`
+			)
+		}
+		const parentModel = getModel(parentModelName)
+		const field = parentModel.fields.get(relationField)
+		if (!field || !isRelation(field)) {
+			throw new Error(notARelation(parentModelName))
+		}
+		if (field.type !== targetModelName) {
+			throw new Error(
+				`Relation ${parentModelName}.${relationField} points to "${field.type}", not "${targetModelName}"`
+			)
+		}
+		return { parentModelName, parentModel, field }
+	}
+
 	const performJoin = <
 		JoinType extends 'left' | 'inner',
 		ParentRow,
@@ -569,37 +615,18 @@ export function prismaTables<Models extends Record<string, object>>(
 	): JoinType extends 'left'
 		? Table<NullableRow<Models[TargetName]>>
 		: Table<Models[TargetName]> => {
-		const parentModelName = tableModels.get(parent.ref)
-		if (!parentModelName) {
-			throw new Error(
-				`Parent table "${parent.ref.name}" was not created by prismaTables().table()`
-			)
-		}
-		const parentModel = getModel(parentModelName)
-		const field = parentModel.fields.get(relationField)
-		if (field?.kind !== 'object') {
-			throw new Error(
-				`Prisma model "${parentModelName}" has no relation field "${relationField}"`
-			)
-		}
-		if (field.type !== targetModelName) {
-			throw new Error(
-				`Relation ${parentModelName}.${relationField} points to "${field.type}", not "${targetModelName}"`
-			)
-		}
+		const { parentModelName, parentModel, field } = relationOf(
+			parent.ref,
+			relationField,
+			targetModelName,
+			(candidate) => candidate.kind === 'object',
+			(model) =>
+				`Prisma model "${model}" has no relation field "${relationField}"`
+		)
 		const targetModel = getModel(targetModelName)
-		const pairs: [string, string][] = []
+		let pairs = foreignKeyColumns(parentModel, targetModel, field)
 
-		if (field.relationFromFields.length > 0) {
-			for (let i = 0; i < field.relationFromFields.length; i++) {
-				const fromName = field.relationFromFields[i]
-				const toName = field.relationToFields[i]
-				if (!fromName || !toName) continue
-				const fromCol = parentModel.fields.get(fromName)?.dbName ?? fromName
-				const toCol = targetModel.fields.get(toName)?.dbName ?? toName
-				pairs.push([fromCol, toCol])
-			}
-		} else {
+		if (field.relationFromFields.length === 0) {
 			// Inverse side: locate the owning relation field on targetModel.
 			const backCandidates = [...targetModel.fields.values()].filter(
 				(candidate) =>
@@ -621,15 +648,9 @@ export function prismaTables<Models extends Record<string, object>>(
 								: 'no owning relation found on target model')
 				)
 			}
-			for (let i = 0; i < back.relationFromFields.length; i++) {
-				const targetFrom = back.relationFromFields[i]
-				const parentTo = back.relationToFields[i]
-				if (!targetFrom || !parentTo) continue
-				const parentCol = parentModel.fields.get(parentTo)?.dbName ?? parentTo
-				const targetCol =
-					targetModel.fields.get(targetFrom)?.dbName ?? targetFrom
-				pairs.push([parentCol, targetCol])
-			}
+			pairs = foreignKeyColumns(targetModel, parentModel, back).map(
+				([targetCol, parentCol]) => [parentCol, targetCol]
+			)
 		}
 
 		if (pairs.length === 0) {
@@ -640,14 +661,8 @@ export function prismaTables<Models extends Record<string, object>>(
 
 		const targetHandle = buildTable(targetModelName, options)
 		const buildOn = (joined: Table<Models[TargetName]>): Expr<'boolean'> => {
-			const comparisons = pairs.map(
-				([parentCol, targetCol]) =>
-					new Expr<'boolean'>({
-						kind: 'compare',
-						op: '=',
-						left: columnExpr(joined.ref, targetCol),
-						right: columnExpr(parent.ref, parentCol)
-					})
+			const comparisons = pairs.map(([parentCol, targetCol]) =>
+				columnsEqual(joined.ref, targetCol, parent.ref, parentCol)
 			)
 			if (comparisons.length === 1 && comparisons[0]) return comparisons[0]
 			return and(...comparisons)
@@ -675,66 +690,50 @@ export function prismaTables<Models extends Record<string, object>>(
 			targetModelName: TargetName,
 			options?: { alias?: string | undefined }
 		): PrismaManyToManyLink<Models[TargetName]> => {
-			const parentModelName = tableModels.get(parent.ref)
-			if (!parentModelName) {
-				throw new Error(
-					`Parent table "${parent.ref.name}" was not created by prismaTables().table()`
-				)
-			}
-			const parentModel = getModel(parentModelName)
 			const targetModel = getModel(targetModelName)
-			const field = parentModel.fields.get(relationField)
-			if (!field || !mayBeImplicitManyToMany(field, schema.slim)) {
-				throw new Error(
-					`${parentModelName}.${relationField} is not an implicit many-to-many relation`
-				)
-			}
-			if (field.type !== targetModelName) {
-				throw new Error(
-					`Relation ${parentModelName}.${relationField} points to "${field.type}", not "${targetModelName}"`
-				)
-			}
+			const { parentModelName, parentModel, field } = relationOf(
+				parent.ref,
+				relationField,
+				targetModelName,
+				(candidate) => mayBeImplicitManyToMany(candidate, schema.slim),
+				(model) =>
+					`${model}.${relationField} is not an implicit many-to-many relation`
+			)
 			if (!parentModel.idField || !targetModel.idField) {
 				throw new Error(
 					`Implicit many-to-many requires @id fields on both "${parentModelName}" and "${targetModelName}"`
 				)
 			}
 
-			const parentIsA = parentModelName <= targetModelName
-			const [firstModelName, secondModelName] = parentIsA
-				? [parentModelName, targetModelName]
-				: [targetModelName, parentModelName]
-			const firstModel = getModel(firstModelName)
-			const joinTableName = `_${field.relationName ?? `${firstModelName}To${secondModelName}`}`
-			const linkTable = defineTable<{ A: string; B: string }>(joinTableName, {
-				...(firstModel.schema !== undefined && { schema: firstModel.schema }),
+			const link = implicitJoinTable(
+				schema.modelsByName,
+				parentModelName,
+				targetModelName,
+				field
+			)
+			const linkTable = defineTable<{ A: string; B: string }>(link.tableName, {
+				...(link.schema !== undefined && { schema: link.schema }),
 				...(options?.alias !== undefined && { alias: options.alias })
 			})
 
+			const parentIsA = link.modelA === parentModelName
 			const parentJoinCol = parentIsA ? 'A' : 'B'
 			const targetJoinCol = parentIsA ? 'B' : 'A'
 			const parentIdCol = parentModel.idField.dbName
 			const targetIdCol = targetModel.idField.dbName
 
 			const targetBase = buildTable(targetModelName)
-			const targetJoined = linkTable.leftJoin(
-				targetBase,
-				(t) =>
-					new Expr<'boolean'>({
-						kind: 'compare',
-						op: '=',
-						left: columnExpr(t.ref, targetIdCol),
-						right: columnExpr(linkTable.ref, targetJoinCol)
-					})
+			const targetJoined = linkTable.leftJoin(targetBase, (t) =>
+				columnsEqual(t.ref, targetIdCol, linkTable.ref, targetJoinCol)
 			)
 			tableModels.set(targetJoined.ref, targetModelName)
 
-			const on = new Expr<'boolean'>({
-				kind: 'compare',
-				op: '=',
-				left: columnExpr(linkTable.ref, parentJoinCol),
-				right: columnExpr(parent.ref, parentIdCol)
-			})
+			const on = columnsEqual(
+				linkTable.ref,
+				parentJoinCol,
+				parent.ref,
+				parentIdCol
+			)
 
 			return {
 				table: linkTable,
@@ -764,89 +763,39 @@ export type AssertPrismaSchemaOptions = {
 	timestamps?: 'utc' | 'timestamptz' | undefined
 }
 
+/** The tables and expressions `dataset` reads, with each joined table's `ON` clause. */
 function collectDatasetNodes(dataset: AnyDataset): {
 	tables: Set<TableRef>
 	nodes: ExprNode[]
 } {
 	const tables = new Set<TableRef>()
-	const nodes: ExprNode[] = []
+	const queue: ExprNode[] = []
 	const recordTable = (ref: TableRef) => {
-		let cur: TableRef | undefined = ref
-		while (cur && !tables.has(cur)) {
+		for (
+			let cur: TableRef | undefined = ref;
+			cur && !tables.has(cur);
+			cur = cur.join?.parent
+		) {
 			tables.add(cur)
-			if (cur.join) {
-				nodes.push(cur.join.on)
-				cur = cur.join.parent
-			} else {
-				cur = undefined
-			}
+			if (cur.join) queue.push(cur.join.on)
 		}
 	}
 
 	recordTable(dataset.from)
-	if (dataset.tenantColumn) nodes.push(dataset.tenantColumn)
-	if (dataset.scope) nodes.push(dataset.scope)
-	for (const tf of Object.values(dataset.time)) nodes.push(tf.column)
+	for (const { node } of datasetExpressions(dataset)) queue.push(node)
 
-	for (const entry of Object.values<AnyMeasure>(dataset.measures)) {
-		if (entry.kind === 'aggregate') nodes.push(entry.node)
-		else if (entry.kind === 'share') {
-			nodes.push(entry.numerator)
-			if (entry.denominator) nodes.push(entry.denominator)
-		}
-	}
-
-	for (const entry of Object.values<AnyDimension>(dataset.dimensions)) {
-		switch (entry.kind) {
-			case 'enum':
-			case 'computed':
-			case 'number':
-				nodes.push(entry.expr)
-				break
-			case 'relation':
-				nodes.push(entry.key, entry.name)
-				if (entry.lookup) {
-					recordTable(entry.lookup.table)
-					if (entry.lookup.tenantColumn) nodes.push(entry.lookup.tenantColumn)
-				}
-				break
-			case 'manyToMany':
-				recordTable(entry.table)
-				nodes.push(entry.on, entry.key, entry.name)
-				if (entry.lookup) {
-					recordTable(entry.lookup.table)
-					if (entry.lookup.tenantColumn) nodes.push(entry.lookup.tenantColumn)
-				}
-				break
-			case 'timeBucket':
-			case 'timePart':
-				break
-		}
-	}
-
-	// Recursively walk every expression to find columns, joined tables, and EXISTS subqueries.
-	const seenNodes = new Set<ExprNode>()
-	const queue = [...nodes]
-	while (queue.length > 0) {
-		const next = queue.pop()
-		if (!next || seenNodes.has(next)) continue
-		seenNodes.add(next)
+	const nodes = new Set<ExprNode>()
+	for (let next = queue.pop(); next; next = queue.pop()) {
+		if (nodes.has(next)) continue
+		nodes.add(next)
 		walk(next, (inner) => {
-			if (inner.kind === 'column') {
-				const before = tables.size
-				recordTable(inner.table)
-				if (tables.size > before) {
-					for (const added of nodes) {
-						if (!seenNodes.has(added)) queue.push(added)
-					}
-				}
-			} else if (inner.kind === 'exists') {
+			if (inner.kind === 'column' || inner.kind === 'exists') {
 				recordTable(inner.table)
 			}
 		})
 	}
 
-	return { tables, nodes: [...seenNodes] }
+	return { tables, nodes: [...nodes] }
 }
 
 /**
@@ -877,6 +826,10 @@ export function assertPrismaSchema(
 	for (const dataset of datasets) {
 		const { tables, nodes } = collectDatasetNodes(dataset)
 		const missingTables = new Set<TableRef>()
+		// A partition column holds days, so it has no zone to lose.
+		const partitionDates = new Set(
+			Object.values<TimeField>(dataset.time).map((field) => field.partitionDate)
+		)
 
 		for (const ref of tables) {
 			const key = tableKey(schema, ref)
@@ -898,6 +851,7 @@ export function assertPrismaSchema(
 		}
 
 		for (const node of nodes) {
+			const checkTimestamptz = checkNativeTypes && !partitionDates.has(node)
 			walk(node, (inner) => {
 				if (inner.kind !== 'column') return
 				if (missingTables.has(inner.table)) return
@@ -926,7 +880,7 @@ export function assertPrismaSchema(
 					return
 				}
 				if (
-					checkNativeTypes &&
+					checkTimestamptz &&
 					!schema.slim &&
 					field.type === 'DateTime' &&
 					field.nativeTypeName !== 'Timestamptz'

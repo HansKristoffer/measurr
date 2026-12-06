@@ -4,7 +4,7 @@ measurr is a small typed semantic layer, published to npm: datasets of measures 
 
 ## Consumers & Stability
 
-measurr follows strict semver (`1.0.0+`). A breaking change (runtime or type-only) must be titled `feat!:` (or carry a `BREAKING CHANGE:` footer) with migration notes in the PR body. Public exports across all 9 entrypoints are locked by `src/api-surface.test.ts`.
+measurr follows strict semver (`1.0.0+`). A breaking change (runtime or type-only) must be titled `feat!:` (or carry a `BREAKING CHANGE:` footer) with migration notes in the PR body. The runtime exports of every entrypoint in `package.json` `exports` are locked by `src/api-surface.test.ts`; exported types are not, so treat removing or narrowing one as breaking too.
 
 ## Before a PR
 

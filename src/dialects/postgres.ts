@@ -1,16 +1,13 @@
 import {
 	type Dialect,
+	SECONDS_PER,
 	type SqlRenderer,
 	decodeNumber,
 	renderStatement
 } from '../compile.js'
 
-const DURATION_DIVISOR = {
-	seconds: 1,
-	minutes: 60,
-	hours: 3600,
-	days: 86400
-} as const
+/** A Postgres string literal. */
+const stringLiteral = (value: string) => `'${value.replaceAll("'", "''")}'`
 
 export type PostgresDialectOptions = {
 	/**
@@ -32,15 +29,12 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 
 	const local = (expr: string, timezone: string) =>
 		timestamps === 'utc'
-			? `((${expr}) AT TIME ZONE 'UTC' AT TIME ZONE '${timezone}')`
-			: `((${expr}) AT TIME ZONE '${timezone}')`
+			? `((${expr}) AT TIME ZONE 'UTC' AT TIME ZONE ${stringLiteral(timezone)})`
+			: `((${expr}) AT TIME ZONE ${stringLiteral(timezone)})`
 
 	const renderer: SqlRenderer = {
 		name: 'postgres',
-		quote: (identifier) =>
-			identifier.includes('"')
-				? `"${identifier.replaceAll('"', '""')}"`
-				: `"${identifier}"`,
+		quote: (identifier) => `"${identifier.replaceAll('"', '""')}"`,
 		param(value, index) {
 			const placeholder = `$${index}`
 			if (!(value instanceof Date)) return { placeholder, value }
@@ -52,7 +46,7 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 					timestamps === 'utc' ? iso.replace('T', ' ').replace('Z', '') : iso
 			}
 		},
-		aggregate(fn, arg, where, percentile) {
+		aggregate(fn, arg, where, percentile = 0.5) {
 			const filter = where ? ` FILTER (WHERE ${where})` : ''
 			switch (fn) {
 				case 'count':
@@ -69,10 +63,11 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 				case 'max':
 					return `max(${arg})${filter}`
 				case 'median':
-					return `percentile_cont(0.5) WITHIN GROUP (ORDER BY (${arg})::double precision)${filter}`
 				case 'percentile':
-				case 'approxPercentile':
-					return `percentile_cont(${percentile ?? 0.5}) WITHIN GROUP (ORDER BY (${arg})::double precision)${filter}`
+				case 'approxPercentile': {
+					const p = fn === 'median' ? 0.5 : percentile
+					return `percentile_cont(${p}) WITHIN GROUP (ORDER BY (${arg})::double precision)${filter}`
+				}
 			}
 		},
 		divide: (left, right) =>
@@ -80,20 +75,19 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 		toText: (expr) => `CAST(${expr} AS text)`,
 		duration(end, start, unit) {
 			const seconds = `EXTRACT(EPOCH FROM ((${end}) - (${start})))::double precision`
-			const divisor = DURATION_DIVISOR[unit]
+			const divisor = SECONDS_PER[unit]
 			return divisor === 1 ? `(${seconds})` : `((${seconds}) / ${divisor})`
 		},
 		like: (item, pattern, caseInsensitive) =>
 			`(${item} ${caseInsensitive ? 'ILIKE' : 'LIKE'} ${pattern} ESCAPE '\\')`,
 		jsonField(item, path, type) {
-			const quoteKey = (key: string) => `'${key.replaceAll("'", "''")}'`
 			let expr = item
 			for (let i = 0; i < path.length - 1; i++) {
-				expr = `(${expr}->${quoteKey(path[i] as string)})`
+				expr = `(${expr}->${stringLiteral(path[i] as string)})`
 			}
 			const leaf = path[path.length - 1]
 			if (leaf === undefined) return expr
-			const extracted = `(${expr}->>${quoteKey(leaf)})`
+			const extracted = `(${expr}->>${stringLiteral(leaf)})`
 			if (type === 'number') return `(${extracted}::double precision)`
 			if (type === 'boolean') return `(${extracted}::boolean)`
 			return extracted

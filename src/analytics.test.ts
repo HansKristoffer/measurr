@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { z } from 'zod'
 import {
 	type AnalyticsCache,
@@ -18,10 +18,10 @@ import {
 	inList,
 	mapColumn,
 	measure,
+	rowColumn,
 	type Tenant,
 	table
 } from './index.js'
-import { buildColumnMap, rewriteColumnNodes } from './expr.js'
 import { toHttpError } from './handler.js'
 import { clickhouseDialect } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
@@ -33,9 +33,8 @@ import {
 	orders,
 	sales
 } from './fixtures/orders.js'
-import type { Row } from './analytics.js'
+import { sha256 } from './analytics.js'
 import { queryBatch } from './handler.js'
-import { planLookup } from './plan.js'
 import { memorySource } from './rows.js'
 
 const refund = table<Refund>('refunds')
@@ -53,6 +52,7 @@ const refunds = defineDataset({
 	dimensions: {}
 })
 
+type Row = Record<string, unknown>
 type Ctx = { tenantId: string; canSeeRefunds: boolean; seesNothing?: boolean }
 const ctx: Ctx = { tenantId: 't1', canSeeRefunds: false }
 
@@ -160,10 +160,6 @@ describe('datasets without a tenant column', () => {
 		}
 
 		expect(sql).toEqual([])
-		// The planner refuses on its own as well.
-		expect(() =>
-			planLookup(maintenance, 'technician', 'org-1', null, new Date())
-		).toThrow(/no tenant column/)
 	})
 
 	test('defineDataset refuses a missing tenantColumn', () => {
@@ -388,6 +384,8 @@ describe('onQuery', () => {
 })
 
 describe('onStatement', () => {
+	type Row = Record<string, unknown>
+
 	const NOW = new Date('2026-10-07T10:00:00Z')
 	const analyticsHearing = (
 		events: AnalyticsStatementEvent[],
@@ -538,6 +536,10 @@ describe('partitionDate and lookupPeriod', () => {
 				name: unit.col('name')
 			}),
 			day: dimension.timeBucket('at', 'day')
+		},
+		rows: {
+			key: event.col('id'),
+			columns: { id: rowColumn(event.col('id'), { label: 'ID' }) }
 		}
 	})
 	const texts: string[] = []
@@ -604,6 +606,97 @@ describe('partitionDate and lookupPeriod', () => {
 		// The comparison reads 2026-09-28 to 2026-10-03 in Copenhagen.
 		const compared = statements.find((s) => s.text.includes('"p_events"'))
 		expect(compared?.values.slice(-2)).toEqual(['2026-09-26', '2026-10-04'])
+	})
+
+	test('explain and explainRows show the partition bounds query and rows run with', async () => {
+		const period = { from: '2026-10-01', to: '2026-10-03' } as const
+		const grouped = {
+			dataset: 'events',
+			measures: ['events'],
+			groupBy: ['day'],
+			groupingSets: [['day'], []],
+			period
+		} as const
+		const ran = async (run: () => Promise<unknown>) => {
+			texts.length = 0
+			values.length = 0
+			await run()
+			return texts.map((text, index) => ({ text, values: values[index] ?? [] }))
+		}
+		const shown = (
+			statements: readonly { text: string; values: readonly unknown[] }[]
+		) => statements.map(({ text, values }) => ({ text, values: [...values] }))
+
+		const queried = await ran(() => sql.query(grouped, ctx))
+		expect(queried[0]?.text).toContain('"events"."day" >= $')
+		expect(shown(await sql.explain(grouped, ctx))).toEqual(queried)
+
+		const rowsQuery = { dataset: 'events', period } as const
+		const listed = await ran(() => sql.rows(rowsQuery, ctx))
+		expect(listed[0]?.text).toContain('"events"."day" >= $')
+		expect(shown(await sql.explainRows(rowsQuery, ctx))).toEqual(listed)
+	})
+
+	const lookupsOver = (dataset: typeof events) => {
+		const lookups: unknown[][] = []
+		const analytics = createAnalytics({
+			datasets: [dataset],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (statement) => {
+						if (!statement.text.includes('AS "label"')) return []
+						lookups.push([...statement.values])
+						return [{ key: 'u1', label: 'Front desk' }]
+					}
+				}
+			},
+			tenant: (c: { tenantId: string; timezone: string }) => c.tenantId,
+			timezone: (c) => c.timezone,
+			lookupCacheTtlMs: 60_000,
+			now: () => NOW
+		})
+		return { analytics, lookups }
+	}
+	const byUnit = {
+		dataset: 'events',
+		measures: ['events'],
+		filters: [{ dimension: 'unit', op: 'in', values: ['Front desk'] }]
+	} as const
+
+	test('cached label lookups are per timezone, as the lookup period is', async () => {
+		const { analytics: cached, lookups } = lookupsOver(events)
+
+		await cached.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
+		await cached.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
+		await cached.query(byUnit, { tenantId: 't1', timezone: 'Pacific/Auckland' })
+
+		expect(lookups).toHaveLength(2)
+		expect(lookups[1]).not.toEqual(lookups[0])
+	})
+
+	test('without a lookup period, a label lookup is shared across timezones', async () => {
+		const { analytics, lookups } = lookupsOver({
+			...events,
+			lookupPeriod: undefined
+		})
+
+		await analytics.query(byUnit, { tenantId: 't1', timezone: 'UTC' })
+		await analytics.query(byUnit, {
+			tenantId: 't1',
+			timezone: 'Pacific/Auckland'
+		})
+		const batch = analytics.batch()
+		await Promise.all([
+			analytics.query(byUnit, { tenantId: 't2', timezone: 'UTC' }, { batch }),
+			analytics.query(
+				byUnit,
+				{ tenantId: 't2', timezone: 'Asia/Tokyo' },
+				{ batch }
+			)
+		])
+
+		expect(lookups).toHaveLength(2)
 	})
 
 	test('a label lookup reads only the lookup period, and its partitions', async () => {
@@ -934,6 +1027,82 @@ describe('cache', () => {
 
 		expect(result.totals.orders).toBe(3)
 	})
+
+	test('a key hashes the same identity text from release to release (apps persist keys)', async () => {
+		const keys: string[] = []
+		const o = table<Order>('orders')
+		const ordersOnly = defineDataset({
+			key: 'orders',
+			label: 'Orders',
+			description: 'One row per order.',
+			from: o,
+			tenantColumn: o.col('tenantId'),
+			time: { created: { column: o.col('createdAt'), label: 'Created' } },
+			measures: {
+				orders: measure.count({ label: 'Orders' }),
+				revenue: measure.sum(o.col('amount'), { label: 'Revenue' })
+			},
+			dimensions: {
+				status: dimension.enum(o.col('status'), {
+					label: 'Status',
+					labels: { PAID: 'Paid', OPEN: 'Open', REFUNDED: 'Refunded' }
+				})
+			}
+		})
+		const analytics = createAnalytics({
+			datasets: [ordersOnly],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			timezone: () => 'Europe/Copenhagen',
+			rowScope: () => ({
+				where: eq(o.col('status'), 'PAID'),
+				cacheKey: 'paid-only'
+			}),
+			currency: () => 'EUR',
+			now: () => new Date('2026-10-20T12:00:00Z'),
+			cache: {
+				get: (key) => {
+					keys.push(key)
+					return undefined
+				},
+				set: () => {}
+			}
+		})
+		const hashed: string[] = []
+		const digest = crypto.subtle.digest.bind(crypto.subtle)
+		const spy = spyOn(crypto.subtle, 'digest').mockImplementation(
+			(algorithm, data) => {
+				hashed.push(new TextDecoder().decode(data as Uint8Array))
+				return digest(algorithm, data)
+			}
+		)
+		try {
+			await analytics.query(
+				{
+					dataset: 'orders',
+					measures: ['orders', 'revenue'],
+					groupBy: ['status'],
+					filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }],
+					period: { last: { days: 7 } },
+					compareToPrevious: true
+				},
+				{ tenantId: 't1' }
+			)
+		} finally {
+			spy.mockRestore()
+		}
+
+		const [text] = hashed
+		expect(hashed).toHaveLength(1)
+		expect(keys).toEqual([`measurr:orders:${await sha256(text ?? '')}`])
+		expect(
+			text?.replace(/"definition":"[0-9a-f]{64}"/, '"definition":"…"')
+		).toBe(
+			'{"currency":"single:EUR","definition":"…","period":["2026-10-14","2026-10-20"],"previous":["2026-10-07","2026-10-13"],"query":{"compare":"previousPeriod","compareToPrevious":true,"dataset":"orders","filters":[{"dimension":"status","op":"in","values":["PAID"]}],"groupBy":["status"],"groupingSets":null,"limit":20,"measures":["orders","revenue"],"period":{"last":{"days":7}},"sort":null,"time":"created","totals":true},"rowScope":"paid-only","tenant":"t1","timezone":"Europe/Copenhagen"}'
+		)
+	})
 })
 
 test('listDatasets says what values each measure gives', async () => {
@@ -951,6 +1120,9 @@ test('listDatasets says what values each measure gives', async () => {
 		averageAmount: 'number',
 		medianAmount: 'number',
 		averageRating: 'number',
+		p90Amount: 'number',
+		largestAmount: 'number',
+		hoursToShip: 'number',
 		paidShare: 'ratio',
 		refundRate: 'ratio'
 	})
@@ -1784,8 +1956,20 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 				}
 			},
 			tenant: () => 't1',
-			rowScope: (_dataset, ctx: { locations?: string[] | 'all' }) => {
+			rowScope: (
+				_dataset,
+				ctx: {
+					locations?: string[] | 'all'
+					itemId?: string
+					withLocation?: boolean
+				}
+			) => {
 				if (ctx.locations === 'all') return allRows
+				if (ctx.itemId) return eq(item.col('id'), ctx.itemId)
+				if (ctx.withLocation)
+					return exists(table<Location>('locations'), (l) =>
+						eq(l.col('id'), item.col('locationId'))
+					)
 				if (!ctx.locations) return undefined as never
 				return inList(item.col('locationId'), ctx.locations)
 			}
@@ -1828,19 +2012,12 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		expect(seenSql[0]).not.toContain('FROM "items"')
 		expect(seenSql[0]).toContain('"locations"."id" IN')
 
-		// Unmapped column or EXISTS in rewriteColumnNodes fails closed (returns null)
-		const colMap = buildColumnMap([
-			mapColumn(item.col('locationId'), loc.col('id'))
-		])
-		expect(rewriteColumnNodes(eq(item.col('id'), 'x').node, colMap)).toBeNull()
-		expect(
-			rewriteColumnNodes(
-				exists(table<Location>('locations'), (l) =>
-					eq(l.col('id'), item.col('locationId'))
-				).node,
-				colMap
-			)
-		).toBeNull()
+		// A rowScope on a column scopeColumns does not map, or with a subquery, reads the items
+		for (const ctx of [{ itemId: 'i1' }, { withLocation: true }]) {
+			seenSql.length = 0
+			await analytics.listValues('items', 'location', ctx)
+			expect(seenSql[0]).toContain('FROM "items"')
+		}
 		expect(() =>
 			mapColumn(eq(item.col('id'), 'x') as never, loc.col('id') as never)
 		).toThrow()

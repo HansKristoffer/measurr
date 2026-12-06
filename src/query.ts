@@ -1,24 +1,31 @@
 import { z } from 'zod'
-import type {
-	AnyDataset,
-	AnyDimension,
-	AnyMeasure,
-	Dataset,
-	DimensionValue,
-	MeasureResult,
-	MeasureValue,
-	MoneyUnit,
-	SqlMeasureKey
-} from './dataset.js'
-import type { TimeBucketUnit } from './expr.js'
 import {
+	type AnyDataset,
+	type AnyDimension,
+	type AnyMeasure,
+	type Dataset,
+	type DimensionValue,
+	MEASURE_RESULTS,
+	MONEY_UNITS,
+	type MeasureResult,
+	type MeasureValue,
+	type MoneyUnit,
+	type SqlMeasureKey
+} from './dataset.js'
+import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
+import {
+	COMPARISON_MODES,
+	type ComparisonMode,
 	type IsoDate,
 	type IsoHour,
 	MAX_PERIOD_DAYS,
+	PERIOD_PRESETS,
 	type PeriodInput,
-	type PeriodPreset,
-	type TimeBucketKey
+	type TimeBucketKey,
+	addDays
 } from './period.js'
+
+export { COMPARISON_MODES, type ComparisonMode }
 
 export const MAX_MEASURES = 4
 export const MAX_GROUP_BY = 2
@@ -40,33 +47,6 @@ export type DefaultQueryCaps = QueryCaps<
 	typeof MAX_MEASURES,
 	typeof MAX_GROUP_BY
 >
-
-const PERIOD_PRESETS = [
-	'today',
-	'yesterday',
-	'thisWeek',
-	'lastWeek',
-	'thisMonth',
-	'lastMonth',
-	'thisQuarter',
-	'lastQuarter',
-	'thisYear',
-	'lastYear'
-] as const satisfies readonly PeriodPreset[]
-
-/** How a query compares against an earlier period. */
-export type ComparisonMode =
-	| 'previousPeriod'
-	| 'sameWeekdays'
-	| 'previousYear'
-	| 'previousYearSameWeekdays'
-
-export const COMPARISON_MODES = [
-	'previousPeriod',
-	'sameWeekdays',
-	'previousYear',
-	'previousYearSameWeekdays'
-] as const satisfies readonly ComparisonMode[]
 
 // ---------------------------------------------------------------------------------------------
 // Static types
@@ -213,7 +193,7 @@ export type DatasetTimeKey<D> =
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {}
 
-type IsUnion<T, Whole = T> = T extends unknown
+export type IsUnion<T, Whole = T> = T extends unknown
 	? [Whole] extends [T]
 		? false
 		: true
@@ -248,23 +228,9 @@ type ListOf<Q, Name extends 'measures' | 'groupBy'> = Name extends keyof Q
 	: undefined
 
 /**
- * A result row for the lists `Measures` and `Groups` of a query: a key the query surely asks
- * for is there, and a key it may ask for is optional.
+ * A result row for the lists `Groups` of a query and its `Totals`: a key the query surely
+ * asks for is there, and a key it may ask for is optional.
  */
-export type ResultRow<
-	M,
-	Dm,
-	Measures,
-	Groups,
-	SureG = AlwaysListed<Groups>
-> = Simplify<
-	{
-		[G in SureG & keyof Dm]: DimensionValue<Dm[G]>
-	} & {
-		[G in Exclude<Listed<Groups>, SureG> & keyof Dm]?: DimensionValue<Dm[G]>
-	} & ResultTotals<M, Measures>
->
-
 type ResultRowWithTotals<
 	Dm,
 	Totals,
@@ -626,23 +592,13 @@ export function crossGroupingSets<
 // ---------------------------------------------------------------------------------------------
 // Runtime schemas
 
-const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-
-/** A real calendar day; the pattern has checked the shape and that month and day are in range. */
-function isCalendarDate(date: string): boolean {
-	const year = Number(date.slice(0, 4))
-	const month = Number(date.slice(5, 7))
-	const day = Number(date.slice(8, 10))
-	const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
-	return day <= (month === 2 && leap ? 29 : (DAYS_IN_MONTH[month - 1] ?? 0))
-}
-
 // Not `z.iso.date()`: its JSON Schema carries a 290-character leap-year pattern, repeated for
 // every date a model's schema offers. The short pattern plus a refinement accepts the same dates.
 const isoDate = z
 	.string()
 	.regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/)
-	.refine(isCalendarDate, 'Not a calendar date')
+	// A day past the month's end rolls over into the next month.
+	.refine((date) => addDays(date, 0) === date, 'Not a calendar date')
 	.describe('A date, YYYY-MM-DD.') as unknown as z.ZodType<IsoDate>
 
 const isoHour = z
@@ -671,8 +627,6 @@ export function buildPeriodSchema(maxPeriodDays: number = MAX_PERIOD_DAYS) {
 			.describe('Every row, with no time filter.')
 	])
 }
-
-export const periodSchema = buildPeriodSchema(MAX_PERIOD_DAYS)
 
 /** How the schema names a dataset's default period, so a model knows what omitting it means. */
 function describePeriod(period: PeriodInput): string {
@@ -705,6 +659,30 @@ function filterSchema(key: string, dim: AnyDimension) {
 		dimension,
 		op: z.enum(['isEmpty', 'isNotEmpty'])
 	})
+	const set = (values: z.ZodType) =>
+		z
+			.discriminatedUnion('op', [
+				z.object({ dimension, op: z.enum(['in', 'notIn']), values }),
+				emptiness
+			])
+			.describe(description)
+	const range = (bound: z.ZodType, what: string) =>
+		z
+			.discriminatedUnion('op', [
+				z.object({
+					dimension,
+					op: z.literal('between'),
+					from: bound.optional(),
+					to: bound.optional()
+				}),
+				z.object({
+					dimension,
+					op: z.enum(['gt', 'gte', 'lt', 'lte']),
+					value: bound
+				}),
+				emptiness
+			])
+			.describe(`${description} (${what})`)
 
 	switch (dim.category) {
 		case 'closed': {
@@ -713,80 +691,43 @@ function filterSchema(key: string, dim: AnyDimension) {
 			).map(([value, label]) => [value, { label }])
 			const keys = nonEmpty(labels.map(([value]) => value))
 			if (!keys) throw new Error(`Dimension ${key} lists no values`)
-
-			const values = z.array(z.enum(keys)).min(1).describe(describeList(labels))
-			return z
-				.discriminatedUnion('op', [
-					z.object({ dimension, op: z.enum(['in', 'notIn']), values }),
-					emptiness
-				])
-				.describe(description)
+			return set(z.array(z.enum(keys)).min(1).describe(describeList(labels)))
 		}
 		case 'open':
-			return z
-				.discriminatedUnion('op', [
-					z.object({
-						dimension,
-						op: z.enum(['in', 'notIn']),
-						values: z
-							.array(z.union([z.string(), z.number()]))
-							.min(1)
-							.describe('Keys or names; names match case-insensitively.')
-					}),
-					emptiness
-				])
-				.describe(description)
+			return set(
+				z
+					.array(z.union([z.string(), z.number()]))
+					.min(1)
+					.describe('Keys or names; names match case-insensitively.')
+			)
 		case 'numeric':
-			return z
-				.discriminatedUnion('op', [
-					z.object({
-						dimension,
-						op: z.literal('between'),
-						from: z.number().optional(),
-						to: z.number().optional()
-					}),
-					z.object({
-						dimension,
-						op: z.enum(['gt', 'gte', 'lt', 'lte']),
-						value: z.number()
-					}),
-					emptiness
-				])
-				.describe(`${description} (inclusive range or gt/gte/lt/lte)`)
-		case 'time': {
-			const hourly = dim.kind === 'timeBucket' && dim.unit === 'hour'
-			const bound = hourly ? isoHour : isoDate
-			return z
-				.discriminatedUnion('op', [
-					z.object({
-						dimension,
-						op: z.literal('between'),
-						from: bound.optional(),
-						to: bound.optional()
-					}),
-					z.object({
-						dimension,
-						op: z.enum(['gt', 'gte', 'lt', 'lte']),
-						value: bound
-					}),
-					emptiness
-				])
-				.describe(
-					`${description} (${hourly ? 'bucket start hours' : 'bucket start dates'}, inclusive between or gt/gte/lt/lte)`
-				)
-		}
+			return range(z.number(), 'inclusive range or gt/gte/lt/lte')
+		case 'time':
+			return dim.kind === 'timeBucket' && dim.unit === 'hour'
+				? range(
+						isoHour,
+						'bucket start hours, inclusive between or gt/gte/lt/lte'
+					)
+				: range(
+						isoDate,
+						'bucket start dates, inclusive between or gt/gte/lt/lte'
+					)
 	}
 }
 
-/** How a schema is built: `querySchema()` for callers, `parse` for what `query` accepts. */
+/**
+ * How a schema is built: `querySchema()` for callers, `parse` for what `query` accepts. Each
+ * cap defaults to its constant; `createAnalytics` passes its own caps only to the schema it
+ * parses queries with.
+ */
 export type QuerySchemaOptions = {
-	/** The highest `limit`; `MAX_LIMIT` unless `createAnalytics({ maxLimit })` raises it. */
+	/** The highest `limit`; `MAX_LIMIT` (100) by default. */
 	maxLimit?: number | undefined
-	/** The highest number of measures; `MAX_MEASURES` (4) unless `createAnalytics({ maxMeasures })` changes it. */
+	/** The highest number of measures; `MAX_MEASURES` (4) by default. */
 	maxMeasures?: number | undefined
-	/** The highest number of grouped dimensions; `MAX_GROUP_BY` (2) unless `createAnalytics({ maxGroupBy })` changes it. */
+	/** The highest number of grouped dimensions; `MAX_GROUP_BY` (2) by default. */
 	maxGroupBy?: number | undefined
-	/** The highest period length in days; `MAX_PERIOD_DAYS` (731) unless `createAnalytics({ maxPeriodDays })` raises it. */
+	/** The highest period length in days; `MAX_PERIOD_DAYS` (731) by default. */
 	maxPeriodDays?: number | undefined
 	/** Adds the fields only app code may set (`totals`, `groupingSets`), which a model's schema leaves out. */
 	parse?: boolean | undefined
@@ -797,10 +738,6 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 	const maxMeasures = options.maxMeasures ?? MAX_MEASURES
 	const maxGroupBy = options.maxGroupBy ?? MAX_GROUP_BY
 	const maxPeriodDays = options.maxPeriodDays ?? MAX_PERIOD_DAYS
-	const datasetPeriodSchema =
-		maxPeriodDays === MAX_PERIOD_DAYS
-			? periodSchema
-			: buildPeriodSchema(maxPeriodDays)
 	const measures: [string, AnyMeasure][] = Object.entries(dataset.measures)
 	const dimensions: [string, AnyDimension][] = Object.entries(
 		dataset.dimensions
@@ -819,9 +756,9 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 	const sortKeys =
 		nonEmpty([...sqlMeasureKeys, ...(groupKeys ?? [])]) ?? measureKeys
 
-	const notes = groupable
-		.filter(([, dim]) => dim.kind === 'manyToMany' && dim.note)
-		.map(([key, dim]) => `${key}: ${dim.kind === 'manyToMany' ? dim.note : ''}`)
+	const notes = groupable.flatMap(([key, dim]) =>
+		dim.kind === 'manyToMany' && dim.note ? [`${key}: ${dim.note}`] : []
+	)
 
 	const [firstFilter, ...otherFilters] = filterable.map(([key, dim]) =>
 		filterSchema(key, dim)
@@ -868,7 +805,7 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 			}),
 			// Nullable as well: LLM tool callers send null for a field they leave out.
 			period: (timeKeys
-				? datasetPeriodSchema.describe(
+				? buildPeriodSchema(maxPeriodDays).describe(
 						`Which days to count, in the organization timezone. Defaults to ${describePeriod(dataset.defaultPeriod)}. A range covers at most ${maxPeriodDays === MAX_PERIOD_DAYS ? 'two years' : `${maxPeriodDays} days`}.`
 					)
 				: z
@@ -916,126 +853,94 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 			...(options.parse && { totals: z.boolean().optional() })
 		})
 		.superRefine((query, context) => {
+			const issue = (path: (string | number)[], message: string) =>
+				context.addIssue({ code: 'custom', path, message })
+			// These are spread in conditionally above, which hides their types here.
+			const {
+				groupBy = [],
+				filters,
+				groupingSets
+			} = query as {
+				groupBy?: string[] | undefined
+				filters?: { op: string; from?: unknown; to?: unknown }[] | undefined
+				groupingSets?: string[][] | undefined
+			}
+
 			// Sorting by something the query does not return would be silently ignored.
 			const by = query.sort?.by
 			if (by !== undefined) {
-				// groupBy is spread in conditionally above, which hides its type here.
-				const { groupBy } = query as { groupBy?: string[] | undefined }
-				const returned: string[] = [...query.measures, ...(groupBy ?? [])]
+				const returned: string[] = [...query.measures, ...groupBy]
 				if (!returned.includes(by)) {
-					context.addIssue({
-						code: 'custom',
-						path: ['sort', 'by'],
-						message: `Sort by one of the asked measures or grouped dimensions: ${returned.join(', ')}`
-					})
+					issue(
+						['sort', 'by'],
+						`Sort by one of the asked measures or grouped dimensions: ${returned.join(', ')}`
+					)
 				}
-				const sortMeasure = dataset.measures[by]
-				if (sortMeasure?.kind === 'resolved') {
-					context.addIssue({
-						code: 'custom',
-						path: ['sort', 'by'],
-						message: `${by} is computed after the query runs and cannot be sorted by`
-					})
+				if (dataset.measures[by]?.kind === 'resolved') {
+					issue(
+						['sort', 'by'],
+						`${by} is computed after the query runs and cannot be sorted by`
+					)
 				}
 			}
 
-			const period = query.period ?? dataset.defaultPeriod
-			if (query.compare && 'all' in period) {
-				context.addIssue({
-					code: 'custom',
-					path: ['compare'],
-					message: 'An all-time period has no previous period to compare with'
-				})
-			}
-			if (query.compareToPrevious && 'all' in period) {
-				context.addIssue({
-					code: 'custom',
-					path: ['compareToPrevious'],
-					message: 'An all-time period has no previous period to compare with'
-				})
-			}
-
-			const queryFilters = (
-				query as {
-					filters?:
-						| {
-								op: string
-								from?: unknown
-								to?: unknown
-						  }[]
-						| undefined
-				}
-			).filters
-			if (queryFilters) {
-				for (let index = 0; index < queryFilters.length; index++) {
-					const filter = queryFilters[index]
-					if (
-						filter?.op === 'between' &&
-						filter.from === undefined &&
-						filter.to === undefined
-					) {
-						context.addIssue({
-							code: 'custom',
-							path: ['filters', index],
-							message: 'between filter requires at least one of from or to'
-						})
+			if ('all' in (query.period ?? dataset.defaultPeriod)) {
+				for (const key of ['compare', 'compareToPrevious'] as const) {
+					if (query[key]) {
+						issue(
+							[key],
+							'An all-time period has no previous period to compare with'
+						)
 					}
 				}
 			}
 
-			const queryGroupingSets = (
-				query as { groupingSets?: string[][] | undefined }
-			).groupingSets
-			if (queryGroupingSets) {
-				const { groupBy } = query as { groupBy?: string[] | undefined }
-				const allowedDims = new Set(groupBy ?? [])
+			for (const [index, filter] of (filters ?? []).entries()) {
+				if (
+					filter.op === 'between' &&
+					filter.from === undefined &&
+					filter.to === undefined
+				) {
+					issue(
+						['filters', index],
+						'between filter requires at least one of from or to'
+					)
+				}
+			}
+
+			if (groupingSets) {
 				const usedDims = new Set<string>()
-				for (let s = 0; s < queryGroupingSets.length; s++) {
-					const set = queryGroupingSets[s]
-					if (!set) continue
-					for (let i = 0; i < set.length; i++) {
-						const dimKey = set[i]
-						if (dimKey === undefined) continue
-						if (!allowedDims.has(dimKey)) {
-							context.addIssue({
-								code: 'custom',
-								path: ['groupingSets', s, i],
-								message: `Grouping set dimension ${dimKey} must also be listed in groupBy`
-							})
+				for (const [s, set] of groupingSets.entries()) {
+					for (const [i, dimKey] of set.entries()) {
+						if (!groupBy.includes(dimKey)) {
+							issue(
+								['groupingSets', s, i],
+								`Grouping set dimension ${dimKey} must also be listed in groupBy`
+							)
 						}
-						const dim = dataset.dimensions[dimKey]
-						if (dim?.kind === 'manyToMany') {
-							context.addIssue({
-								code: 'custom',
-								path: ['groupingSets', s, i],
-								message: `Many-to-many dimension ${dimKey} cannot be used in groupingSets`
-							})
+						if (dataset.dimensions[dimKey]?.kind === 'manyToMany') {
+							issue(
+								['groupingSets', s, i],
+								`Many-to-many dimension ${dimKey} cannot be used in groupingSets`
+							)
 						}
 						usedDims.add(dimKey)
 					}
 				}
+				// A relation groups by its key and its name.
 				let distinctCols = 0
 				for (const dimKey of usedDims) {
-					const dim = dataset.dimensions[dimKey]
-					distinctCols += dim?.kind === 'relation' && dim.name ? 2 : 1
+					distinctCols +=
+						dataset.dimensions[dimKey]?.kind === 'relation' ? 2 : 1
 				}
 				if (distinctCols > MAX_GROUPING_SET_COLUMNS) {
-					context.addIssue({
-						code: 'custom',
-						path: ['groupingSets'],
-						message: `groupingSets references ${distinctCols} SQL columns, exceeding the maximum of ${MAX_GROUPING_SET_COLUMNS}`
-					})
+					issue(
+						['groupingSets'],
+						`groupingSets references ${distinctCols} SQL columns, exceeding the maximum of ${MAX_GROUPING_SET_COLUMNS}`
+					)
 				}
 			}
 		})
-}
-
-/** The input schema branch for one dataset. */
-export function datasetQuerySchema(
-	dataset: AnyDataset,
-	options: QuerySchemaOptions = {}
-): z.ZodType {
-	return datasetQueryBranch(dataset, options)
 }
 
 /** A discriminated union on `dataset`, one branch per dataset. */
@@ -1066,23 +971,23 @@ const dimensionValue = z.object({
 	label: z.string()
 })
 
+const DIMENSION_KINDS = [
+	'enum',
+	'computed',
+	'relation',
+	'manyToMany',
+	'number',
+	'timePart',
+	'timeBucket'
+] as const satisfies readonly AnyDimension['kind'][]
+
 const fieldsOutput = z.object({
 	groupBy: z.array(
 		z.object({
 			key: z.string(),
 			label: z.string(),
-			kind: z.enum([
-				'enum',
-				'computed',
-				'relation',
-				'manyToMany',
-				'number',
-				'timePart',
-				'timeBucket'
-			]),
-			unit: z
-				.enum(['hour', 'day', 'week', 'month', 'quarter', 'year'])
-				.optional(),
+			kind: z.enum(DIMENSION_KINDS),
+			unit: z.enum(TIME_BUCKET_UNITS).optional(),
 			values: z
 				.array(z.object({ key: z.string(), label: z.string() }))
 				.optional()
@@ -1092,10 +997,10 @@ const fieldsOutput = z.object({
 		z.object({
 			key: z.string(),
 			label: z.string(),
-			valueType: z.enum(['count', 'number', 'ratio', 'money']),
+			valueType: z.enum(MEASURE_RESULTS),
 			money: z
 				.object({
-					unit: z.enum(['minor', 'major']),
+					unit: z.enum(MONEY_UNITS),
 					currency: z.string().nullable(),
 					minorUnits: z.number().int().min(0).nullable()
 				})
@@ -1141,13 +1046,13 @@ export function datasetResultSchema(dataset: AnyDataset): z.ZodType {
 	const measures = Object.fromEntries(
 		Object.entries(dataset.measures).map(([key, entry]) => [
 			key,
-			measureValue.optional().describe((entry as AnyMeasure).label)
+			measureValue.optional().describe(entry.label)
 		])
 	)
 	const dimensions = Object.fromEntries(
 		Object.entries(dataset.dimensions).map(([key, entry]) => [
 			key,
-			dimensionValue.optional().describe((entry as AnyDimension).label)
+			dimensionValue.optional().describe(entry.label)
 		])
 	)
 

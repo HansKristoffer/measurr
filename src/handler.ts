@@ -18,7 +18,7 @@ import type {
 	QueryRules,
 	ResultOf
 } from './query.js'
-import { createTimeoutSignal, streamSettled } from './share.js'
+import { createRunSignal, streamSettled } from './share.js'
 
 /** Why one query of a batch failed. Errors other than `AnalyticsError` are not described. */
 export type BatchError = {
@@ -94,16 +94,7 @@ export async function* streamBatch<
 	ctx: Ctx,
 	options: BatchOptions = {}
 ): AsyncGenerator<BatchChunk<DS, Q>, void, undefined> {
-	options.signal?.throwIfAborted()
-	const { signal: boundedSignal, dispose } = createTimeoutSignal(
-		options.signal,
-		options.timeoutMs
-	)
-	const controller = new AbortController()
-	const signal = boundedSignal
-		? AbortSignal.any([boundedSignal, controller.signal])
-		: controller.signal
-
+	const { signal, dispose } = createRunSignal(options.signal, options.timeoutMs)
 	try {
 		const batch = analytics.batch()
 		const tasks = Object.entries(queries).map(([key, query]) =>
@@ -128,7 +119,6 @@ export async function* streamBatch<
 			yield chunk
 		}
 	} finally {
-		controller.abort()
 		dispose()
 	}
 }

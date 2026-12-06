@@ -3,6 +3,13 @@
  * the queries of a batch that count the same rows.
  */
 
+/** Appends `value` to `key`'s list in `map`, starting the list when there is none. */
+export function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+	const list = map.get(key)
+	if (list) list.push(value)
+	else map.set(key, [value])
+}
+
 export type Shared<T> = {
 	promise: Promise<T>
 	controller: AbortController
@@ -151,5 +158,47 @@ export function createTimeoutSignal(
 	return {
 		signal: combined,
 		dispose: () => clearTimeout(timer)
+	}
+}
+
+/**
+ * `promise`, or a rejection with `signal`'s reason as soon as it aborts. The work behind
+ * `promise` goes on; a rejection it settles with later stays handled.
+ */
+export function raceWithAbort<T>(
+	promise: Promise<T>,
+	signal: AbortSignal | undefined
+): Promise<T> {
+	if (!signal) return promise
+
+	return new Promise<T>((resolve, reject) => {
+		const onAbort = () => reject(signal.reason)
+		const settled = promise.then(resolve, reject)
+		if (signal.aborted) return onAbort()
+
+		signal.addEventListener('abort', onAbort, { once: true })
+		settled.finally(() => signal.removeEventListener('abort', onAbort))
+	})
+}
+
+/**
+ * The signal a streaming run hands its statements: the caller's, its timeout and the run's own,
+ * so a consumer that stops reading stops them too. Call `dispose()` in a `finally` block.
+ */
+export function createRunSignal(
+	signal: AbortSignal | undefined,
+	timeoutMs: number | undefined
+): { signal: AbortSignal; dispose: () => void } {
+	signal?.throwIfAborted()
+	const bounded = createTimeoutSignal(signal, timeoutMs)
+	const controller = new AbortController()
+	return {
+		signal: bounded.signal
+			? AbortSignal.any([bounded.signal, controller.signal])
+			: controller.signal,
+		dispose: () => {
+			controller.abort()
+			bounded.dispose()
+		}
 	}
 }

@@ -1,47 +1,128 @@
 // Bun Snapshot v1, https://bun.sh/docs/test/snapshots
 
-exports[`postgres compiler ungrouped 1`] = `
-"SELECT count(*) AS "m_orders", sum("orders"."amount") AS "m_revenue", percentile_cont(0.5) WITHIN GROUP (ORDER BY ("orders"."amount")::double precision) AS "m_medianAmount"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."createdAt" >= $3) AND ("orders"."createdAt" < $4)
--- values: ["tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
+exports[`the statements each dialect compiles postgres: measuresOverAPeriod 1`] = `
+"SELECT sum("statuses"."sprays") AS "m_sprays", count(DISTINCT "statuses"."unitId") AS "m_units", percentile_cont(0.5) WITHIN GROUP (ORDER BY ("statuses"."batteryLevel")::double precision) AS "m_medianBattery", ((count(*) FILTER (WHERE ("statuses"."liquidLow" = $1)))::double precision / NULLIF(count(*), 0)) AS "m_lowLiquidShare"
+FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
+WHERE ("units"."organizationId" = $2) AND ("statuses"."createdAt" >= $3) AND ("statuses"."createdAt" < $4)
+-- values: [1,"tenant-1","2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
 `;
 
-exports[`postgres compiler shareAndRatio 1`] = `
-"SELECT ((count(*) FILTER (WHERE ("orders"."status" = $1)))::double precision / NULLIF(count(*), 0)) AS "m_paidShare", count(*) FILTER (WHERE (EXISTS (SELECT 1 FROM "refunds" AS "refunds" WHERE ("refunds"."orderId" = "orders"."id")))) AS "m_refunded", count(*) AS "m_orders"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $2) AND ("orders"."isTest" = $3) AND ("orders"."createdAt" >= $4) AND ("orders"."createdAt" < $5)
--- values: ["PAID","tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
+exports[`the statements each dialect compiles postgres: groupedAndFiltered 1`] = `
+"SELECT to_char(date_trunc('week', (("statuses"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD') AS "g_week", "units"."placementType" AS "g_placement", sum("statuses"."sprays") AS "m_sprays", count(DISTINCT "statuses"."unitId") AS "m_units", avg("statuses"."batteryLevel") AS "m_averageBattery"
+FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
+WHERE ("units"."organizationId" = $1) AND ("statuses"."createdAt" >= $2) AND ("statuses"."createdAt" < $3) AND (("units"."unitId" NOT IN ($4)) OR ("units"."unitId" IS NULL)) AND (("statuses"."batteryLevel" >= $5) AND ("statuses"."batteryLevel" <= $6))
+GROUP BY 1, 2
+ORDER BY "g_week" ASC NULLS LAST, "g_placement" ASC NULLS LAST
+LIMIT 21
+-- values: ["tenant-1","2026-08-31 22:00:00.000","2026-09-30 22:00:00.000","u9",10,90]
+
+SELECT sum("statuses"."sprays") AS "m_sprays", count(DISTINCT "statuses"."unitId") AS "m_units", avg("statuses"."batteryLevel") AS "m_averageBattery"
+FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
+WHERE ("units"."organizationId" = $1) AND ("statuses"."createdAt" >= $2) AND ("statuses"."createdAt" < $3) AND (("units"."unitId" NOT IN ($4)) OR ("units"."unitId" IS NULL)) AND (("statuses"."batteryLevel" >= $5) AND ("statuses"."batteryLevel" <= $6))
+-- values: ["tenant-1","2026-08-31 22:00:00.000","2026-09-30 22:00:00.000","u9",10,90]"
 `;
 
-exports[`postgres compiler comparedWithPrevious 1`] = `
+exports[`the statements each dialect compiles postgres: cappedGroupingSets 1`] = `
+"SELECT "_lim"."__gid", "_lim"."g_placement", "_lim"."g_day", "_lim"."m_sprays"
+FROM (
+SELECT "_gs".*, row_number() OVER (PARTITION BY "_gs"."__gid" ORDER BY "_gs"."m_sprays" DESC NULLS FIRST, "_gs"."g_placement" ASC NULLS LAST, "_gs"."g_day" ASC NULLS LAST) AS "__rn"
+FROM (
+SELECT GROUPING("units"."placementType", to_char(date_trunc('day', (("statuses"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD')) AS "__gid", "units"."placementType" AS "g_placement", to_char(date_trunc('day', (("statuses"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD') AS "g_day", sum("statuses"."sprays") AS "m_sprays"
+FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
+WHERE ("units"."organizationId" = $1) AND ("statuses"."createdAt" >= $2) AND ("statuses"."createdAt" < $3)
+GROUP BY GROUPING SETS (("units"."placementType", to_char(date_trunc('day', (("statuses"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD')), ("units"."placementType"), ())
+) AS "_gs"
+) AS "_lim"
+WHERE "_lim"."__rn" <= 3
+-- values: ["tenant-1","2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
+`;
+
+exports[`the statements each dialect compiles clickhouse: measuresOverAPeriod 1`] = `
+"SELECT sumOrNull(\`statuses\`.\`sprays\`) AS \`m_sprays\`, uniqExact(\`statuses\`.\`unitId\`) AS \`m_units\`, quantileExactInclusiveOrNull(0.5)(\`statuses\`.\`batteryLevel\`) AS \`m_medianBattery\`, (toFloat64(countIf((\`statuses\`.\`liquidLow\` = {p1:Int64}))) / nullIf(count(), 0)) AS \`m_lowLiquidShare\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = {p2:String}) AND (\`statuses\`.\`createdAt\` >= {p3:DateTime64(3, 'UTC')}) AND (\`statuses\`.\`createdAt\` < {p4:DateTime64(3, 'UTC')})
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: [1,"tenant-1","2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
+`;
+
+exports[`the statements each dialect compiles clickhouse: groupedAndFiltered 1`] = `
+"SELECT toString(toMonday(toTimeZone(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen'))) AS \`g_week\`, \`units\`.\`placementType\` AS \`g_placement\`, sumOrNull(\`statuses\`.\`sprays\`) AS \`m_sprays\`, uniqExact(\`statuses\`.\`unitId\`) AS \`m_units\`, avgOrNull(\`statuses\`.\`batteryLevel\`) AS \`m_averageBattery\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = {p1:String}) AND (\`statuses\`.\`createdAt\` >= {p2:DateTime64(3, 'UTC')}) AND (\`statuses\`.\`createdAt\` < {p3:DateTime64(3, 'UTC')}) AND ((\`units\`.\`unitId\` NOT IN ({p4:String})) OR (\`units\`.\`unitId\` IS NULL)) AND ((\`statuses\`.\`batteryLevel\` >= {p5:Int64}) AND (\`statuses\`.\`batteryLevel\` <= {p6:Int64}))
+GROUP BY 1, 2
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_placement\` ASC NULLS LAST
+LIMIT 21
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: ["tenant-1","2026-08-31 22:00:00.000","2026-09-30 22:00:00.000","u9",10,90]
+
+SELECT sumOrNull(\`statuses\`.\`sprays\`) AS \`m_sprays\`, uniqExact(\`statuses\`.\`unitId\`) AS \`m_units\`, avgOrNull(\`statuses\`.\`batteryLevel\`) AS \`m_averageBattery\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = {p1:String}) AND (\`statuses\`.\`createdAt\` >= {p2:DateTime64(3, 'UTC')}) AND (\`statuses\`.\`createdAt\` < {p3:DateTime64(3, 'UTC')}) AND ((\`units\`.\`unitId\` NOT IN ({p4:String})) OR (\`units\`.\`unitId\` IS NULL)) AND ((\`statuses\`.\`batteryLevel\` >= {p5:Int64}) AND (\`statuses\`.\`batteryLevel\` <= {p6:Int64}))
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1
+-- values: ["tenant-1","2026-08-31 22:00:00.000","2026-09-30 22:00:00.000","u9",10,90]"
+`;
+
+exports[`the statements each dialect compiles clickhouse: cappedGroupingSets 1`] = `
+"SELECT GROUPING(\`units\`.\`placementType\`, toString(toDate(toTimeZone(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen')))) AS \`__gid\`, \`units\`.\`placementType\` AS \`g_placement\`, toString(toDate(toTimeZone(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen'))) AS \`g_day\`, sumOrNull(\`statuses\`.\`sprays\`) AS \`m_sprays\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = {p1:String}) AND (\`statuses\`.\`createdAt\` >= {p2:DateTime64(3, 'UTC')}) AND (\`statuses\`.\`createdAt\` < {p3:DateTime64(3, 'UTC')})
+GROUP BY GROUPING SETS ((\`units\`.\`placementType\`, toString(toDate(toTimeZone(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen')))), (\`units\`.\`placementType\`), ())
+ORDER BY \`__gid\` ASC, \`m_sprays\` DESC NULLS FIRST, \`g_placement\` ASC NULLS LAST, \`g_day\` ASC NULLS LAST
+LIMIT 3 BY \`__gid\`
+SETTINGS join_use_nulls = 1, enable_positional_arguments = 1, force_grouping_standard_compatibility = 1
+-- values: ["tenant-1","2026-09-07 22:00:00.000","2026-10-07 22:00:00.000"]"
+`;
+
+exports[`the statements each dialect compiles bigquery: measuresOverAPeriod 1`] = `
+"SELECT SUM(\`statuses\`.\`sprays\`) AS \`m_sprays\`, COUNT(DISTINCT \`statuses\`.\`unitId\`) AS \`m_units\`, ((1 - ((0.5 * (COUNT(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64)) - 1)) - FLOOR((0.5 * (COUNT(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64)) - 1))))) * ARRAY_AGG(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64) IGNORE NULLS ORDER BY CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64))[SAFE_OFFSET(CAST(FLOOR((0.5 * (COUNT(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64)) - 1))) AS INT64))] + ((0.5 * (COUNT(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64)) - 1)) - FLOOR((0.5 * (COUNT(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64)) - 1)))) * ARRAY_AGG(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64) IGNORE NULLS ORDER BY CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64))[SAFE_OFFSET(CAST(CEIL((0.5 * (COUNT(CAST(\`statuses\`.\`batteryLevel\` AS FLOAT64)) - 1))) AS INT64))]) AS \`m_medianBattery\`, SAFE_DIVIDE(CAST(COUNTIF((\`statuses\`.\`liquidLow\` = @p1)) AS FLOAT64), COUNT(*)) AS \`m_lowLiquidShare\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = @p2) AND (\`statuses\`.\`createdAt\` >= @p3) AND (\`statuses\`.\`createdAt\` < @p4)
+-- values: [1,"tenant-1","2026-09-07T22:00:00.000Z","2026-10-07T22:00:00.000Z"]"
+`;
+
+exports[`the statements each dialect compiles bigquery: groupedAndFiltered 1`] = `
+"SELECT CAST(DATE_TRUNC(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen'), ISOWEEK) AS STRING) AS \`g_week\`, \`units\`.\`placementType\` AS \`g_placement\`, SUM(\`statuses\`.\`sprays\`) AS \`m_sprays\`, COUNT(DISTINCT \`statuses\`.\`unitId\`) AS \`m_units\`, AVG(\`statuses\`.\`batteryLevel\`) AS \`m_averageBattery\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p2) AND (\`statuses\`.\`createdAt\` < @p3) AND ((\`units\`.\`unitId\` NOT IN (@p4)) OR (\`units\`.\`unitId\` IS NULL)) AND ((\`statuses\`.\`batteryLevel\` >= @p5) AND (\`statuses\`.\`batteryLevel\` <= @p6))
+GROUP BY 1, 2
+ORDER BY \`g_week\` ASC NULLS LAST, \`g_placement\` ASC NULLS LAST
+LIMIT 21
+-- values: ["tenant-1","2026-08-31T22:00:00.000Z","2026-09-30T22:00:00.000Z","u9",10,90]
+
+SELECT SUM(\`statuses\`.\`sprays\`) AS \`m_sprays\`, COUNT(DISTINCT \`statuses\`.\`unitId\`) AS \`m_units\`, AVG(\`statuses\`.\`batteryLevel\`) AS \`m_averageBattery\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p2) AND (\`statuses\`.\`createdAt\` < @p3) AND ((\`units\`.\`unitId\` NOT IN (@p4)) OR (\`units\`.\`unitId\` IS NULL)) AND ((\`statuses\`.\`batteryLevel\` >= @p5) AND (\`statuses\`.\`batteryLevel\` <= @p6))
+-- values: ["tenant-1","2026-08-31T22:00:00.000Z","2026-09-30T22:00:00.000Z","u9",10,90]"
+`;
+
+exports[`the statements each dialect compiles bigquery: cappedGroupingSets 1`] = `
+"SELECT \`_lim\`.\`__gid\`, \`_lim\`.\`g_placement\`, \`_lim\`.\`g_day\`, \`_lim\`.\`m_sprays\`
+FROM (
+SELECT \`_gs\`.*, row_number() OVER (PARTITION BY \`_gs\`.\`__gid\` ORDER BY \`_gs\`.\`m_sprays\` DESC NULLS FIRST, \`_gs\`.\`g_placement\` ASC NULLS LAST, \`_gs\`.\`g_day\` ASC NULLS LAST) AS \`__rn\`
+FROM (
+SELECT (GROUPING(\`units\`.\`placementType\`) * 2 + GROUPING(CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING))) AS \`__gid\`, \`units\`.\`placementType\` AS \`g_placement\`, CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING) AS \`g_day\`, SUM(\`statuses\`.\`sprays\`) AS \`m_sprays\`
+FROM \`statuses\` AS \`statuses\` INNER JOIN \`units\` AS \`units\` ON (\`units\`.\`unitId\` = \`statuses\`.\`unitId\`)
+WHERE (\`units\`.\`organizationId\` = @p1) AND (\`statuses\`.\`createdAt\` >= @p2) AND (\`statuses\`.\`createdAt\` < @p3)
+GROUP BY GROUPING SETS ((\`units\`.\`placementType\`, CAST(DATE(\`statuses\`.\`createdAt\`, 'Europe/Copenhagen') AS STRING)), (\`units\`.\`placementType\`), ())
+) AS \`_gs\`
+) AS \`_lim\`
+WHERE \`_lim\`.\`__rn\` <= 3
+-- values: ["tenant-1","2026-09-07T22:00:00.000Z","2026-10-07T22:00:00.000Z"]"
+`;
+
+exports[`postgres compiler a comparison reads both periods in one pass, filtered per measure 1`] = `
 "SELECT count(*) FILTER (WHERE ("orders"."createdAt" >= $1)) AS "m_orders", count(*) FILTER (WHERE ("orders"."createdAt" < $1)) AS "p_orders", ((count(*) FILTER (WHERE (("orders"."status" = $2) AND ("orders"."createdAt" >= $1))))::double precision / NULLIF(count(*) FILTER (WHERE ("orders"."createdAt" >= $1)), 0)) AS "m_paidShare", ((count(*) FILTER (WHERE (("orders"."status" = $2) AND ("orders"."createdAt" < $1))))::double precision / NULLIF(count(*) FILTER (WHERE ("orders"."createdAt" < $1)), 0)) AS "p_paidShare", count(*) FILTER (WHERE ((EXISTS (SELECT 1 FROM "refunds" AS "refunds" WHERE ("refunds"."orderId" = "orders"."id"))) AND ("orders"."createdAt" >= $1))) AS "m_refunded", count(*) FILTER (WHERE ((EXISTS (SELECT 1 FROM "refunds" AS "refunds" WHERE ("refunds"."orderId" = "orders"."id"))) AND ("orders"."createdAt" < $1))) AS "p_refunded"
 FROM "orders" AS "orders"
 WHERE ("orders"."tenantId" = $3) AND ("orders"."isTest" = $4) AND ("orders"."createdAt" >= $5) AND ("orders"."createdAt" < $6) AND (("orders"."status" NOT IN ($7)) OR ("orders"."status" IS NULL))
 -- values: ["2026-09-30 22:00:00.000","PAID","tenant-1",false,"2026-09-23 22:00:00.000","2026-10-07 22:00:00.000","OPEN"]"
 `;
 
-exports[`postgres compiler byStatusAndRegion 1`] = `
-"SELECT "orders"."status" AS "g_status", "regions"."id" AS "g_region", "regions"."name" AS "g_region__label", count(*) AS "m_orders", count(DISTINCT "orders"."customerId") AS "m_customers"
-FROM "orders" AS "orders" INNER JOIN "regions" AS "regions" ON ("regions"."id" = "orders"."regionId")
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."createdAt" >= $3) AND ("orders"."createdAt" < $4) AND (("orders"."status" NOT IN ($5)) OR ("orders"."status" IS NULL)) AND ("regions"."id" IS NOT NULL)
-GROUP BY 1, 2, 3
-ORDER BY "m_customers" DESC, "g_status" ASC, "g_region" ASC
-LIMIT 11
--- values: ["tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","OPEN"]
-
-SELECT count(*) AS "m_orders", count(DISTINCT "orders"."customerId") AS "m_customers"
-FROM "orders" AS "orders" INNER JOIN "regions" AS "regions" ON ("regions"."id" = "orders"."regionId")
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."createdAt" >= $3) AND ("orders"."createdAt" < $4) AND (("orders"."status" NOT IN ($5)) OR ("orders"."status" IS NULL)) AND ("regions"."id" IS NOT NULL)
--- values: ["tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","OPEN"]"
-`;
-
-exports[`postgres compiler byTagFilteredByTag 1`] = `
+exports[`postgres compiler a many-to-many filter is a correlated subquery; its totals skip the link 1`] = `
 "SELECT "tags"."id" AS "g_tag", "tags"."name" AS "g_tag__label", count(*) AS "m_orders"
 FROM "orders" AS "orders" LEFT JOIN "order_tags" AS "order_tags" ON ("order_tags"."orderId" = "orders"."id") LEFT JOIN "tags" AS "tags" ON ("tags"."id" = "order_tags"."tagId")
 WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."createdAt" >= $3) AND ("orders"."createdAt" < $4) AND (EXISTS (SELECT 1 FROM "order_tags" AS "order_tags" LEFT JOIN "tags" AS "tags" ON ("tags"."id" = "order_tags"."tagId") WHERE (("order_tags"."orderId" = "orders"."id") AND ("tags"."id" IN ($5)))))
 GROUP BY 1, 2
-ORDER BY "m_orders" DESC, "g_tag" ASC
+ORDER BY "m_orders" DESC NULLS FIRST, "g_tag" ASC NULLS LAST
 LIMIT 21
 -- values: ["tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","tag-complaint"]
 
@@ -51,85 +132,12 @@ WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."cre
 -- values: ["tenant-1",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","tag-complaint"]"
 `;
 
-exports[`postgres compiler weeklyComputed 1`] = `
-"SELECT to_char(date_trunc('week', (("orders"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD') AS "g_week", (CASE WHEN ("orders"."amount" >= $1) THEN $2 WHEN ("orders"."amount" >= $3) THEN $4 ELSE $5 END) AS "g_size", count(*) AS "m_orders", avg("orders"."amount") AS "m_averageAmount"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $6) AND ("orders"."isTest" = $7) AND ("orders"."createdAt" >= $8) AND ("orders"."createdAt" < $9) AND (("orders"."rating" >= $10) AND ("orders"."rating" <= $11))
-GROUP BY 1, 2
-ORDER BY "g_week" ASC, "g_size" ASC
-LIMIT 21
--- values: [1000,"large",100,"medium","small","tenant-1",false,"2025-12-31 23:00:00.000","2026-10-07 22:00:00.000",1,3]
-
-SELECT to_char(date_trunc('week', (("orders"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD') AS "g_week", (CASE WHEN ("orders"."amount" >= $1) THEN $2 WHEN ("orders"."amount" >= $3) THEN $4 ELSE $5 END) AS "g_size", count(*) AS "m_orders", avg("orders"."amount") AS "m_averageAmount"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $6) AND ("orders"."isTest" = $7) AND ("orders"."createdAt" >= $8) AND ("orders"."createdAt" < $9) AND (("orders"."rating" >= $10) AND ("orders"."rating" <= $11))
-GROUP BY 1, 2
-ORDER BY "g_week" ASC, "g_size" ASC
-LIMIT 21
--- values: [1000,"large",100,"medium","small","tenant-1",false,"2025-03-26 23:00:00.000","2025-12-31 23:00:00.000",1,3]
-
-SELECT count(*) FILTER (WHERE ("orders"."createdAt" >= $1)) AS "m_orders", count(*) FILTER (WHERE ("orders"."createdAt" < $1)) AS "p_orders", avg("orders"."amount") FILTER (WHERE ("orders"."createdAt" >= $1)) AS "m_averageAmount", avg("orders"."amount") FILTER (WHERE ("orders"."createdAt" < $1)) AS "p_averageAmount"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $2) AND ("orders"."isTest" = $3) AND ("orders"."createdAt" >= $4) AND ("orders"."createdAt" < $5) AND (("orders"."rating" >= $6) AND ("orders"."rating" <= $7))
--- values: ["2025-12-31 23:00:00.000","tenant-1",false,"2025-03-26 23:00:00.000","2026-10-07 22:00:00.000",1,3]"
-`;
-
-exports[`postgres compiler byWeekdayAndHour 1`] = `
-"SELECT CAST(extract(isodow FROM (("orders"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')) AS integer) AS "g_weekday", CAST(extract(hour FROM (("orders"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')) AS integer) AS "g_hour", count(*) AS "m_orders"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."shippedAt" >= $3) AND ("orders"."shippedAt" < $4)
-GROUP BY 1, 2
-ORDER BY "g_weekday" ASC, "g_hour" ASC
-LIMIT 21
--- values: ["tenant-1",false,"2026-08-31 22:00:00.000","2026-09-30 22:00:00.000"]
-
-SELECT count(*) AS "m_orders"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2) AND ("orders"."shippedAt" >= $3) AND ("orders"."shippedAt" < $4)
--- values: ["tenant-1",false,"2026-08-31 22:00:00.000","2026-09-30 22:00:00.000"]"
-`;
-
-exports[`postgres compiler monthlyAllTime 1`] = `
-"SELECT to_char(date_trunc('month', (("orders"."createdAt") AT TIME ZONE 'UTC' AT TIME ZONE 'Europe/Copenhagen')), 'YYYY-MM-DD') AS "g_month", count(*) AS "m_orders"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2)
-GROUP BY 1
-ORDER BY "g_month" ASC
-LIMIT 21
--- values: ["tenant-1",false]
-
-SELECT count(*) AS "m_orders"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2)
--- values: ["tenant-1",false]"
-`;
-
-exports[`postgres compiler stateByStatus 1`] = `
-"SELECT "orders"."status" AS "g_status", count(*) AS "m_orders"
-FROM "orders" AS "orders"
-WHERE ("orders"."tenantId" = $1) AND ("orders"."isTest" = $2)
-GROUP BY 1
-ORDER BY "m_orders" DESC, "g_status" ASC
-LIMIT 21
--- values: ["tenant-1",false]"
-`;
-
-exports[`postgres compiler dataset without a tenant column 1`] = `
-"SELECT "maintenance"."kind" AS "g_kind", count(*) AS "m_cases", sum("maintenance"."cost") AS "m_cost"
-FROM "maintenance" AS "maintenance"
-WHERE ("maintenance"."createdAt" >= $1) AND ("maintenance"."createdAt" < $2) AND ("maintenance"."technician" IS NOT NULL)
-GROUP BY 1
-ORDER BY "m_cases" DESC, "g_kind" ASC
-LIMIT 21
--- values: ["2026-09-08T00:00:00.000Z","2026-10-08T00:00:00.000Z"]"
-`;
-
-exports[`postgres compiler tenant list 1`] = `
+exports[`postgres compiler a tenant list scopes every statement 1`] = `
 "SELECT "orders"."status" AS "g_status", "regions"."id" AS "g_region", "regions"."name" AS "g_region__label", count(*) AS "m_orders", count(DISTINCT "orders"."customerId") AS "m_customers"
 FROM "orders" AS "orders" INNER JOIN "regions" AS "regions" ON ("regions"."id" = "orders"."regionId")
 WHERE ("orders"."tenantId" IN ($1, $2)) AND ("orders"."isTest" = $3) AND ("orders"."createdAt" >= $4) AND ("orders"."createdAt" < $5) AND (("orders"."status" NOT IN ($6)) OR ("orders"."status" IS NULL)) AND ("regions"."id" IS NOT NULL)
 GROUP BY 1, 2, 3
-ORDER BY "m_customers" DESC, "g_status" ASC, "g_region" ASC
+ORDER BY "m_customers" DESC NULLS FIRST, "g_status" ASC NULLS LAST, "g_region" ASC NULLS LAST
 LIMIT 11
 -- values: ["tenant-1","tenant-2",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","OPEN"]
 
@@ -137,4 +145,14 @@ SELECT count(*) AS "m_orders", count(DISTINCT "orders"."customerId") AS "m_custo
 FROM "orders" AS "orders" INNER JOIN "regions" AS "regions" ON ("regions"."id" = "orders"."regionId")
 WHERE ("orders"."tenantId" IN ($1, $2)) AND ("orders"."isTest" = $3) AND ("orders"."createdAt" >= $4) AND ("orders"."createdAt" < $5) AND (("orders"."status" NOT IN ($6)) OR ("orders"."status" IS NULL)) AND ("regions"."id" IS NOT NULL)
 -- values: ["tenant-1","tenant-2",false,"2026-09-07 22:00:00.000","2026-10-07 22:00:00.000","OPEN"]"
+`;
+
+exports[`postgres compiler a dataset without a tenant column has no tenant predicate 1`] = `
+"SELECT "maintenance"."kind" AS "g_kind", count(*) AS "m_cases", sum("maintenance"."cost") AS "m_cost"
+FROM "maintenance" AS "maintenance"
+WHERE ("maintenance"."createdAt" >= $1) AND ("maintenance"."createdAt" < $2) AND ("maintenance"."technician" IS NOT NULL)
+GROUP BY 1
+ORDER BY "m_cases" DESC NULLS FIRST, "g_kind" ASC NULLS LAST
+LIMIT 21
+-- values: ["2026-09-08T00:00:00.000Z","2026-10-08T00:00:00.000Z"]"
 `;

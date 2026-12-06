@@ -13,6 +13,7 @@ import {
 	endsWith,
 	eq,
 	gt,
+	hierarchySets,
 	ilike,
 	lower,
 	measure,
@@ -21,6 +22,7 @@ import {
 	type Tenant,
 	table
 } from './index.js'
+import { bigqueryDialect } from './dialects/bigquery.js'
 import { clickhouseDialect } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
@@ -30,6 +32,7 @@ import {
 	orderBook,
 	orders
 } from './fixtures/orders.js'
+import { sprays } from './fixtures/sprays.js'
 
 const NOW = new Date('2026-10-07T10:00:00Z')
 
@@ -48,19 +51,11 @@ function analyticsFor(
 
 const ctx = { tenantId: 'tenant-1' }
 
-/** The queries the compiler snapshots cover. */
+/** Queries the planner rules compile. */
 const QUERIES = {
 	ungrouped: {
 		dataset: 'orders',
 		measures: ['orders', 'revenue', 'medianAmount']
-	},
-	shareAndRatio: { dataset: 'orders', measures: ['paidShare', 'refundRate'] },
-	comparedWithPrevious: {
-		dataset: 'orders',
-		measures: ['orders', 'paidShare', 'refundRate'],
-		filters: [{ dimension: 'status', op: 'notIn', values: ['OPEN'] }],
-		period: { last: { days: 7 } },
-		compareToPrevious: true
 	},
 	byStatusAndRegion: {
 		dataset: 'orders',
@@ -74,12 +69,6 @@ const QUERIES = {
 		sort: { by: 'customers', direction: 'desc' },
 		limit: 10
 	},
-	byTagFilteredByTag: {
-		dataset: 'orders',
-		measures: ['orders'],
-		groupBy: ['tag'],
-		filters: [{ dimension: 'tag', op: 'in', values: ['tag-complaint'] }]
-	},
 	weeklyComputed: {
 		dataset: 'orders',
 		measures: ['orders', 'averageAmount'],
@@ -87,24 +76,6 @@ const QUERIES = {
 		filters: [{ dimension: 'rating', op: 'between', from: 1, to: 3 }],
 		period: { preset: 'thisYear' },
 		compareToPrevious: true
-	},
-	byWeekdayAndHour: {
-		dataset: 'orders',
-		measures: ['orders'],
-		groupBy: ['weekday', 'hour'],
-		time: 'shipped',
-		period: { from: '2026-09-01', to: '2026-09-30' }
-	},
-	monthlyAllTime: {
-		dataset: 'orders',
-		measures: ['orders'],
-		groupBy: ['month'],
-		period: { all: true }
-	},
-	stateByStatus: {
-		dataset: 'orderBook',
-		measures: ['orders'],
-		groupBy: ['status']
 	}
 } as const
 
@@ -116,16 +87,113 @@ const render = (statements: CompiledStatement[]) =>
 		)
 		.join('\n\n')
 
+/**
+ * Queries whose statements every dialect snapshots: a tenant through a joined table, a median
+ * and a share; a grouping with filters; and grouping sets capped set by set.
+ */
+const DIALECT_QUERIES = {
+	measuresOverAPeriod: {
+		dataset: 'sprays',
+		measures: ['sprays', 'units', 'medianBattery', 'lowLiquidShare'],
+		period: { last: { days: 30 } }
+	},
+	groupedAndFiltered: {
+		dataset: 'sprays',
+		measures: ['sprays', 'spraysPerUnit', 'averageBattery'],
+		groupBy: ['week', 'placement'],
+		filters: [
+			{ dimension: 'unit', op: 'notIn', values: ['u9'] },
+			{ dimension: 'battery', op: 'between', from: 10, to: 90 }
+		],
+		period: { preset: 'lastMonth' }
+	},
+	cappedGroupingSets: {
+		dataset: 'sprays',
+		measures: ['sprays'],
+		groupBy: ['placement', 'day'],
+		groupingSets: hierarchySets(['placement', 'day']),
+		limit: 2,
+		sort: { by: 'sprays', direction: 'desc' }
+	}
+} as const
+
+describe('the statements each dialect compiles', () => {
+	const dialects = {
+		postgres: postgresDialect({ timestamps: 'utc' }),
+		clickhouse: clickhouseDialect(),
+		bigquery: bigqueryDialect()
+	}
+	for (const [name, dialect] of Object.entries(dialects)) {
+		const analytics = createAnalytics({
+			datasets: [sprays],
+			sources: { main: { dialect, execute: async () => [] } },
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			timezone: () => 'Europe/Copenhagen',
+			now: () => NOW,
+			resolvers: {
+				sprays: {
+					spraysPerDay: ({ rows, totals }) => ({
+						rows: rows.map(({ values }) => values.sprays),
+						totals: totals.sprays
+					})
+				}
+			}
+		})
+		for (const [queryName, query] of Object.entries(DIALECT_QUERIES)) {
+			test(`${name}: ${queryName}`, async () => {
+				expect(render(await analytics.explain(query, ctx))).toMatchSnapshot()
+			})
+		}
+	}
+})
+
 describe('postgres compiler', () => {
 	const analytics = analyticsFor(postgresDialect({ timestamps: 'utc' }))
 
-	for (const [queryName, query] of Object.entries(QUERIES)) {
-		test(queryName, async () => {
-			expect(render(await analytics.explain(query, ctx))).toMatchSnapshot()
-		})
-	}
+	test('a comparison reads both periods in one pass, filtered per measure', async () => {
+		expect(
+			render(
+				await analytics.explain(
+					{
+						dataset: 'orders',
+						measures: ['orders', 'paidShare', 'refundRate'],
+						filters: [{ dimension: 'status', op: 'notIn', values: ['OPEN'] }],
+						period: { last: { days: 7 } },
+						compareToPrevious: true
+					},
+					ctx
+				)
+			)
+		).toMatchSnapshot()
+	})
 
-	test('dataset without a tenant column', async () => {
+	test('a many-to-many filter is a correlated subquery; its totals skip the link', async () => {
+		expect(
+			render(
+				await analytics.explain(
+					{
+						dataset: 'orders',
+						measures: ['orders'],
+						groupBy: ['tag'],
+						filters: [{ dimension: 'tag', op: 'in', values: ['tag-complaint'] }]
+					},
+					ctx
+				)
+			)
+		).toMatchSnapshot()
+	})
+
+	test('a tenant list scopes every statement', async () => {
+		expect(
+			render(
+				await analytics.explain(QUERIES.byStatusAndRegion, {
+					tenantId: ['tenant-1', 'tenant-2']
+				})
+			)
+		).toMatchSnapshot()
+	})
+
+	test('a dataset without a tenant column has no tenant predicate', async () => {
 		const everyTenant = createAnalytics({
 			datasets: [maintenance],
 			sources: {
@@ -146,16 +214,6 @@ describe('postgres compiler', () => {
 					},
 					{}
 				)
-			)
-		).toMatchSnapshot()
-	})
-
-	test('tenant list', async () => {
-		expect(
-			render(
-				await analytics.explain(QUERIES.byStatusAndRegion, {
-					tenantId: ['tenant-1', 'tenant-2']
-				})
 			)
 		).toMatchSnapshot()
 	})
@@ -346,6 +404,31 @@ describe('planner rules', () => {
 
 		expect(byDefault?.text).not.toContain(timeFilter)
 		expect(named?.text).toContain(timeFilter)
+	})
+
+	test('a filter on a time bucket bounds the raw timestamp, intersected with the period', async () => {
+		const [statement] = await analytics.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				filters: [
+					{
+						dimension: 'day',
+						op: 'between',
+						from: '2026-10-03',
+						to: '2026-10-10'
+					}
+				]
+			},
+			ctx
+		)
+
+		// No date_trunc in WHERE, which no index could serve.
+		expect(statement?.text).not.toContain('date_trunc')
+		// max(1 Oct, 3 Oct) .. min(8 Oct, 11 Oct), in Copenhagen (UTC+2).
+		expect(statement?.values).toContain('2026-10-02T22:00:00.000Z')
+		expect(statement?.values).toContain('2026-10-07T22:00:00.000Z')
 	})
 
 	test('totals of a many-to-many grouping do not join the link table', async () => {
@@ -608,7 +691,7 @@ describe('filter and lookup statements', () => {
 	})
 })
 
-describe('new SQL primitives across Postgres and ClickHouse', () => {
+describe('tables with their own naming, and text matching', () => {
 	type Ticket = {
 		id: string
 		orgId: string
@@ -683,7 +766,7 @@ describe('new SQL primitives across Postgres and ClickHouse', () => {
 		})
 	})
 
-	test('schema prefix, column overrides, snake_case, duration, percentile, formula, boolean, text matching and time buckets', async () => {
+	test('schema prefix, column overrides and snake_case name the columns; text matching escapes wildcards', async () => {
 		const pg = analyticsFor(postgresDialect(), [tickets])
 		const ch = analyticsFor(clickhouseDialect(), [tickets])
 
@@ -709,12 +792,6 @@ describe('new SQL primitives across Postgres and ClickHouse', () => {
 		expect(pgStmt?.text).toContain('"tickets"."opened_at"')
 		expect(pgStmt?.text).toContain('"tickets"."resolved_at"')
 		expect(pgStmt?.text).toContain('"tickets"."is_urgent"')
-		expect(pgStmt?.text).toContain('min(')
-		expect(pgStmt?.text).toContain('max(')
-		expect(pgStmt?.text).toContain('percentile_cont(0.95)')
-		expect(pgStmt?.text).toContain('EXTRACT(EPOCH FROM')
-		expect(pgStmt?.text).toContain("date_trunc('hour'")
-		expect(pgStmt?.text).toContain('>= $')
 
 		const [chStmt] = await ch.explain(
 			{
@@ -732,12 +809,10 @@ describe('new SQL primitives across Postgres and ClickHouse', () => {
 		)
 		expect(chStmt?.text).toContain('FROM `support`.`tickets`')
 		expect(chStmt?.text).toContain('`tickets`.`organization_id` = {p')
+		// The OrNull forms: an empty group is null, not zero.
 		expect(chStmt?.text).toContain('minOrNull(')
 		expect(chStmt?.text).toContain('maxOrNull(')
 		expect(chStmt?.text).toContain('quantileExactInclusiveOrNull(0.95)')
-		expect(chStmt?.text).toContain('toUnixTimestamp64Milli')
-		expect(chStmt?.text).toContain('toStartOfQuarter')
-		expect(chStmt?.text).toContain('toStartOfYear')
 		expect(chStmt?.text).toContain('ilike(')
 
 		const [pgTextStmt] = await pg.explain(

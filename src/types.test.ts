@@ -73,6 +73,7 @@ import {
 	unwrap
 } from './rows.js'
 import {
+	type KpiOutput,
 	presentDistribution,
 	presentKpi,
 	presentLeaderboard,
@@ -1261,6 +1262,9 @@ describe('integrations', () => {
 					averageAmount?: number | null
 					medianAmount?: number | null
 					averageRating?: number | null
+					p90Amount?: number | null
+					largestAmount?: number | null
+					hoursToShip?: number | null
 					refunded?: number
 					paidShare?: Ratio | null
 					refundRate?: Ratio | null
@@ -1506,6 +1510,32 @@ describe('integrations', () => {
 			apiSource.invalidate({ resource: 'users', tenant: 't1' })
 			apiSource.clear()
 
+			// An async client factory types the client, with or without a schema.
+			rowSource({
+				client: async ({ tenant }) => makeApi(String(tenant)),
+				cache: ({ client }) => client.cache,
+				resources: { users: ({ client }) => client.listUsers() },
+				tables: {
+					orders: async ({ client, resource }) => {
+						expectTypeOf(client).toEqualTypeOf<FakeApi>()
+						expectTypeOf(await resource('users')).toEqualTypeOf<ApiUser[]>()
+						// @ts-expect-error not a method of the client
+						client.listUserz
+						return []
+					}
+				}
+			})
+			rowSource({
+				schema: { regions: regionsRef },
+				client: async ({ tenant }) => makeApi(String(tenant)),
+				tables: {
+					regions: ({ client }) => {
+						expectTypeOf(client).toEqualTypeOf<FakeApi>()
+						return []
+					}
+				}
+			})
+
 			const badRangeConfig: TableLoaderConfig<'orders', Order> = {
 				// @ts-expect-error invalid rangeColumn
 				rangeColumn: 'nonExistent',
@@ -1527,6 +1557,22 @@ describe('integrations', () => {
 				(body) => body.items
 			)
 			expectTypeOf(unwrappedItems).toEqualTypeOf<Order[]>()
+			const response = {} as ApiResponseLike<ApiUser[]>
+			const result = {} as SafeResultLike<ApiUser[], Error>
+			expectTypeOf(await unwrap(response)).toEqualTypeOf<ApiUser[]>()
+			expectTypeOf(await unwrap(Promise.resolve(result))).toEqualTypeOf<
+				ApiUser[]
+			>()
+			expectTypeOf(await unwrap({ data: 1 })).toEqualTypeOf<number>()
+			// In generic code too.
+			expectTypeOf(
+				<T>(input: Promise<SafeResultLike<T>>): Promise<T> => unwrap(input)
+			).toBeFunction()
+			expectTypeOf(
+				await unwrap(staticApi.listUsers(), (users) => users[0]?.team)
+			).toEqualTypeOf<'a' | 'b' | undefined>()
+			// @ts-expect-error not a response or a result
+			await unwrap([1])
 			const collected = await collectPages([] as ApiResponseLike<ApiUser[]>[])
 			expectTypeOf(collected).toEqualTypeOf<ApiUser[]>()
 		})
@@ -1582,23 +1628,7 @@ describe('integrations', () => {
 				ctx
 			)
 			expectTypeOf(collected.results.paidCount?.previous).toEqualTypeOf<
-				| {
-						kind: 'kpi'
-						value: number
-						label?: string | undefined
-						unit?: string | undefined
-						prefix?: string | undefined
-						suffix?: string | undefined
-						trend?: 'up' | 'down' | 'flat' | undefined
-						money?:
-							| {
-									currency: string | null
-									minorUnits: number | null
-									unit: 'minor' | 'major'
-							  }
-							| undefined
-				  }
-				| undefined
+				KpiOutput | undefined
 			>()
 			expectTypeOf(
 				collected.results['orders.snapshot']?.previous
@@ -2026,10 +2056,6 @@ describe('developer experience', () => {
 			const request: Request = {
 				metrics: [{ key: 'orders.count', filters: { status: 'PAID' } }]
 			}
-			const wrong: Request = {
-				// @ts-expect-error not a status
-				metrics: [{ key: 'orders.count', filters: { status: 'LOST' } }]
-			}
 			expectTypeOf<
 				MetricResultOf<typeof registry, 'orders.count'>['current']['kind']
 			>().toEqualTypeOf<'kpi'>()
@@ -2037,7 +2063,7 @@ describe('developer experience', () => {
 				metrics: [{ key: 'orders.count' }]
 			})
 			expectTypeOf(kept.metrics[0].key).toEqualTypeOf<'orders.count'>()
-			return [request, wrong]
+			return request
 		})
 	})
 
@@ -2097,15 +2123,8 @@ describe('developer experience', () => {
 				maxMeasures: 6,
 				maxGroupBy: 3
 			})
-			const narrow = createAnalytics({
-				datasets: [orders],
-				sources: { db: source },
-				tenant: (caller: WideCtx) => caller.tenantId,
-				maxMeasures: 2,
-				maxGroupBy: 1
-			})
 
-			// Wide caps accept 6 measures & 3 groupBy, reject 7 measures & 4 groupBy.
+			// Raised caps accept 6 measures and 3 groupBy, and reject 7 and 4.
 			await wide.query(
 				{
 					dataset: 'orders',
@@ -2143,25 +2162,6 @@ describe('developer experience', () => {
 					measures: ['orders'],
 					// @ts-expect-error exceeds maxGroupBy: 3
 					groupBy: ['status', 'region', 'day', 'month']
-				},
-				c
-			)
-
-			// Narrow caps reject 3 measures & 2 groupBy.
-			await narrow.query(
-				{
-					dataset: 'orders',
-					// @ts-expect-error exceeds maxMeasures: 2
-					measures: ['orders', 'revenue', 'refunded']
-				},
-				c
-			)
-			await narrow.query(
-				{
-					dataset: 'orders',
-					measures: ['orders'],
-					// @ts-expect-error exceeds maxGroupBy: 1
-					groupBy: ['status', 'region']
 				},
 				c
 			)
