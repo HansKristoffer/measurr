@@ -1,3 +1,5 @@
+import type { TimeBucketUnit } from './expr.js'
+
 /**
  * Periods are whole local days in the tenant's timezone. A period `{ from, to }` covers
  * `from` 00:00 up to (not including) the day after `to` 00:00, converted to instants, so the
@@ -13,17 +15,30 @@ export type IsoHour = `${number}-${number}-${number}T${number}:${number}`
 /** Any time-bucket key: `IsoDate` for day/week/month/quarter/year, `IsoHour` for hour. */
 export type TimeBucketKey = IsoDate | IsoHour
 
-export type PeriodPreset =
-	| 'today'
-	| 'yesterday'
-	| 'thisWeek'
-	| 'lastWeek'
-	| 'thisMonth'
-	| 'lastMonth'
-	| 'thisQuarter'
-	| 'lastQuarter'
-	| 'thisYear'
-	| 'lastYear'
+export const PERIOD_PRESETS = [
+	'today',
+	'yesterday',
+	'thisWeek',
+	'lastWeek',
+	'thisMonth',
+	'lastMonth',
+	'thisQuarter',
+	'lastQuarter',
+	'thisYear',
+	'lastYear'
+] as const
+
+export type PeriodPreset = (typeof PERIOD_PRESETS)[number]
+
+export const COMPARISON_MODES = [
+	'previousPeriod',
+	'sameWeekdays',
+	'previousYear',
+	'previousYearSameWeekdays'
+] as const
+
+/** How a query compares against an earlier period. */
+export type ComparisonMode = (typeof COMPARISON_MODES)[number]
 
 /** A range of days: what `resolvePeriod` turns into instants. */
 export type PeriodRange =
@@ -270,45 +285,35 @@ function periodDays(input: PeriodRange, today: IsoDate): [IsoDate, IsoDate] {
 	if ('last' in input) return [addDays(today, -(input.last.days - 1)), today]
 	if ('from' in input) return [input.from, input.to]
 
-	const monthStart = `${today.slice(0, 8)}01` as IsoDate
-	const weekStart = addDays(today, -(isoWeekday(today) - 1))
-
+	const thisOne = (unit: TimeBucketUnit): [IsoDate, IsoDate] => [
+		floorBucketKey(today, unit) as IsoDate,
+		today
+	]
+	const lastOne = (unit: TimeBucketUnit): [IsoDate, IsoDate] => {
+		const end = addDays(floorBucketKey(today, unit), -1)
+		return [floorBucketKey(end, unit) as IsoDate, end]
+	}
 	switch (input.preset) {
 		case 'today':
-			return [today, today]
+			return thisOne('day')
 		case 'yesterday':
-			return [addDays(today, -1), addDays(today, -1)]
+			return lastOne('day')
 		case 'thisWeek':
-			return [weekStart, today]
+			return thisOne('week')
 		case 'lastWeek':
-			return [addDays(weekStart, -7), addDays(weekStart, -1)]
+			return lastOne('week')
 		case 'thisMonth':
-			return [monthStart, today]
-		case 'lastMonth': {
-			const lastMonthEnd = addDays(monthStart, -1)
-			return [`${lastMonthEnd.slice(0, 8)}01` as IsoDate, lastMonthEnd]
-		}
-		case 'thisQuarter': {
-			const year = Number(today.slice(0, 4))
-			const month = Number(today.slice(5, 7))
-			const quarterStart = Math.floor((month - 1) / 3) * 3 + 1
-			return [formatYmd(year, quarterStart, 1), today]
-		}
-		case 'lastQuarter': {
-			const year = Number(today.slice(0, 4))
-			const month = Number(today.slice(5, 7))
-			const quarterStart = Math.floor((month - 1) / 3) * 3 + 1
-			const lastQuarterEnd = addDays(formatYmd(year, quarterStart, 1), -1)
-			const prevMonth = quarterStart === 1 ? 10 : quarterStart - 3
-			const prevYear = quarterStart === 1 ? year - 1 : year
-			return [formatYmd(prevYear, prevMonth, 1), lastQuarterEnd]
-		}
+			return thisOne('month')
+		case 'lastMonth':
+			return lastOne('month')
+		case 'thisQuarter':
+			return thisOne('quarter')
+		case 'lastQuarter':
+			return lastOne('quarter')
 		case 'thisYear':
-			return [`${today.slice(0, 4)}-01-01` as IsoDate, today]
-		case 'lastYear': {
-			const prevYear = Number(today.slice(0, 4)) - 1
-			return [formatYmd(prevYear, 1, 1), formatYmd(prevYear, 12, 31)]
-		}
+			return thisOne('year')
+		case 'lastYear':
+			return lastOne('year')
 	}
 }
 
@@ -352,66 +357,36 @@ function periodFromDays(
 	return periodFromDaysUnchecked(from, to, timezone)
 }
 
-/** The period of equal length that ends the day before `period` starts. */
-export function previousPeriod(period: ResolvedPeriod): ResolvedPeriod {
-	const to = addDays(period.from, -1)
-	const from = addDays(to, -(period.days - 1))
-
-	return periodFromDaysUnchecked(from, to, period.timezone)
-}
-
 /**
- * The closest non-overlapping earlier period aligned to the same weekdays: shifts back by
- * `ceil(days / 7) * 7` days (e.g. 1d Tue -> prev Tue, 5d Mon-Fri -> prev Mon-Fri,
- * 7d/14d/28d -> adjacent previous period, 30d -> 5 weeks earlier).
+ * The earlier period a query compares with:
+ * - `previousPeriod`: the same length, ending the day before `period` starts;
+ * - `sameWeekdays`: the closest non-overlapping earlier period on the same weekdays, shifted
+ *   back `ceil(days / 7) * 7` days (1d Tue -> previous Tue, 5d Mon-Fri -> previous Mon-Fri,
+ *   7d/14d/28d -> the adjacent previous period, 30d -> 5 weeks earlier);
+ * - `previousYear`: the same calendar dates a year earlier (Feb 29 clamps to Feb 28);
+ * - `previousYearSameWeekdays`: the same weekdays 52 weeks (364 days) earlier.
  */
-export function sameWeekdaysPeriod(period: ResolvedPeriod): ResolvedPeriod {
-	const shift = Math.ceil(period.days / 7) * 7
-	return periodFromDaysUnchecked(
-		addDays(period.from, -shift),
-		addDays(period.to, -shift),
-		period.timezone
-	)
-}
-
-/** The same calendar dates one year earlier (clamping Feb 29 to Feb 28 in non-leap years). */
-export function previousYearPeriod(period: ResolvedPeriod): ResolvedPeriod {
-	return periodFromDaysUnchecked(
-		shiftYears(period.from, -1),
-		shiftYears(period.to, -1),
-		period.timezone
-	)
-}
-
-/** The same weekdays 52 weeks (364 days) earlier. */
-export function previousYearSameWeekdaysPeriod(
-	period: ResolvedPeriod
-): ResolvedPeriod {
-	return periodFromDaysUnchecked(
-		addDays(period.from, -364),
-		addDays(period.to, -364),
-		period.timezone
-	)
-}
-
-/** Resolves the comparison period for any `ComparisonMode`. */
 export function comparisonPeriod(
 	period: ResolvedPeriod,
-	mode:
-		| 'previousPeriod'
-		| 'sameWeekdays'
-		| 'previousYear'
-		| 'previousYearSameWeekdays'
+	mode: ComparisonMode
 ): ResolvedPeriod {
+	const shifted = (shift: (date: IsoDate) => IsoDate) =>
+		periodFromDaysUnchecked(
+			shift(period.from),
+			shift(period.to),
+			period.timezone
+		)
 	switch (mode) {
 		case 'previousPeriod':
-			return previousPeriod(period)
-		case 'sameWeekdays':
-			return sameWeekdaysPeriod(period)
+			return shifted((date) => addDays(date, -period.days))
+		case 'sameWeekdays': {
+			const days = Math.ceil(period.days / 7) * 7
+			return shifted((date) => addDays(date, -days))
+		}
 		case 'previousYear':
-			return previousYearPeriod(period)
+			return shifted((date) => shiftYears(date, -1))
 		case 'previousYearSameWeekdays':
-			return previousYearSameWeekdaysPeriod(period)
+			return shifted((date) => addDays(date, -364))
 	}
 }
 
@@ -433,92 +408,36 @@ export function bucketStarts(
 export function bucketStarts(
 	from: string,
 	to: string,
-	unit: 'day' | 'week' | 'month' | 'quarter' | 'year',
+	unit: Exclude<TimeBucketUnit, 'hour'>,
 	timezone?: string
 ): IsoDate[]
 export function bucketStarts(
 	from: string,
 	to: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	unit: TimeBucketUnit,
 	timezone?: string
 ): TimeBucketKey[]
 export function bucketStarts(
 	from: string,
 	to: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	unit: TimeBucketUnit,
 	timezone?: string
 ): TimeBucketKey[] {
 	if (from > to) return []
-
-	if (unit === 'hour') {
-		if (timezone && timezone !== 'UTC') {
-			const startMs = startOfLocalDay(from, timezone).getTime()
-			const endMs = startOfLocalDay(addDays(to, 1), timezone).getTime()
-			const starts: IsoHour[] = []
-			let prev: IsoHour | null = null
-			for (let ms = startMs; ms < endMs; ms += 3_600_000) {
-				const key = localHourKey(new Date(ms), timezone)
-				if (key !== prev) {
-					starts.push(key)
-					prev = key
-				}
-			}
-			return starts
-		}
-		const endMs = parseDate(to)
-		const starts: IsoHour[] = []
-		for (let ms = parseDate(from); ms <= endMs; ms += DAY_MS) {
-			const day = formatDate(ms)
-			for (let hour = 0; hour < 24; hour++) {
-				starts.push(`${day}T${TWO_DIGITS[hour]}:00` as IsoHour)
-			}
-		}
-		return starts
+	if (unit === 'hour' && timezone && timezone !== 'UTC') {
+		return [...localHours(from, to, timezone)]
 	}
 
-	if (unit === 'month' || unit === 'quarter') {
-		const step = unit === 'quarter' ? 3 : 1
-		let year = Number(from.slice(0, 4))
-		const startMonth = Number(from.slice(5, 7))
-		let month =
-			unit === 'quarter' ? Math.floor((startMonth - 1) / 3) * 3 + 1 : startMonth
-		const endYear = Number(to.slice(0, 4))
-		const endMonth = Number(to.slice(5, 7))
-		const starts: IsoDate[] = []
-		while (year < endYear || (year === endYear && month <= endMonth)) {
-			starts.push(formatYmd(year, month, 1))
-			month += step
-			if (month > 12) {
-				month -= 12
-				year++
-			}
-		}
-		return starts
+	const hourly = unit === 'hour'
+	const last = hourly ? `${to}T23:00` : to
+	const starts: TimeBucketKey[] = []
+	for (
+		let key = hourly ? `${from}T00:00` : floorBucketKey(from, unit);
+		key <= last;
+		key = nextBucketKey(key, unit)
+	) {
+		starts.push(key as TimeBucketKey)
 	}
-
-	if (unit === 'year') {
-		const startYear = Number(from.slice(0, 4))
-		const endYear = Number(to.slice(0, 4))
-		const starts: IsoDate[] = []
-		for (let year = startYear; year <= endYear; year++) {
-			starts.push(formatYmd(year, 1, 1))
-		}
-		return starts
-	}
-
-	const endMs = parseDate(to)
-	let ms = parseDate(from)
-	if (unit === 'week') {
-		const weekday = new Date(ms).getUTCDay()
-		const iso = weekday === 0 ? 7 : weekday
-		ms -= (iso - 1) * DAY_MS
-	}
-	const step = unit === 'day' ? DAY_MS : 7 * DAY_MS
-	const starts: IsoDate[] = []
-	for (; ms <= endMs; ms += step) {
-		starts.push(formatDate(ms))
-	}
-
 	return starts
 }
 
@@ -530,37 +449,27 @@ export function bucketStarts(
 export function bucketCount(
 	from: string,
 	to: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	unit: TimeBucketUnit,
 	timezone?: string
 ): number {
 	if (from > to) return 0
-	if (unit === 'day') return daysBetween(from, to) + 1
-	if (unit === 'week') {
-		const startMs = parseDate(from)
-		const weekday = new Date(startMs).getUTCDay()
-		const iso = weekday === 0 ? 7 : weekday
-		const weekStartMs = startMs - (iso - 1) * DAY_MS
-		const endMs = parseDate(to)
-		return Math.floor((endMs - weekStartMs) / (7 * DAY_MS)) + 1
+	const year = (date: string) => Number(date.slice(0, 4))
+	const month = (date: string) => Number(date.slice(5, 7))
+	switch (unit) {
+		case 'day':
+			return daysBetween(from, to) + 1
+		case 'week':
+			return Math.floor(daysBetween(floorBucketKey(from, 'week'), to) / 7) + 1
+		case 'month':
+			return (year(to) - year(from)) * 12 + (month(to) - month(from)) + 1
+		case 'quarter': {
+			const quarter = (date: string) => Math.floor((month(date) - 1) / 3)
+			return (year(to) - year(from)) * 4 + (quarter(to) - quarter(from)) + 1
+		}
+		case 'year':
+			return year(to) - year(from) + 1
 	}
-	if (unit === 'month') {
-		const startYear = Number(from.slice(0, 4))
-		const startMonth = Number(from.slice(5, 7))
-		const endYear = Number(to.slice(0, 4))
-		const endMonth = Number(to.slice(5, 7))
-		return (endYear - startYear) * 12 + (endMonth - startMonth) + 1
-	}
-	if (unit === 'quarter') {
-		const startYear = Number(from.slice(0, 4))
-		const startQ = Math.floor((Number(from.slice(5, 7)) - 1) / 3)
-		const endYear = Number(to.slice(0, 4))
-		const endQ = Math.floor((Number(to.slice(5, 7)) - 1) / 3)
-		return (endYear - startYear) * 4 + (endQ - startQ) + 1
-	}
-	if (unit === 'year') {
-		return Number(to.slice(0, 4)) - Number(from.slice(0, 4)) + 1
-	}
-	// unit === 'hour'
+
 	const days = daysBetween(from, to) + 1
 	if (!timezone || timezone === 'UTC') return days * 24
 	const startMs = startOfLocalDay(from, timezone).getTime()
@@ -571,26 +480,33 @@ export function bucketCount(
 	const lastWindow = Math.floor((endMs - 1) / OFFSET_WINDOW_MS)
 	const baseOffset = cachedWindowOffset(startMs, timezone)
 	let hasTransition = baseOffset === null
-	if (!hasTransition) {
-		for (let w = firstWindow + 1; w <= lastWindow; w++) {
-			const off = cachedWindowOffset(w * OFFSET_WINDOW_MS, timezone)
-			if (off === null || off !== baseOffset) {
-				hasTransition = true
-				break
-			}
-		}
+	for (let w = firstWindow + 1; !hasTransition && w <= lastWindow; w++) {
+		hasTransition =
+			cachedWindowOffset(w * OFFSET_WINDOW_MS, timezone) !== baseOffset
 	}
 	if (!hasTransition) return days * 24
 	let count = 0
+	for (const _ of localHours(from, to, timezone)) count++
+	return count
+}
+
+/**
+ * The local hours of days `from` to `to` in `timezone` that exist there: each instant's hour
+ * once, so a spring-forward hour is skipped and a fall-back hour appears once.
+ */
+function* localHours(
+	from: string,
+	to: string,
+	timezone: string
+): Generator<IsoHour> {
+	const startMs = startOfLocalDay(from, timezone).getTime()
+	const endMs = startOfLocalDay(addDays(to, 1), timezone).getTime()
 	let prev: IsoHour | null = null
 	for (let ms = startMs; ms < endMs; ms += 3_600_000) {
 		const key = localHourKey(new Date(ms), timezone)
-		if (key !== prev) {
-			count++
-			prev = key
-		}
+		if (key !== prev) yield key
+		prev = key
 	}
-	return count
 }
 
 /**
@@ -665,10 +581,18 @@ export function startOfLocalHour(isoHour: IsoHour, timezone: string): Date {
 	return new Date(lo)
 }
 
-function floorBucketKey(
-	value: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
-): string {
+/** The key of the `unit` bucket `instant` falls in, in `timezone`: its local hour or the start day of its local day, week, month, quarter or year. */
+export function bucketKeyOf(
+	instant: Date,
+	unit: TimeBucketUnit,
+	timezone: string
+): TimeBucketKey {
+	return unit === 'hour'
+		? localHourKey(instant, timezone)
+		: (floorBucketKey(localDate(instant, timezone), unit) as IsoDate)
+}
+
+function floorBucketKey(value: string, unit: TimeBucketUnit): string {
 	if (unit === 'hour') return value
 	const day = value.slice(0, 10) as IsoDate
 	switch (unit) {
@@ -688,10 +612,7 @@ function floorBucketKey(
 	}
 }
 
-function nextBucketKey(
-	bucketKey: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year'
-): string {
+function nextBucketKey(bucketKey: string, unit: TimeBucketUnit): string {
 	if (unit === 'hour') {
 		const day = bucketKey.slice(0, 10) as IsoDate
 		const hour = Number(bucketKey.slice(11, 13))
@@ -704,23 +625,14 @@ function nextBucketKey(
 			return addDays(day, 1)
 		case 'week':
 			return addDays(day, 7)
-		case 'month': {
-			let year = Number(day.slice(0, 4))
-			let month = Number(day.slice(5, 7)) + 1
-			if (month > 12) {
-				month = 1
-				year++
-			}
-			return formatYmd(year, month, 1)
-		}
+		case 'month':
 		case 'quarter': {
-			let year = Number(day.slice(0, 4))
-			let month = Number(day.slice(5, 7)) + 3
-			if (month > 12) {
-				month -= 12
-				year++
-			}
-			return formatYmd(year, month, 1)
+			const months =
+				Number(day.slice(0, 4)) * 12 +
+				Number(day.slice(5, 7)) -
+				1 +
+				(unit === 'month' ? 1 : 3)
+			return formatYmd(Math.floor(months / 12), (months % 12) + 1, 1)
 		}
 		case 'year':
 			return formatYmd(Number(day.slice(0, 4)) + 1, 1, 1)
@@ -729,7 +641,7 @@ function nextBucketKey(
 
 function bucketStartInstant(
 	bucketKey: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	unit: TimeBucketUnit,
 	timezone: string
 ): Date {
 	return unit === 'hour'
@@ -743,7 +655,7 @@ function bucketStartInstant(
  */
 export function bucketFilterBound(
 	value: string,
-	unit: 'hour' | 'day' | 'week' | 'month' | 'quarter' | 'year',
+	unit: TimeBucketUnit,
 	op: '>=' | '>' | '<=' | '<',
 	timezone: string
 ): { op: '>=' | '<'; at: Date } {

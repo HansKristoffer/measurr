@@ -12,13 +12,15 @@ export type ParamValue = string | number | boolean | Date | null
 
 export type CompareOp = '=' | '<>' | '>' | '>=' | '<' | '<='
 
-export type TimeBucketUnit =
-	| 'hour'
-	| 'day'
-	| 'week'
-	| 'month'
-	| 'quarter'
-	| 'year'
+export const TIME_BUCKET_UNITS = [
+	'hour',
+	'day',
+	'week',
+	'month',
+	'quarter',
+	'year'
+] as const
+export type TimeBucketUnit = (typeof TIME_BUCKET_UNITS)[number]
 export type TimePartName = 'isodow' | 'hour'
 export type DurationUnit = 'seconds' | 'minutes' | 'hours' | 'days'
 export type AggregateFn =
