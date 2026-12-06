@@ -1,24 +1,31 @@
 import { z } from 'zod'
-import type {
-	AnyDataset,
-	AnyDimension,
-	AnyMeasure,
-	Dataset,
-	DimensionValue,
-	MeasureResult,
-	MeasureValue,
-	MoneyUnit,
-	SqlMeasureKey
-} from './dataset.js'
-import type { TimeBucketUnit } from './expr.js'
 import {
+	type AnyDataset,
+	type AnyDimension,
+	type AnyMeasure,
+	type Dataset,
+	type DimensionValue,
+	MEASURE_RESULTS,
+	MONEY_UNITS,
+	type MeasureResult,
+	type MeasureValue,
+	type MoneyUnit,
+	type SqlMeasureKey
+} from './dataset.js'
+import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
+import {
+	COMPARISON_MODES,
+	type ComparisonMode,
 	type IsoDate,
 	type IsoHour,
 	MAX_PERIOD_DAYS,
+	PERIOD_PRESETS,
 	type PeriodInput,
-	type PeriodPreset,
-	type TimeBucketKey
+	type TimeBucketKey,
+	addDays
 } from './period.js'
+
+export { COMPARISON_MODES, type ComparisonMode }
 
 export const MAX_MEASURES = 4
 export const MAX_GROUP_BY = 2
@@ -40,33 +47,6 @@ export type DefaultQueryCaps = QueryCaps<
 	typeof MAX_MEASURES,
 	typeof MAX_GROUP_BY
 >
-
-const PERIOD_PRESETS = [
-	'today',
-	'yesterday',
-	'thisWeek',
-	'lastWeek',
-	'thisMonth',
-	'lastMonth',
-	'thisQuarter',
-	'lastQuarter',
-	'thisYear',
-	'lastYear'
-] as const satisfies readonly PeriodPreset[]
-
-/** How a query compares against an earlier period. */
-export type ComparisonMode =
-	| 'previousPeriod'
-	| 'sameWeekdays'
-	| 'previousYear'
-	| 'previousYearSameWeekdays'
-
-export const COMPARISON_MODES = [
-	'previousPeriod',
-	'sameWeekdays',
-	'previousYear',
-	'previousYearSameWeekdays'
-] as const satisfies readonly ComparisonMode[]
 
 // ---------------------------------------------------------------------------------------------
 // Static types
@@ -248,23 +228,9 @@ type ListOf<Q, Name extends 'measures' | 'groupBy'> = Name extends keyof Q
 	: undefined
 
 /**
- * A result row for the lists `Measures` and `Groups` of a query: a key the query surely asks
- * for is there, and a key it may ask for is optional.
+ * A result row for the lists `Groups` of a query and its `Totals`: a key the query surely
+ * asks for is there, and a key it may ask for is optional.
  */
-export type ResultRow<
-	M,
-	Dm,
-	Measures,
-	Groups,
-	SureG = AlwaysListed<Groups>
-> = Simplify<
-	{
-		[G in SureG & keyof Dm]: DimensionValue<Dm[G]>
-	} & {
-		[G in Exclude<Listed<Groups>, SureG> & keyof Dm]?: DimensionValue<Dm[G]>
-	} & ResultTotals<M, Measures>
->
-
 type ResultRowWithTotals<
 	Dm,
 	Totals,
@@ -626,23 +592,13 @@ export function crossGroupingSets<
 // ---------------------------------------------------------------------------------------------
 // Runtime schemas
 
-const DAYS_IN_MONTH = [31, 28, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31]
-
-/** A real calendar day; the pattern has checked the shape and that month and day are in range. */
-function isCalendarDate(date: string): boolean {
-	const year = Number(date.slice(0, 4))
-	const month = Number(date.slice(5, 7))
-	const day = Number(date.slice(8, 10))
-	const leap = year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0)
-	return day <= (month === 2 && leap ? 29 : (DAYS_IN_MONTH[month - 1] ?? 0))
-}
-
 // Not `z.iso.date()`: its JSON Schema carries a 290-character leap-year pattern, repeated for
 // every date a model's schema offers. The short pattern plus a refinement accepts the same dates.
 const isoDate = z
 	.string()
 	.regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])$/)
-	.refine(isCalendarDate, 'Not a calendar date')
+	// A day past the month's end rolls over into the next month.
+	.refine((date) => addDays(date, 0) === date, 'Not a calendar date')
 	.describe('A date, YYYY-MM-DD.') as unknown as z.ZodType<IsoDate>
 
 const isoHour = z
@@ -671,8 +627,6 @@ export function buildPeriodSchema(maxPeriodDays: number = MAX_PERIOD_DAYS) {
 			.describe('Every row, with no time filter.')
 	])
 }
-
-export const periodSchema = buildPeriodSchema(MAX_PERIOD_DAYS)
 
 /** How the schema names a dataset's default period, so a model knows what omitting it means. */
 function describePeriod(period: PeriodInput): string {
@@ -778,15 +732,19 @@ function filterSchema(key: string, dim: AnyDimension) {
 	}
 }
 
-/** How a schema is built: `querySchema()` for callers, `parse` for what `query` accepts. */
+/**
+ * How a schema is built: `querySchema()` for callers, `parse` for what `query` accepts. Each
+ * cap defaults to its constant; `createAnalytics` passes its own caps only to the schema it
+ * parses queries with.
+ */
 export type QuerySchemaOptions = {
-	/** The highest `limit`; `MAX_LIMIT` unless `createAnalytics({ maxLimit })` raises it. */
+	/** The highest `limit`; `MAX_LIMIT` (100) by default. */
 	maxLimit?: number | undefined
-	/** The highest number of measures; `MAX_MEASURES` (4) unless `createAnalytics({ maxMeasures })` changes it. */
+	/** The highest number of measures; `MAX_MEASURES` (4) by default. */
 	maxMeasures?: number | undefined
-	/** The highest number of grouped dimensions; `MAX_GROUP_BY` (2) unless `createAnalytics({ maxGroupBy })` changes it. */
+	/** The highest number of grouped dimensions; `MAX_GROUP_BY` (2) by default. */
 	maxGroupBy?: number | undefined
-	/** The highest period length in days; `MAX_PERIOD_DAYS` (731) unless `createAnalytics({ maxPeriodDays })` raises it. */
+	/** The highest period length in days; `MAX_PERIOD_DAYS` (731) by default. */
 	maxPeriodDays?: number | undefined
 	/** Adds the fields only app code may set (`totals`, `groupingSets`), which a model's schema leaves out. */
 	parse?: boolean | undefined
@@ -797,10 +755,6 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 	const maxMeasures = options.maxMeasures ?? MAX_MEASURES
 	const maxGroupBy = options.maxGroupBy ?? MAX_GROUP_BY
 	const maxPeriodDays = options.maxPeriodDays ?? MAX_PERIOD_DAYS
-	const datasetPeriodSchema =
-		maxPeriodDays === MAX_PERIOD_DAYS
-			? periodSchema
-			: buildPeriodSchema(maxPeriodDays)
 	const measures: [string, AnyMeasure][] = Object.entries(dataset.measures)
 	const dimensions: [string, AnyDimension][] = Object.entries(
 		dataset.dimensions
@@ -868,7 +822,7 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 			}),
 			// Nullable as well: LLM tool callers send null for a field they leave out.
 			period: (timeKeys
-				? datasetPeriodSchema.describe(
+				? buildPeriodSchema(maxPeriodDays).describe(
 						`Which days to count, in the organization timezone. Defaults to ${describePeriod(dataset.defaultPeriod)}. A range covers at most ${maxPeriodDays === MAX_PERIOD_DAYS ? 'two years' : `${maxPeriodDays} days`}.`
 					)
 				: z
@@ -939,20 +893,17 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 				}
 			}
 
-			const period = query.period ?? dataset.defaultPeriod
-			if (query.compare && 'all' in period) {
-				context.addIssue({
-					code: 'custom',
-					path: ['compare'],
-					message: 'An all-time period has no previous period to compare with'
-				})
-			}
-			if (query.compareToPrevious && 'all' in period) {
-				context.addIssue({
-					code: 'custom',
-					path: ['compareToPrevious'],
-					message: 'An all-time period has no previous period to compare with'
-				})
+			if ('all' in (query.period ?? dataset.defaultPeriod)) {
+				for (const key of ['compare', 'compareToPrevious'] as const) {
+					if (query[key]) {
+						context.addIssue({
+							code: 'custom',
+							path: [key],
+							message:
+								'An all-time period has no previous period to compare with'
+						})
+					}
+				}
 			}
 
 			const queryFilters = (
@@ -1017,7 +968,7 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 				let distinctCols = 0
 				for (const dimKey of usedDims) {
 					const dim = dataset.dimensions[dimKey]
-					distinctCols += dim?.kind === 'relation' && dim.name ? 2 : 1
+					distinctCols += dim?.kind === 'relation' ? 2 : 1
 				}
 				if (distinctCols > MAX_GROUPING_SET_COLUMNS) {
 					context.addIssue({
@@ -1028,14 +979,6 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 				}
 			}
 		})
-}
-
-/** The input schema branch for one dataset. */
-export function datasetQuerySchema(
-	dataset: AnyDataset,
-	options: QuerySchemaOptions = {}
-): z.ZodType {
-	return datasetQueryBranch(dataset, options)
 }
 
 /** A discriminated union on `dataset`, one branch per dataset. */
@@ -1066,23 +1009,23 @@ const dimensionValue = z.object({
 	label: z.string()
 })
 
+const DIMENSION_KINDS = [
+	'enum',
+	'computed',
+	'relation',
+	'manyToMany',
+	'number',
+	'timePart',
+	'timeBucket'
+] as const satisfies readonly AnyDimension['kind'][]
+
 const fieldsOutput = z.object({
 	groupBy: z.array(
 		z.object({
 			key: z.string(),
 			label: z.string(),
-			kind: z.enum([
-				'enum',
-				'computed',
-				'relation',
-				'manyToMany',
-				'number',
-				'timePart',
-				'timeBucket'
-			]),
-			unit: z
-				.enum(['hour', 'day', 'week', 'month', 'quarter', 'year'])
-				.optional(),
+			kind: z.enum(DIMENSION_KINDS),
+			unit: z.enum(TIME_BUCKET_UNITS).optional(),
 			values: z
 				.array(z.object({ key: z.string(), label: z.string() }))
 				.optional()
@@ -1092,10 +1035,10 @@ const fieldsOutput = z.object({
 		z.object({
 			key: z.string(),
 			label: z.string(),
-			valueType: z.enum(['count', 'number', 'ratio', 'money']),
+			valueType: z.enum(MEASURE_RESULTS),
 			money: z
 				.object({
-					unit: z.enum(['minor', 'major']),
+					unit: z.enum(MONEY_UNITS),
 					currency: z.string().nullable(),
 					minorUnits: z.number().int().min(0).nullable()
 				})

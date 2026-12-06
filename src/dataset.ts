@@ -33,7 +33,8 @@ declare const moneyBrand: unique symbol
 /** Monetary amount in minor units (e.g. cents/øre). Branded so raw minor units are never formatted as major units. */
 export type MinorUnits = number & { readonly [moneyBrand]: 'minor' }
 
-export type MoneyUnit = 'minor' | 'major'
+export const MONEY_UNITS = ['minor', 'major'] as const
+export type MoneyUnit = (typeof MONEY_UNITS)[number]
 export type AggregateFn = Extract<ExprNode, { kind: 'aggregate' }>['fn']
 
 /** Tracks at the type level whether a dataset declares `currencyColumn` without adding a positional generic parameter. */
@@ -79,7 +80,8 @@ export type Marked<Access extends string> = {
  * group. `ratio` results (share, ratio) are a 0-1 `Ratio`, null when the base is zero.
  * `money` results carry a currency unit (`'minor'` or `'major'`) and enforce single-currency safety.
  */
-export type MeasureResult = 'count' | 'number' | 'ratio' | 'money'
+export const MEASURE_RESULTS = ['count', 'number', 'ratio', 'money'] as const
+export type MeasureResult = (typeof MEASURE_RESULTS)[number]
 
 export type AggregateMeasure<
 	R extends 'count' | 'number' | 'money' = 'count' | 'number' | 'money',
