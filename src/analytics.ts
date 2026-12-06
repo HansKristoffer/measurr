@@ -2023,27 +2023,18 @@ export function createAnalytics<
 		metric: string | undefined,
 		bypassCache: boolean
 	): Promise<ShapedResult> => {
-		const {
-			dataset,
-			effectiveDataset,
-			query,
-			tenant,
-			timezone,
-			period,
-			previous,
-			rowScope,
-			effectiveRowScope,
-			rowScopeKey,
-			now
-		} = prepared
+		const { dataset, effectiveDataset, query, tenant, timezone } = prepared
+		const { period, previous, now } = prepared
 		const { dialect } = sourceFor(dataset).source
 		const executionBatch: object = batch ?? {}
-		const runWithSignal = (
-			statement: SelectStatement,
-			sig: AbortSignal | undefined
-		) => execute(dataset, statement, sig, tenant, executionBatch, bypassCache)
+		const runOn =
+			(target: AnyDataset) =>
+			(statement: SelectStatement, sig: AbortSignal | undefined) =>
+				execute(target, statement, sig, tenant, executionBatch, bypassCache)
+		// The query's statements read `effectiveDataset`; label lookups read the dataset itself.
+		const runStatement = runOn(effectiveDataset)
 		const run = (statement: SelectStatement) =>
-			runWithSignal(
+			runStatement(
 				withComment(statement, commentTags, dataset.key, [metric]),
 				signal
 			)
@@ -2057,9 +2048,9 @@ export function createAnalytics<
 						tenant,
 						now,
 						timezone,
-						rowScope,
-						rowScopeKey,
-						runWithSignal,
+						prepared.rowScope,
+						prepared.rowScopeKey,
+						runOn(dataset),
 						signal,
 						batch,
 						dialect,
@@ -2067,391 +2058,43 @@ export function createAnalytics<
 					)
 				: new Map<string, (string | number)[]>()
 		const filters = resolvedFilters(query, resolvedValues)
-		const planContext: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now,
-			resolvedValues,
-			rowScope: effectiveRowScope
-		}
-		const grouped = query.groupBy.length > 0
-		const emptyCurrent = isUnsatisfiable(
-			effectiveDataset,
-			query,
-			planContext,
-			period
-		)
-		const emptyPrevious = previous
-			? isUnsatisfiable(effectiveDataset, query, planContext, previous)
-			: false
-		const range = ({ from, to }: ResolvedPeriod) => ({ from, to, timezone })
-
-		if (query.groupingSets !== null) {
-			const sets = query.groupingSets
-			const hasResolved = query.measures.some(
-				(key) =>
-					(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
-			)
-			const includeTotals = query.totals || hasResolved
-
-			const runGroupingPeriod = async (
-				target: ResolvedPeriod | null,
-				isEmpty: boolean
-			) => {
-				const targetContext: PlanContext = { ...planContext, period: target }
-				const perSetRaw: (readonly Row[])[] = []
-				let rawTotals: Row | undefined
-
-				if (isEmpty) {
-					for (const dims of sets) {
-						perSetRaw.push(dims.length === 0 ? [{}] : [])
-					}
-					rawTotals = includeTotals ? {} : undefined
-				} else {
-					const planned = planExplicitGroupingSets(
-						effectiveDataset,
-						query,
-						targetContext,
-						dialect,
-						includeTotals
-					)
-					if (planned.mode === 'native') {
-						const raw = await run(planned.planned.statement)
-						if (planned.planned.setGids[0] === -1) {
-							const fallback = raw.length > 0 ? raw : [{}]
-							for (let i = 0; i < sets.length; i++) perSetRaw.push(fallback)
-							rawTotals = includeTotals ? (raw[0] ?? {}) : undefined
-						} else {
-							const byGid = new Map<number, Row[]>()
-							for (let i = 0; i < raw.length; i++) {
-								const row = raw[i]
-								if (!row) continue
-								const gid = dialect.decodeNumber(row[GROUPING_MASK_ALIAS])
-								if (gid === null) continue
-								let list = byGid.get(gid)
-								if (!list) {
-									list = []
-									byGid.set(gid, list)
-								}
-								list.push(row)
-							}
-							for (let i = 0; i < sets.length; i++) {
-								const gid = planned.planned.setGids[i] as number
-								const dims = sets[i] as string[]
-								perSetRaw.push(
-									byGid.get(gid) ?? (dims.length === 0 ? [{}] : [])
-								)
-							}
-							rawTotals =
-								planned.planned.totalsGid !== null
-									? (byGid.get(planned.planned.totalsGid)?.[0] ?? {})
-									: undefined
-						}
-					} else {
-						const entries = [...planned.statements.entries()]
-						const results = await Promise.all(
-							entries.map(([, stmt]) => run(stmt))
-						)
-						const byKey = new Map<string, readonly Row[]>()
-						for (let i = 0; i < entries.length; i++) {
-							const key = entries[i]?.[0]
-							if (key !== undefined) byKey.set(key, results[i] ?? [])
-						}
-						for (let i = 0; i < sets.length; i++) {
-							const key = planned.setKeys[i] as string
-							const dims = sets[i] as string[]
-							const found = byKey.get(key) ?? []
-							perSetRaw.push(
-								found.length === 0 && dims.length === 0 ? [{}] : found
-							)
-						}
-						rawTotals =
-							planned.totalsKey !== null
-								? (byKey.get(planned.totalsKey)?.[0] ?? {})
-								: undefined
-					}
-				}
-
-				const totalsOf = rawTotals ?? {}
-				const totals = shapeMeasures(dataset, query.measures, totalsOf, dialect)
-				const resolvedTotalsDone = new Set<string>()
-				let anyTruncated = false
-				const shapedSets: GroupingSetResult<Row, string[]>[] = []
-
-				for (let i = 0; i < sets.length; i++) {
-					const dims = sets[i] as string[]
-					const setQuery = setQueryFor(dataset, query, dims)
-					const rawForSet = perSetRaw[i] ?? []
-					const sortedRaw =
-						dims.length > 0
-							? sortRawRows(dataset, setQuery, [...rawForSet], dialect)
-							: rawForSet
-					const {
-						rows: setRows,
-						kept: setKept,
-						truncated: setTruncated
-					} = shapeRows(dataset, setQuery, sortedRaw, dialect)
-					if (setTruncated) anyTruncated = true
-
-					for (const key of query.measures) {
-						const entry: AnyMeasure | undefined = dataset.measures[key]
-						if (entry?.kind !== 'resolved') continue
-
-						const used = (raw: Row) =>
-							shapeMeasures(dataset, entry.uses, raw, dialect)
-						const resolver = resolvers[dataset.key]?.[key]
-						if (!resolver)
-							throw new Error(`No resolver for ${dataset.key}.${key}`)
-
-						const output = await resolver({
-							rows: setKept.map((raw, index) => ({
-								dimensions: Object.fromEntries(
-									dims.map((group) => [group, setRows[index]?.[group]])
-								),
-								values: used(raw)
-							})),
-							totals: used(totalsOf),
-							groupBy: dims,
-							filters,
-							period: target ? range(target) : { all: true, timezone },
-							tenant,
-							ctx
-						})
-						if (output.rows.length !== setRows.length) {
-							throw new Error(
-								`The resolver for ${dataset.key}.${key} returned ${output.rows.length} values for ${setRows.length} rows`
-							)
-						}
-
-						const value = (raw: number | null | undefined) => {
-							const finite =
-								typeof raw === 'number' && Number.isFinite(raw) ? raw : null
-							return entry.result === 'count' ? (finite ?? 0) : finite
-						}
-						setRows.forEach((row, index) => {
-							row[key] = value(output.rows[index])
-						})
-						if (!resolvedTotalsDone.has(key)) {
-							resolvedTotalsDone.add(key)
-							totals[key] = value(output.totals)
-						}
-					}
-
-					shapedSets.push({ groupBy: [...dims], rows: setRows })
-				}
-
-				const matchIdx = sets.findIndex(
-					(dims) =>
-						dims.length === query.groupBy.length &&
-						query.groupBy.every((d) => dims.includes(d))
-				)
-				const rows = matchIdx >= 0 ? (shapedSets[matchIdx]?.rows ?? []) : []
-
-				return {
-					rows,
-					...(query.totals && { totals }),
-					groupingSets: shapedSets,
-					truncated: anyTruncated,
-					rawPerSet: perSetRaw,
-					rawTotals
-				}
-			}
-
-			const [current, before] = await Promise.all([
-				runGroupingPeriod(period, emptyCurrent),
-				previous && runGroupingPeriod(previous, emptyPrevious)
-			])
-
-			const notes = resultNotes(dataset, query)
-			const allCurrentRaw = current.rawPerSet.flatMap((rows, idx) =>
-				(sets[idx]?.length ?? 0) > 0 ? rows : []
-			)
-			const allPreviousRaw = before
-				? before.rawPerSet.flatMap((rows, idx) =>
-						(sets[idx]?.length ?? 0) > 0 ? rows : []
-					)
-				: null
-			const hasGroupedSet = sets.some((dims) => dims.length > 0)
-			const fields = verifyMoneyAndBuildFields({
-				dataset,
-				query,
-				currencyScope: prepared.currencyScope,
-				minorUnitsOverrides: options.minorUnits,
-				grouped: hasGroupedSet,
-				currentRows: hasGroupedSet
-					? allCurrentRaw
-					: (current.rawPerSet[0] ?? []),
-				previousRows: before
-					? hasGroupedSet
-						? allPreviousRaw
-						: (before.rawPerSet[0] ?? [])
-					: null,
-				currentTotalsRaw: hasGroupedSet ? current.rawTotals : undefined,
-				previousTotalsRaw:
-					before && hasGroupedSet ? before.rawTotals : undefined,
-				currentTotalsShaped: current.totals,
-				previousTotalsShaped: before?.totals,
-				notes
-			})
-
-			return {
-				period: period ? range(period) : { all: true, timezone },
-				rows: current.rows,
-				...(current.totals && { totals: current.totals }),
-				groupingSets: current.groupingSets,
-				...(before &&
-					previous && {
-						previous: {
-							period: range(previous),
-							rows: before.rows,
-							...(before.totals && { totals: before.totals }),
-							groupingSets: before.groupingSets
-						}
-					}),
-				notes,
-				truncated: current.truncated,
-				fields
-			}
-		}
-
-		const plan = queryStatements(
+		const plan = planPrepared(
 			prepared,
 			filters,
-			planContext,
+			planContextOf(prepared, resolvedValues),
 			dialect,
 			metric,
 			commentTags
 		)
 
-		const executeRequest = (req: BatchRequest): Promise<readonly Row[]> =>
-			batch ? batch.submit(req) : run(req.alone())
-
-		const runPlanned = (
-			slot: PlannedSlot | null,
-			skipEmpty: boolean
-		): Promise<readonly Row[]> | null => {
-			if (!slot) return null
-			if (skipEmpty) return Promise.resolve(slot.grouped ? [] : [{}])
-			return executeRequest(
-				slot.toBatchRequest({ execute: runWithSignal, signal })
-			)
-		}
-
-		let currentRows: readonly Row[] = []
-		let previousRows: readonly Row[] = []
-		let totalsRow: Row | undefined
-		let previousTotalsRow: Row | undefined
-
-		if (plan.rowsComparison) {
-			const skipBoth = emptyCurrent && emptyPrevious
-			const [compRows, totalsCurrRes, totalsPrevRes] = await Promise.all([
-				skipBoth
-					? Promise.resolve<readonly Row[]>([])
-					: executeRequest(
-							plan.rowsComparison.toBatchRequest({
-								execute: runWithSignal,
-								signal
-							})
-						),
-				runPlanned(
-					plan.totalsCurrent,
-					plan.combinedComparison ? skipBoth : emptyCurrent
-				),
-				runPlanned(plan.totalsPrevious, emptyPrevious)
-			])
-			const split = splitGroupedComparisonRows(
-				dataset,
-				query,
-				compRows,
-				dialect
-			)
-			currentRows = emptyCurrent ? [] : split.currentRows
-			previousRows = emptyPrevious ? [] : split.previousRows
-			totalsRow = plan.rollupCurrent
-				? rollupRawTotals(dataset, query.measures, currentRows, dialect)
-				: totalsCurrRes?.[0]
-			previousTotalsRow = plan.rollupPrevious
-				? rollupRawTotals(dataset, query.measures, previousRows, dialect)
-				: plan.combinedComparison
-					? totalsRow && previousRow(totalsRow)
-					: totalsPrevRes?.[0]
-		} else {
-			const skipTotalsCurrent = plan.combinedComparison
-				? emptyCurrent && emptyPrevious
-				: emptyCurrent
-			const [
-				rowsCurrentRes,
-				rowsPreviousRes,
-				totalsCurrentRes,
-				totalsPreviousRes
-			] = await Promise.all([
-				runPlanned(plan.rowsCurrent, emptyCurrent),
-				runPlanned(plan.rowsPrevious, emptyPrevious),
-				runPlanned(plan.totalsCurrent, skipTotalsCurrent),
-				runPlanned(plan.totalsPrevious, emptyPrevious)
-			])
-			currentRows = (grouped ? rowsCurrentRes : totalsCurrentRes) ?? []
-			// Adjacent ungrouped comparisons read both periods in one statement; YoY reads two.
-			previousRows = grouped
-				? (rowsPreviousRes ?? [])
-				: plan.combinedComparison
-					? emptyPrevious
-						? [{}]
-						: currentRows.map(previousRow)
-					: (totalsPreviousRes ?? [])
-			if (!grouped && emptyCurrent && plan.combinedComparison) {
-				currentRows = [{}]
-			}
-			totalsRow = grouped
-				? plan.rollupCurrent
-					? rollupRawTotals(dataset, query.measures, currentRows, dialect)
-					: totalsCurrentRes?.[0]
-				: undefined
-			previousTotalsRow = grouped
-				? plan.rollupPrevious
-					? rollupRawTotals(dataset, query.measures, previousRows, dialect)
-					: plan.combinedComparison
-						? totalsRow && previousRow(totalsRow)
-						: totalsPreviousRes?.[0]
-				: undefined
-		}
-
-		const shapePeriod = async (
+		/** Fills each resolved measure into `rows`, shaped from `kept`, and into `totals` if given. */
+		const resolveMeasures = async (
 			target: ResolvedPeriod | null,
-			rawRows: readonly Row[],
-			rawTotals: Row | undefined
+			groupBy: readonly string[],
+			kept: readonly Row[],
+			rows: Row[],
+			rawTotals: Row,
+			totals: Row | undefined
 		) => {
-			const { rows, kept, truncated } = shapeRows(
-				dataset,
-				query,
-				rawRows,
-				dialect
-			)
-			// Without a totals statement, a grouped query's totals stay empty (and unreturned).
-			const totalsOf = rawTotals ?? (grouped ? {} : (rawRows[0] ?? {}))
-			const totals = shapeMeasures(dataset, query.measures, totalsOf, dialect)
-
 			for (const key of query.measures) {
 				const entry: AnyMeasure | undefined = dataset.measures[key]
 				if (entry?.kind !== 'resolved') continue
 
 				const used = (raw: Row) =>
 					shapeMeasures(dataset, entry.uses, raw, dialect)
-				const resolver = resolvers[dataset.key]?.[key]
-				if (!resolver) throw new Error(`No resolver for ${dataset.key}.${key}`)
-
+				// createAnalytics refuses a resolved measure without a resolver.
+				const resolver = resolvers[dataset.key]?.[key] as AnyResolver
 				const output = await resolver({
 					rows: kept.map((raw, index) => ({
 						dimensions: Object.fromEntries(
-							query.groupBy.map((group) => [group, rows[index]?.[group]])
+							groupBy.map((group) => [group, rows[index]?.[group]])
 						),
 						values: used(raw)
 					})),
-					totals: used(totalsOf),
-					groupBy: query.groupBy,
+					totals: used(rawTotals),
+					groupBy,
 					filters,
-					period: target ? range(target) : { all: true, timezone },
+					period: resultPeriod(target, timezone),
 					tenant,
 					ctx
 				})
@@ -2469,9 +2112,194 @@ export function createAnalytics<
 				rows.forEach((row, index) => {
 					row[key] = value(output.rows[index])
 				})
-				totals[key] = value(output.totals)
+				if (totals) totals[key] = value(output.totals)
+			}
+		}
+
+		const notes = resultNotes(dataset, query)
+		const verify = (input: {
+			grouped: boolean
+			currentRows: readonly Row[]
+			previousRows: readonly Row[] | null
+			currentTotalsRaw: Row | undefined
+			previousTotalsRaw: Row | undefined
+			currentTotalsShaped: Row | undefined
+			previousTotalsShaped: Row | undefined
+		}) =>
+			verifyMoneyAndBuildFields({
+				dataset,
+				query,
+				currencyScope: prepared.currencyScope,
+				minorUnitsOverrides: options.minorUnits,
+				notes,
+				...input
+			})
+
+		if (plan.kind === 'groupingSets') {
+			const sets = query.groupingSets ?? []
+			const runPeriod = async ({
+				period: target,
+				plan: planned,
+				empty
+			}: GroupingSetsPeriod) => {
+				const raw = await groupingSetRows(planned, sets, empty, run, dialect)
+				const rawTotals = raw.totals ?? {}
+				const totals = shapeMeasures(
+					dataset,
+					query.measures,
+					rawTotals,
+					dialect
+				)
+				let truncated = false
+				const groupingSets: GroupingSetResult<Row, string[]>[] = []
+				for (const [index, dims] of sets.entries()) {
+					const setQuery = setQueryFor(dataset, query, dims)
+					const rawRows = raw.perSet[index] ?? []
+					const sorted =
+						dims.length > 0
+							? sortRawRows(dataset, setQuery, [...rawRows], dialect)
+							: rawRows
+					const shaped = shapeRows(dataset, setQuery, sorted, dialect)
+					if (shaped.truncated) truncated = true
+					// Every set's resolver call answers the totals; the first answer is kept.
+					await resolveMeasures(
+						target,
+						dims,
+						shaped.kept,
+						shaped.rows,
+						rawTotals,
+						index === 0 ? totals : undefined
+					)
+					groupingSets.push({ groupBy: [...dims], rows: shaped.rows })
+				}
+
+				const asked = groupingSets.find(
+					({ groupBy }) =>
+						groupBy.length === query.groupBy.length &&
+						query.groupBy.every((key) => groupBy.includes(key))
+				)
+				return {
+					rows: asked?.rows ?? [],
+					...(query.totals && { totals }),
+					groupingSets,
+					truncated,
+					raw
+				}
 			}
 
+			const [current, before] = await Promise.all([
+				runPeriod(plan.current),
+				plan.previous && runPeriod(plan.previous)
+			])
+
+			// Money is checked over the grouped sets' rows, or the one grand-total row.
+			const hasGroupedSet = sets.some((dims) => dims.length > 0)
+			const rawRowsOf = ({ raw }: typeof current) =>
+				hasGroupedSet
+					? raw.perSet.flatMap((rows, index) =>
+							(sets[index]?.length ?? 0) > 0 ? rows : []
+						)
+					: (raw.perSet[0] ?? [])
+			const fields = verify({
+				grouped: hasGroupedSet,
+				currentRows: rawRowsOf(current),
+				previousRows: before ? rawRowsOf(before) : null,
+				currentTotalsRaw: hasGroupedSet ? current.raw.totals : undefined,
+				previousTotalsRaw:
+					before && hasGroupedSet ? before.raw.totals : undefined,
+				currentTotalsShaped: current.totals,
+				previousTotalsShaped: before?.totals
+			})
+
+			return {
+				period: resultPeriod(period, timezone),
+				rows: current.rows,
+				...(current.totals && { totals: current.totals }),
+				groupingSets: current.groupingSets,
+				...(before &&
+					previous && {
+						previous: {
+							period: resultPeriod(previous, timezone),
+							rows: before.rows,
+							...(before.totals && { totals: before.totals }),
+							groupingSets: before.groupingSets
+						}
+					}),
+				notes,
+				truncated: current.truncated,
+				fields
+			}
+		}
+
+		const { statements: slots, skip, empty } = plan
+		const runSlot = (name: SlotName): Promise<readonly Row[]> | null => {
+			const slot = slots[name]
+			if (!slot) return null
+			if (skip[name]) return Promise.resolve(slot.grouped ? [] : [{}])
+			const request = slot.toBatchRequest({ execute: runStatement, signal })
+			return batch ? batch.submit(request) : run(request.alone())
+		}
+		const [
+			comparisonRows,
+			rowsCurrentRes,
+			rowsPreviousRes,
+			totalsCurrentRes,
+			totalsPreviousRes
+		] = await Promise.all(SLOT_NAMES.map(runSlot))
+
+		const grouped = query.groupBy.length > 0
+		let currentRows: readonly Row[]
+		let previousRows: readonly Row[]
+		let totalsRow: Row | undefined
+		let previousTotalsRow: Row | undefined
+		if (grouped) {
+			if (comparisonRows) {
+				const split = splitGroupedComparisonRows(
+					dataset,
+					query,
+					comparisonRows,
+					dialect
+				)
+				currentRows = empty.current ? [] : split.currentRows
+				previousRows = empty.previous ? [] : split.previousRows
+			} else {
+				currentRows = rowsCurrentRes ?? []
+				previousRows = rowsPreviousRes ?? []
+			}
+			totalsRow = slots.rollupCurrent
+				? rollupRawTotals(dataset, query.measures, currentRows, dialect)
+				: totalsCurrentRes?.[0]
+			previousTotalsRow = slots.rollupPrevious
+				? rollupRawTotals(dataset, query.measures, previousRows, dialect)
+				: slots.combinedComparison
+					? totalsRow && previousRow(totalsRow)
+					: totalsPreviousRes?.[0]
+		} else {
+			// Adjacent ungrouped comparisons read both periods in one statement; YoY reads two.
+			const read = totalsCurrentRes ?? []
+			currentRows = empty.current && slots.combinedComparison ? [{}] : read
+			previousRows = slots.combinedComparison
+				? empty.previous
+					? [{}]
+					: read.map(previousRow)
+				: (totalsPreviousRes ?? [])
+		}
+
+		const shapePeriod = async (
+			target: ResolvedPeriod | null,
+			rawRows: readonly Row[],
+			rawTotals: Row | undefined
+		) => {
+			const { rows, kept, truncated } = shapeRows(
+				dataset,
+				query,
+				rawRows,
+				dialect
+			)
+			// Without a totals statement, a grouped query's totals stay empty (and unreturned).
+			const totalsOf = rawTotals ?? (grouped ? {} : (rawRows[0] ?? {}))
+			const totals = shapeMeasures(dataset, query.measures, totalsOf, dialect)
+			await resolveMeasures(target, query.groupBy, kept, rows, totalsOf, totals)
 			return { rows, ...(query.totals && { totals }), truncated }
 		}
 
@@ -2480,31 +2308,25 @@ export function createAnalytics<
 			previous &&
 				shapePeriod(previous, previousRows, previousTotalsRow).then(
 					({ rows, totals }) => ({
-						period: range(previous),
+						period: resultPeriod(previous, timezone),
 						rows,
 						...(totals && { totals })
 					})
 				)
 		])
 
-		const notes = resultNotes(dataset, query)
-		const fields = verifyMoneyAndBuildFields({
-			dataset,
-			query,
-			currencyScope: prepared.currencyScope,
-			minorUnitsOverrides: options.minorUnits,
+		const fields = verify({
 			grouped,
 			currentRows,
 			previousRows: previous ? previousRows : null,
 			currentTotalsRaw: grouped ? totalsRow : undefined,
 			previousTotalsRaw: grouped && previous ? previousTotalsRow : undefined,
 			currentTotalsShaped: current.totals,
-			previousTotalsShaped: before?.totals,
-			notes
+			previousTotalsShaped: before?.totals
 		})
 
 		return {
-			period: period ? range(period) : { all: true, timezone },
+			period: resultPeriod(period, timezone),
 			rows: current.rows,
 			...(current.totals && { totals: current.totals }),
 			...(before && { previous: before }),
@@ -2678,6 +2500,24 @@ export function createAnalytics<
 		}
 	}
 
+	/** The plan of a prepared query without running it: no lookups, resolvers or hooks. */
+	const planToExplain = (prepared: Prepared, metric?: string) =>
+		planPrepared(
+			prepared,
+			prepared.query.filters,
+			planContextOf(prepared),
+			sourceFor(prepared.dataset).source.dialect,
+			metric,
+			commentTags
+		)
+
+	/**
+	 * A planned statement as its source runs it. Statements read `effectiveDataset` (a rollup's,
+	 * when routed to one), so its time fields are the ones whose partitions bound them.
+	 */
+	const compileStatement = (prepared: Prepared, statement: SelectStatement) =>
+		compileFor(prepared.effectiveDataset, statement)
+
 	const explain = async (
 		input: unknown,
 		ctx: Ctx,
@@ -2689,76 +2529,18 @@ export function createAnalytics<
 			undefined,
 			explainOptions?.useRollups ?? true
 		)
-		const {
-			dataset,
-			effectiveDataset,
-			query,
-			tenant,
-			timezone,
-			period,
-			previous,
-			effectiveRowScope,
-			now
-		} = prepared
-		const { dialect } = sourceFor(dataset).source
-		const planContext: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now,
-			resolvedValues: new Map(),
-			rowScope: effectiveRowScope
-		}
-		if (query.groupingSets !== null) {
-			const hasResolved = query.measures.some(
-				(key) =>
-					(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
-			)
-			const includeTotals = query.totals || hasResolved
-			const statements: SelectStatement[] = []
-			const pushFor = (target: ResolvedPeriod | null) => {
-				const planned = planExplicitGroupingSets(
-					effectiveDataset,
-					query,
-					{ ...planContext, period: target },
-					dialect,
-					includeTotals
-				)
-				if (planned.mode === 'native') {
-					statements.push(planned.planned.statement)
-				} else {
-					statements.push(...planned.statements.values())
-				}
-			}
-			pushFor(period)
-			if (previous) pushFor(previous)
-			return statements.map((statement) =>
-				compileFor(
-					effectiveDataset,
-					withComment(statement, commentTags, dataset.key, [])
-				)
-			)
-		}
-		const plan = queryStatements(
-			prepared,
-			query.filters,
-			planContext,
-			dialect,
-			undefined,
-			commentTags
-		)
-		const slots = [
-			plan.rowsComparison,
-			plan.rowsCurrent,
-			plan.rowsPrevious,
-			plan.totalsCurrent,
-			plan.totalsPrevious
-		].filter((slot): slot is PlannedSlot => slot !== null)
-
-		return slots.map((slot) =>
-			compileFor(
-				dataset,
-				withComment(slot.alone(), commentTags, dataset.key, [])
+		const plan = planToExplain(prepared)
+		// The statements the query runs on its own, even those it skips as provably empty.
+		const statements =
+			plan.kind === 'groupingSets'
+				? [plan.current, plan.previous].flatMap((planned) =>
+						planned ? groupingSetStatements(planned.plan) : []
+					)
+				: SLOT_NAMES.flatMap((name) => plan.statements[name]?.alone() ?? [])
+		return statements.map((statement) =>
+			compileStatement(
+				prepared,
+				withComment(statement, commentTags, prepared.dataset.key, [])
 			)
 		)
 	}
@@ -2776,116 +2558,39 @@ export function createAnalytics<
 		const captured: ExplainedStatement[] = []
 		const submissions: Promise<readonly Row[]>[] = []
 
-		for (let i = 0; i < preparedList.length; i++) {
-			const prepared = preparedList[i]
-			if (!prepared) continue
-			const metric = explainOptions?.metrics?.[i]
-			const {
-				dataset,
-				effectiveDataset,
-				query,
-				tenant,
-				timezone,
-				period,
-				previous,
-				effectiveRowScope,
-				rollupKey,
-				now
-			} = prepared
-			const { name: sourceName, source } = sourceFor(dataset)
-			const { dialect } = source
-			const planContext: PlanContext = {
-				tenant,
-				timezone,
-				period,
-				now,
-				resolvedValues: new Map(),
-				rowScope: effectiveRowScope
-			}
-			const emptyCurrent = isUnsatisfiable(
-				effectiveDataset,
-				query,
-				planContext,
-				period
-			)
-			const emptyPrevious = previous
-				? isUnsatisfiable(effectiveDataset, query, planContext, previous)
-				: false
-			const recordExecute = (
-				statement: SelectStatement,
-				_sig: AbortSignal | undefined
-			): Promise<readonly Row[]> => {
+		for (const [index, prepared] of preparedList.entries()) {
+			const metric = explainOptions?.metrics?.[index]
+			const { dataset, rollupKey } = prepared
+			const source = sourceFor(dataset).name
+			const record = (statement: SelectStatement): Promise<readonly Row[]> => {
 				captured.push({
-					...compileFor(effectiveDataset, statement),
-					source: sourceName,
+					...compileStatement(prepared, statement),
+					source,
 					dataset: dataset.key,
 					...(rollupKey !== null && { rollup: rollupKey })
 				})
 				return Promise.resolve([])
 			}
-			if (query.groupingSets !== null) {
-				const hasResolved = query.measures.some(
-					(key) =>
-						(dataset.measures[key] as AnyMeasure | undefined)?.kind ===
-						'resolved'
-				)
-				const includeTotals = query.totals || hasResolved
-				const recordFor = (target: ResolvedPeriod | null, skip: boolean) => {
-					if (skip) return
-					const planned = planExplicitGroupingSets(
-						effectiveDataset,
-						query,
-						{ ...planContext, period: target },
-						dialect,
-						includeTotals
-					)
-					const stmts =
-						planned.mode === 'native'
-							? [planned.planned.statement]
-							: [...planned.statements.values()]
-					for (const stmt of stmts) {
-						void recordExecute(
-							withComment(stmt, commentTags, dataset.key, [metric]),
-							undefined
+			const plan = planToExplain(prepared, metric)
+			if (plan.kind === 'groupingSets') {
+				for (const planned of [plan.current, plan.previous]) {
+					if (!planned || planned.empty) continue
+					for (const statement of groupingSetStatements(planned.plan)) {
+						void record(
+							withComment(statement, commentTags, dataset.key, [metric])
 						)
 					}
 				}
-				recordFor(period, emptyCurrent)
-				if (previous) recordFor(previous, emptyPrevious)
 				continue
 			}
-			const plan = queryStatements(
-				prepared,
-				query.filters,
-				planContext,
-				dialect,
-				metric,
-				commentTags
-			)
-			const enqueue = (slot: PlannedSlot | null, skip: boolean) => {
-				if (!slot || skip) return
+			for (const name of SLOT_NAMES) {
+				const slot = plan.statements[name]
+				if (!slot || plan.skip[name]) continue
 				submissions.push(
 					planner.submit(
-						slot.toBatchRequest({ execute: recordExecute, signal: undefined })
+						slot.toBatchRequest({ execute: record, signal: undefined })
 					)
 				)
-			}
-			if (plan.rowsComparison) {
-				const skipBoth = emptyCurrent && emptyPrevious
-				enqueue(plan.rowsComparison, skipBoth)
-				enqueue(
-					plan.totalsCurrent,
-					plan.combinedComparison ? skipBoth : emptyCurrent
-				)
-				enqueue(plan.totalsPrevious, emptyPrevious)
-			} else {
-				const skipTotalsCurrent = plan.combinedComparison
-					? emptyCurrent && emptyPrevious
-					: emptyCurrent
-				enqueue(plan.rowsCurrent, emptyCurrent)
-				enqueue(plan.rowsPrevious, emptyPrevious)
-				enqueue(plan.totalsCurrent, skipTotalsCurrent)
-				enqueue(plan.totalsPrevious, emptyPrevious)
 			}
 		}
 
@@ -3844,17 +3549,24 @@ type ExplicitGroupingSetsPlan =
 			totalsKey: string | null
 	  }
 
+/** Each grouping set's statement (or one statement for all), for a query with `groupingSets`. */
 function planExplicitGroupingSets(
-	dataset: AnyDataset,
-	query: NormalizedQuery,
+	prepared: Prepared,
 	context: PlanContext,
-	dialect: Dialect,
-	includeTotals: boolean
+	dialect: Dialect
 ): ExplicitGroupingSetsPlan {
+	const { dataset, effectiveDataset, query } = prepared
+	// A resolver is handed the totals, so a resolved measure needs them.
+	const includeTotals =
+		query.totals ||
+		query.measures.some(
+			(key) =>
+				(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
+		)
 	if (dialect.capabilities?.groupingSets) {
 		return {
 			mode: 'native',
-			planned: planGroupingSets(dataset, query, context, includeTotals)
+			planned: planGroupingSets(effectiveDataset, query, context, includeTotals)
 		}
 	}
 	const sets = query.groupingSets ?? []
@@ -3862,10 +3574,10 @@ function planExplicitGroupingSets(
 	const register = (dims: readonly string[]): string => {
 		const key = dims.join('\u0000')
 		if (!statements.has(key)) {
-			const setQuery = setQueryFor(dataset, query, dims)
+			const setQuery = setQueryFor(effectiveDataset, query, dims)
 			statements.set(
 				key,
-				planQuery(dataset, setQuery, context, dims.length > 0)
+				planQuery(effectiveDataset, setQuery, context, dims.length > 0)
 			)
 		}
 		return key
@@ -3873,6 +3585,192 @@ function planExplicitGroupingSets(
 	const setKeys = sets.map(register)
 	const totalsKey = includeTotals ? register([]) : null
 	return { mode: 'fallback', statements, setKeys, totalsKey }
+}
+
+function groupingSetStatements(
+	plan: ExplicitGroupingSetsPlan
+): SelectStatement[] {
+	return plan.mode === 'native'
+		? [plan.planned.statement]
+		: [...plan.statements.values()]
+}
+
+/**
+ * Each set's raw rows and the raw totals (when planned) from running `plan`, or from no rows
+ * at all when its period is `empty`. The grand-total set has a row even over no rows, as an
+ * ungrouped query does.
+ */
+async function groupingSetRows(
+	plan: ExplicitGroupingSetsPlan,
+	sets: readonly (readonly string[])[],
+	empty: boolean,
+	run: (statement: SelectStatement) => Promise<readonly Row[]>,
+	dialect: Dialect
+): Promise<{ perSet: (readonly Row[])[]; totals: Row | undefined }> {
+	const found = new Map<string | number, readonly Row[]>()
+	if (empty) {
+		// Nothing to read.
+	} else if (plan.mode === 'native') {
+		const { statement, setGids } = plan.planned
+		// When every set is `[]`, the statement is ungrouped and has no mask: all is gid -1.
+		const ungrouped = setGids[0] === -1
+		const byGid = new Map<number, Row[]>()
+		for (const row of await run(statement)) {
+			const gid = ungrouped
+				? -1
+				: dialect.decodeNumber(row[GROUPING_MASK_ALIAS])
+			if (gid === null) continue
+			const list = byGid.get(gid)
+			if (list) list.push(row)
+			else byGid.set(gid, [row])
+		}
+		for (const [gid, rows] of byGid) found.set(gid, rows)
+	} else {
+		const entries = [...plan.statements]
+		const results = await Promise.all(entries.map(([, stmt]) => run(stmt)))
+		for (const [index, [key]] of entries.entries()) {
+			found.set(key, results[index] ?? [])
+		}
+	}
+
+	const setKeys: readonly (string | number)[] =
+		plan.mode === 'native' ? plan.planned.setGids : plan.setKeys
+	const totalsKey =
+		plan.mode === 'native' ? plan.planned.totalsGid : plan.totalsKey
+	return {
+		perSet: sets.map((dims, index) => {
+			const rows = found.get(setKeys[index] as string | number) ?? []
+			return rows.length === 0 && dims.length === 0 ? [{}] : rows
+		}),
+		totals: totalsKey === null ? undefined : (found.get(totalsKey)?.[0] ?? {})
+	}
+}
+
+type GroupingSetsPeriod = {
+	period: ResolvedPeriod | null
+	plan: ExplicitGroupingSetsPlan
+	/** True when the period provably matches no rows, so nothing need run. */
+	empty: boolean
+}
+
+type SlotName =
+	| 'rowsComparison'
+	| 'rowsCurrent'
+	| 'rowsPrevious'
+	| 'totalsCurrent'
+	| 'totalsPrevious'
+const SLOT_NAMES: readonly SlotName[] = [
+	'rowsComparison',
+	'rowsCurrent',
+	'rowsPrevious',
+	'totalsCurrent',
+	'totalsPrevious'
+]
+
+/** What a prepared query runs, planned once for running it, explaining it and batching it. */
+type QueryPlan =
+	| {
+			kind: 'groupingSets'
+			current: GroupingSetsPeriod
+			previous: GroupingSetsPeriod | null
+	  }
+	| {
+			kind: 'slots'
+			statements: PlannedStatements
+			/** The slots that need not run, as their periods provably match no rows. */
+			skip: Record<SlotName, boolean>
+			empty: { current: boolean; previous: boolean }
+	  }
+
+function planPrepared(
+	prepared: Prepared,
+	filters: readonly NormalizedFilter[],
+	context: PlanContext,
+	dialect: Dialect,
+	metric: string | undefined,
+	commentTags: boolean
+): QueryPlan {
+	const { effectiveDataset, query, period, previous } = prepared
+	const emptyIn = (target: ResolvedPeriod | null) =>
+		isUnsatisfiable(effectiveDataset, query, context, target)
+	const empty = {
+		current: emptyIn(period),
+		previous: previous ? emptyIn(previous) : false
+	}
+
+	if (query.groupingSets !== null) {
+		const plan = (target: ResolvedPeriod | null, isEmpty: boolean) => ({
+			period: target,
+			plan: planExplicitGroupingSets(
+				prepared,
+				{ ...context, period: target },
+				dialect
+			),
+			empty: isEmpty
+		})
+		return {
+			kind: 'groupingSets',
+			current: plan(period, empty.current),
+			previous: previous && plan(previous, empty.previous)
+		}
+	}
+
+	const statements = queryStatements(
+		prepared,
+		filters,
+		context,
+		dialect,
+		metric,
+		commentTags
+	)
+	// A slot reading both periods (a comparison) is skipped only when both are empty.
+	const both = empty.current && empty.previous
+	return {
+		kind: 'slots',
+		statements,
+		skip: {
+			rowsComparison: both,
+			rowsCurrent: empty.current,
+			rowsPrevious: empty.previous,
+			totalsCurrent: statements.combinedComparison ? both : empty.current,
+			totalsPrevious: empty.previous
+		},
+		empty
+	}
+}
+
+/** The plan context of a prepared query, scoped as its statements read `effectiveDataset`. */
+function planContextOf(
+	prepared: Prepared,
+	resolvedValues: PlanContext['resolvedValues'] = new Map()
+): PlanContext {
+	const { tenant, timezone, period, now, effectiveRowScope } = prepared
+	return {
+		tenant,
+		timezone,
+		period,
+		now,
+		resolvedValues,
+		rowScope: effectiveRowScope
+	}
+}
+
+/** A period as a result reports it. */
+function resultPeriod(
+	period: ResolvedPeriod,
+	timezone: string
+): Extract<ResultPeriod, { from: IsoDate }>
+function resultPeriod(
+	period: ResolvedPeriod | null,
+	timezone: string
+): ResultPeriod
+function resultPeriod(
+	period: ResolvedPeriod | null,
+	timezone: string
+): ResultPeriod {
+	return period
+		? { from: period.from, to: period.to, timezone }
+		: { all: true, timezone }
 }
 
 /**
