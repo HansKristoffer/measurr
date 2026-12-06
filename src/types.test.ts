@@ -2613,7 +2613,7 @@ describe('developer experience', () => {
 				}
 			})
 
-			// Rejects countDistinct in rollup measures
+			// countDistinct maps to the rollup column holding its key, nothing else
 			defineRollup(ds, {
 				key: 'bad_distinct',
 				from: ru,
@@ -2627,8 +2627,8 @@ describe('developer experience', () => {
 				preScoped: true,
 				dimensions: {},
 				measures: {
-					// @ts-expect-error countDistinct cannot be mapped on a rollup
-					distinct: ru.col('cnt')
+					// @ts-expect-error countDistinct maps to its key column, not { sum, count }
+					distinct: { sum: ru.col('amtSum'), count: ru.col('cnt') }
 				}
 			})
 

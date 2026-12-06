@@ -1168,14 +1168,63 @@ for (const engine of ENGINES) {
 					SLOW
 				)
 				test(
+					`${dataset}: per-day measures`,
+					async () => {
+						const [onEngine] = pair('Pacific/Honolulu')
+						const { totals } = await onEngine.query(
+							{
+								dataset,
+								measures: ['spraysPerDay', 'spraysPerUnitPerDay', 'sprays'],
+								period
+							},
+							tenantA
+						)
+						const sprays = ofA.reduce((sum, row) => sum + row.sprays, 0)
+						expect(rounded(totals)).toEqual(
+							rounded({
+								spraysPerDay: sprays / 7,
+								spraysPerUnitPerDay: sprays / 2 / 7,
+								sprays
+							})
+						)
+						for (const query of grid([
+							{
+								dataset,
+								measures: ['spraysPerDay', 'spraysPerEmployeePerDay'],
+								groupBy: ['week'],
+								// From a Wednesday: the first week has five days.
+								period: { from: '2026-09-02', to: '2026-09-27' },
+								compareToPrevious: true
+							},
+							{
+								dataset,
+								measures: ['spraysPerUnitPerDay'],
+								groupBy: ['unit'],
+								period: { from: '2026-09-01', to: '2026-09-30' },
+								sort: { by: 'spraysPerUnitPerDay', direction: 'asc' }
+							},
+							{
+								dataset,
+								measures: ['spraysPerDay', 'sprays'],
+								groupBy: ['month', 'unit'],
+								groupingSets: hierarchySets(['month', 'unit']),
+								period: { from: '2026-08-25', to: '2026-09-20' },
+								compare: 'previousYear'
+							}
+						])) {
+							await same(query, 'Pacific/Auckland')
+						}
+					},
+					SLOW
+				)
+				test(
 					`${dataset}: the contract kit, Auckland against Honolulu`,
 					async () => {
 						await assertDatasetContract({
 							dataset: dataset === 'usageDaily' ? usageDaily : usageDates,
 							source,
 							tenant: 'A',
-							now: () => NOW,
-							period: { from: '2026-08-25', to: '2026-10-06' }
+							now: () => NOW
 						})
 					},
 					SLOW

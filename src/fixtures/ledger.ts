@@ -77,7 +77,8 @@ export const baseLedger = defineDataset({
 		paidShare: measure.share({
 			label: 'Paid share',
 			numerator: eq(entry.col('status'), 'paid')
-		})
+		}),
+		revenuePerDay: measure.perDay('revenue', { label: 'Revenue per day' })
 	},
 	dimensions: (d) => ({
 		status: d.enum(entry.col('status'), {

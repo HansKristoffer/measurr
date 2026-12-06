@@ -236,12 +236,36 @@ export type ResolvedMeasure<
 	readonly uses: readonly U[]
 }
 
+/**
+ * `of / per / days`: a rate per day, where `days` is the calendar length of the period, or of a
+ * row's time bucket inside the period. The database reads `of` and `per`; the division happens
+ * after the query, so shared statements, comparisons, grouping sets and rollups keep working.
+ * A money `of` makes it money too, with the same currency checks.
+ */
+export type PerDayMeasure<
+	Of extends string = string,
+	Per extends string | undefined = string | undefined,
+	R extends 'number' | 'money' = 'number' | 'money',
+	U extends MoneyUnit | undefined = MoneyUnit | undefined
+> = {
+	readonly kind: 'perDay'
+	readonly result: R
+	readonly moneyUnit: U
+	readonly label: string
+	readonly description: string | undefined
+	/** A per-day measure also needs the access of `of` and `per`. */
+	readonly access: string | undefined
+	readonly of: Of
+	readonly per: Per
+}
+
 export type AnyMeasure =
 	| AggregateMeasure
 	| ShareMeasure
 	| RatioMeasure
 	| FormulaMeasure
 	| ResolvedMeasure
+	| PerDayMeasure
 
 /** The TypeScript type of a measure's value in a result row. */
 export type MeasureValue<M> = M extends { result: 'count' }
@@ -382,7 +406,10 @@ function formulaRef(input: string | number): FormulaTerm<string> {
  * `ratio`, `formula` and `resolved` scoped to measure keys `Base`: `string` on `measure`, the
  * dataset's SQL measure keys in `derivedMeasures`.
  */
-export type DerivedMeasureHelpers<Base extends string> = {
+export type DerivedMeasureHelpers<
+	Base extends string,
+	PerBase extends Base = Base
+> = {
 	/**
 	 * One measure of this dataset over another, computed after aggregation. Both keys must be
 	 * measures of the same dataset; `defineDataset` checks them.
@@ -419,8 +446,26 @@ export type DerivedMeasureHelpers<Base extends string> = {
 		): FormulaMeasure<'ratio', Refs, undefined> & Marked<NoInfer<Access>>
 	}
 	/**
+	 * `of` per day, or per `per` per day (sprays per unit per day): `of / per / days`, where
+	 * `days` is the calendar length of the period, or, in a row grouped by a time bucket of the
+	 * query's time field, the days of that bucket inside the period (the finest bucket, when
+	 * there are several). Filters do not shrink `days`: a weekday filter still divides by every
+	 * day. A period ending today counts today as a whole day. All time gives null, as does a
+	 * zero `per`. `per` is an aggregate (`count`, `countDistinct`, `sum`) or a formula; a money `of`
+	 * makes the measure money. Sorting by it is refused when the rows are grouped by weeks,
+	 * months, quarters or years of the query's time field, whose lengths differ.
+	 */
+	perDay<
+		const Of extends Base,
+		const Per extends PerBase | undefined = undefined,
+		Access extends string = never
+	>(
+		of: Of,
+		options: Described<Access> & { per?: Per }
+	): PerDayMeasure<Of, Per, 'number', undefined> & Marked<NoInfer<Access>>
+	/**
 	 * A value the app computes after the query runs, for numbers one statement cannot give:
-	 * another database, a forecast, a per-day average. `uses` names the measures of this
+	 * another database, a forecast. `uses` names the measures of this
 	 * dataset the resolver reads from each row; they are fetched even when the query does not
 	 * ask for them. The code goes in `createAnalytics({ resolvers })`. Queries cannot sort by
 	 * it, since the database limits the rows before the value exists.
@@ -454,6 +499,16 @@ export type DerivedMeasureHelpers<Base extends string> = {
 }
 
 const derivedMeasureHelpers: DerivedMeasureHelpers<string> = {
+	perDay: (of, options) => ({
+		kind: 'perDay',
+		result: 'number',
+		moneyUnit: undefined,
+		label: options.label,
+		description: options.description,
+		access: options.access,
+		of,
+		per: options.per as never
+	}),
 	ratio: (numerator, denominator, options) => ({
 		kind: 'ratio',
 		result: 'ratio',
@@ -1393,21 +1448,63 @@ export type SqlMeasureKey<M> = {
 }[keyof M & string]
 
 /**
- * Ratio and formula measures may only name other SQL measures of the same dataset, and
- * resolved measures may only use SQL measures.
+ * SQL measures another measure may build on: not a per-day measure, whose division by days
+ * happens after the query.
+ */
+export type ComposableMeasureKey<M> = {
+	[Key in keyof M & string]: M[Key] extends { kind: 'resolved' | 'perDay' }
+		? never
+		: Key
+}[keyof M & string]
+
+/** Measures a per-day measure may divide by: aggregates and formulas, not a ratio or share. */
+type PerMeasureKey<M> = {
+	[Key in keyof M & string]: M[Key] extends { kind: 'aggregate' | 'formula' }
+		? Key
+		: never
+}[keyof M & string]
+
+/**
+ * Ratio, formula and per-day measures may only name other SQL measures of the same dataset
+ * (not per-day ones), and resolved measures may only use those.
  */
 type CheckMeasures<M> = {
 	[Key in keyof M]: M[Key] extends { kind: 'ratio' }
 		? {
-				numerator: Exclude<SqlMeasureKey<M>, Key>
-				denominator: Exclude<SqlMeasureKey<M>, Key>
+				numerator: Exclude<ComposableMeasureKey<M>, Key>
+				denominator: Exclude<ComposableMeasureKey<M>, Key>
 			}
 		: M[Key] extends { kind: 'formula' }
-			? { refs: readonly Exclude<SqlMeasureKey<M>, Key>[] }
+			? { refs: readonly Exclude<ComposableMeasureKey<M>, Key>[] }
 			: M[Key] extends { kind: 'resolved' }
-				? { uses: readonly SqlMeasureKey<M>[] }
-				: unknown
+				? { uses: readonly ComposableMeasureKey<M>[] }
+				: M[Key] extends { kind: 'perDay' }
+					? {
+							of: Exclude<ComposableMeasureKey<M>, Key>
+							per: Exclude<PerMeasureKey<M>, Key> | undefined
+						}
+					: unknown
 }
+
+/** A per-day measure of a money measure is money in the same unit. */
+type WithPerDayResults<M extends Record<string, AnyMeasure>> = [
+	Extract<M[keyof M], { readonly kind: 'perDay' }>
+] extends [never]
+	? M
+	: Extract<
+			{
+				[Key in keyof M]: M[Key] extends PerDayMeasure<infer Of, infer Per> &
+					Marked<infer Access>
+					? M[Of] extends {
+							readonly result: 'money'
+							readonly moneyUnit: infer U extends MoneyUnit
+						}
+						? PerDayMeasure<Of, Per, 'money', U> & Marked<Access>
+						: M[Key]
+					: M[Key]
+			},
+			Record<string, AnyMeasure>
+		>
 
 /** Time dimensions may only name declared time fields, and no hours of a day-grain one. */
 type CheckDimensions<Dm, T extends string, Day extends string = never> = {
@@ -1509,7 +1606,12 @@ type DatasetDefinitionBase<
 	 * giving IDE completion while typing. Merged into `dataset.measures`.
 	 */
 	derivedMeasures?:
-		| ((helpers: DerivedMeasureHelpers<SqlMeasureKey<NoInfer<M>>>) => DM)
+		| ((
+				helpers: DerivedMeasureHelpers<
+					ComposableMeasureKey<NoInfer<M>>,
+					Extract<PerMeasureKey<NoInfer<M>>, ComposableMeasureKey<NoInfer<M>>>
+				>
+		  ) => DM)
 		| undefined
 	dimensions:
 		| (Dm & CheckDimensions<Dm, NoInfer<T>, NoInfer<Day>>)
@@ -1607,7 +1709,14 @@ export function defineDataset<
 	const TenantCol extends Expr<SqlType> | null = Expr<SqlType> | null
 >(
 	definition: TimelessDatasetDefinition<K, M, Dm, S, DM, Cur, RC, TenantCol>
-): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, never, TimelessPeriod, S> &
+): Dataset<
+	K,
+	WithPerDayResults<MergeMeasures<M, NoInfer<DM>>>,
+	Dm,
+	never,
+	TimelessPeriod,
+	S
+> &
 	CurrencyMarker<[Exclude<Cur, undefined>] extends [never] ? false : true> &
 	RowsMarker<RC> &
 	TenantMarker<[TenantCol] extends [null] ? false : true>
@@ -1625,7 +1734,7 @@ export function defineDataset<
 	const TR extends Record<string, TimeFieldInput> = Record<T, TimeFieldInput>
 >(
 	definition: DatasetDefinition<K, M, Dm, T, P, S, DM, Cur, RC, TenantCol, TR>
-): Dataset<K, MergeMeasures<M, NoInfer<DM>>, Dm, T, P, S> &
+): Dataset<K, WithPerDayResults<MergeMeasures<M, NoInfer<DM>>>, Dm, T, P, S> &
 	CurrencyMarker<[Exclude<Cur, undefined>] extends [never] ? false : true> &
 	RowsMarker<RC> &
 	TenantMarker<[TenantCol] extends [null] ? false : true>
@@ -1755,9 +1864,21 @@ export function defineDataset(
 			}
 		}
 	}
-	const measures = derived
+	const merged: Record<string, AnyMeasure> = derived
 		? { ...definition.measures, ...derived }
 		: definition.measures
+	// A per-day measure of money is money: its values and its currency checks follow `of`.
+	const measures = Object.fromEntries(
+		Object.entries(merged).map(([key, entry]) => {
+			const of = entry.kind === 'perDay' ? merged[entry.of] : undefined
+			return [
+				key,
+				entry.kind === 'perDay' && of?.result === 'money'
+					? { ...entry, result: 'money' as const, moneyUnit: of.moneyUnit }
+					: entry
+			]
+		})
+	)
 	const dimensions =
 		typeof definition.dimensions === 'function'
 			? definition.dimensions(dimension as DimensionHelpers<string>)
@@ -1906,6 +2027,32 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 	for (const [key, entry] of Object.entries(measures)) {
 		if (entry.kind === 'ratio' || entry.kind === 'formula')
 			checkDerivedRefs(measures, key, [], fail)
+		if (entry.kind === 'perDay') {
+			const of = measures[entry.of]
+			if (!of)
+				fail(
+					`per-day measure ${key} names unknown measure ${entry.of}${didYouMeanSuffix(entry.of, measureKeys)}`
+				)
+			if (of?.kind === 'resolved' || of?.kind === 'perDay')
+				fail(
+					`per-day measure ${key} names ${entry.of}, which is ${of.kind === 'resolved' ? 'resolved' : 'per day too'}`
+				)
+			if (of?.kind === 'ratio' || of?.kind === 'formula')
+				checkDerivedRefs(measures, entry.of, [key], fail)
+			if (entry.per !== undefined) {
+				const per = measures[entry.per]
+				if (!per)
+					fail(
+						`per-day measure ${key} divides by unknown measure ${entry.per}${didYouMeanSuffix(entry.per, measureKeys)}`
+					)
+				if (per?.kind !== 'aggregate' && per?.kind !== 'formula')
+					fail(
+						`per-day measure ${key} divides by ${entry.per}, a ${per?.kind} measure; per takes an aggregate such as count, countDistinct or sum, or a formula`
+					)
+				if (per?.kind === 'formula')
+					checkDerivedRefs(measures, entry.per, [key], fail)
+			}
+		}
 		if (entry.kind === 'resolved') {
 			for (const used of entry.uses) {
 				const usedEntry = measures[used]
@@ -1915,6 +2062,10 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 					)
 				if (usedEntry?.kind === 'resolved')
 					fail(`measure ${key} uses ${used}, which is resolved too`)
+				if (usedEntry?.kind === 'perDay')
+					fail(
+						`measure ${key} uses ${used}, which is per day: its days are applied after the query`
+					)
 			}
 		}
 	}
@@ -1976,14 +2127,23 @@ function checkDerivedRefs(
 
 	const entry = measures[key]
 	const parent = path.at(-1)
+	const parentEntry = parent ? measures[parent] : undefined
 	const parentKind =
-		parent && measures[parent]?.kind === 'formula' ? 'formula' : 'ratio'
+		parentEntry?.kind === 'formula'
+			? 'formula'
+			: parentEntry?.kind === 'perDay'
+				? 'per-day'
+				: 'ratio'
 	if (!entry)
 		fail(
 			`${parentKind} measure ${parent} names unknown measure ${key}${didYouMeanSuffix(key, Object.keys(measures))}`
 		)
 	if (entry?.kind === 'resolved')
 		fail(`${parentKind} measure ${parent} names ${key}, which is resolved`)
+	if (entry?.kind === 'perDay')
+		fail(
+			`${parentKind} measure ${parent} names ${key}, which is per day: its days are applied after the query`
+		)
 	const refs =
 		entry?.kind === 'ratio'
 			? [entry.numerator, entry.denominator]
@@ -2036,4 +2196,51 @@ function plainCaseValues(node: ExprNode): string[] {
 	if (node.kind === 'coalesce') return node.items.flatMap(plainCaseValues)
 
 	return []
+}
+
+/** Bucket units from the finest. */
+const BUCKET_UNITS = [
+	'hour',
+	'day',
+	'week',
+	'month',
+	'quarter',
+	'year'
+] as const
+
+/**
+ * The finest time bucket of time field `time` among dimensions `dims`: where a per-day
+ * measure's days come from. Buckets of another time field do not clip the period.
+ */
+export function finestTimeBucket(
+	dataset: AnyDataset,
+	time: string,
+	dims: readonly string[]
+): { key: string; unit: TimeBucketUnit } | null {
+	let finest: { key: string; unit: TimeBucketUnit } | null = null
+	for (const key of dims) {
+		const entry: AnyDimension | undefined = dataset.dimensions[key]
+		if (entry?.kind !== 'timeBucket' || entry.time !== time) continue
+		if (
+			!finest ||
+			BUCKET_UNITS.indexOf(entry.unit) < BUCKET_UNITS.indexOf(finest.unit)
+		) {
+			finest = { key, unit: entry.unit }
+		}
+	}
+	return finest
+}
+
+/**
+ * Whether rows grouped by `dims` can be sorted by a per-day measure: when every row has as
+ * many days (no bucket of `time`, or a finest bucket of a day or an hour), `of / per` sorts
+ * them alike.
+ */
+export function perDaySortable(
+	dataset: AnyDataset,
+	time: string,
+	dims: readonly string[]
+): boolean {
+	const bucket = finestTimeBucket(dataset, time, dims)
+	return !bucket || bucket.unit === 'hour' || bucket.unit === 'day'
 }

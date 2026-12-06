@@ -362,8 +362,7 @@ describe('a day-grain time field', () => {
 		const options = {
 			source: memorySource(usageTables),
 			tenant: 'A',
-			now: () => NOW,
-			period: { from: '2026-08-25', to: '2026-10-06' }
+			now: () => NOW
 		} as const
 		const report = await assertDatasetContract({
 			...options,

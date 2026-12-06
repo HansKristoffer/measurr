@@ -357,6 +357,25 @@ function periodFromDays(
 	return periodFromDaysUnchecked(from, to, timezone)
 }
 
+/**
+ * The local days in `timezone` that a request's `from` and `to` instants cover, as the
+ * `{ from, to }` period `analytics.query` takes, so an app's own engine counts the days the
+ * metric registry does: `from` alone counts up to today (`now`'s day), neither gives null (no
+ * period), and `to` without `from` is refused with a `PeriodError`.
+ */
+export function periodFromInstants(
+	range: { from?: Date | null | undefined; to?: Date | null | undefined },
+	timezone: string,
+	now: Date = new Date()
+): { from: IsoDate; to: IsoDate } | null {
+	const { from, to } = range
+	if (!from) {
+		if (to) throw new PeriodError('A range with an end needs a start (from)')
+		return null
+	}
+	return { from: localDate(from, timezone), to: localDate(to ?? now, timezone) }
+}
+
 /** `period`'s days in `timezone`: the same calendar dates, starting and ending at its midnights. */
 export function periodIn(
 	period: ResolvedPeriod,
@@ -650,6 +669,24 @@ function nextBucketKey(bucketKey: string, unit: TimeBucketUnit): string {
 		case 'year':
 			return formatYmd(Number(day.slice(0, 4)) + 1, 1, 1)
 	}
+}
+
+/**
+ * The days of the `unit` bucket starting at `key` that fall within days `from` to `to`: whole
+ * days for a day or longer bucket (a week starting before `from` counts only its days from
+ * `from` on), and 1/24 for an hour.
+ */
+export function bucketDaysWithin(
+	key: string,
+	unit: TimeBucketUnit,
+	from: string,
+	to: string
+): number {
+	if (unit === 'hour') return 1 / 24
+	const last = addDays(nextBucketKey(key, unit), -1)
+	const start = key > from ? key : from
+	const end = last < to ? last : to
+	return Math.max(0, daysBetween(start, end) + 1)
 }
 
 function bucketStartInstant(

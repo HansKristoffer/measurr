@@ -845,6 +845,181 @@ describe('pivot and table presenters', () => {
 	})
 })
 
+describe('presenters a dashboard needs', () => {
+	test('presentTimeseries draws several measures, each on its own axis', () => {
+		const result = resultOf(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'averageAmount'],
+				groupBy: ['day'],
+				period: { from: '2026-10-01', to: '2026-10-03' }
+			},
+			{
+				rows: [
+					{ day: day('2026-10-01'), orders: 2, averageAmount: 15 },
+					{ day: day('2026-10-03'), orders: 4, averageAmount: 25 }
+				]
+			}
+		)
+		const output = presentTimeseries(result, {
+			bucket: 'day',
+			measures: [
+				{ measure: 'orders', chartType: 'bar' },
+				{
+					measure: 'averageAmount',
+					axis: 'right',
+					chartType: 'line',
+					key: 'avg'
+				}
+			]
+		})
+		expect(output.granularity).toBe('day')
+		expect(
+			output.series.map(({ key, label, axis, chartType, points }) => ({
+				key,
+				label,
+				axis,
+				chartType,
+				values: points.map((point) => point.value)
+			}))
+		).toEqual([
+			{
+				key: 'orders',
+				label: 'Orders',
+				axis: undefined,
+				chartType: 'bar',
+				values: [2, 0, 4]
+			},
+			{
+				key: 'avg',
+				label: 'Average amount',
+				axis: 'right',
+				chartType: 'line',
+				values: [15, 0, 25]
+			}
+		])
+		// A plain list of measures works too.
+		expect(
+			presentTimeseries(result, { bucket: 'day', measures: ['orders'] })
+				.series[0]?.key
+		).toBe('orders')
+		// @ts-expect-error a measure the result does not have
+		presentTimeseries(result, { bucket: 'day', measures: ['refunds'] })
+	})
+
+	test('presentPivot reads totals from grouping sets, writes tooltips and lists every row', () => {
+		const cells = [
+			{ status: status('PAID'), weekday: monday, averageAmount: 10, orders: 1 },
+			{ status: status('PAID'), weekday: tuesday, averageAmount: 30, orders: 3 }
+		]
+		const result = {
+			...resultOf(
+				{
+					dataset: 'orders',
+					measures: ['averageAmount', 'orders'],
+					groupBy: ['status', 'weekday'],
+					groupingSets: [['status', 'weekday'], ['status'], ['weekday'], []],
+					period: week
+				},
+				{ rows: cells, totals: { averageAmount: 25, orders: 4 } }
+			),
+			groupingSets: [
+				{ groupBy: ['status', 'weekday'], rows: cells },
+				{
+					groupBy: ['status'],
+					rows: [{ status: status('PAID'), averageAmount: 25, orders: 4 }]
+				},
+				{
+					groupBy: ['weekday'],
+					rows: [
+						{ weekday: monday, averageAmount: 10, orders: 1 },
+						{ weekday: tuesday, averageAmount: 30, orders: 3 }
+					]
+				},
+				{ groupBy: [], rows: [{ averageAmount: 25, orders: 4 }] }
+			]
+		}
+		const output = presentPivot(result, {
+			rows: 'status',
+			columns: 'weekday',
+			measure: 'averageAmount',
+			totals: 'groupingSets',
+			rowKeys: 'all',
+			cellTooltip: ({ row, column, values }) =>
+				`${row.label} on ${column.label}: ${values.orders} orders`
+		})
+		expect(output).toEqual({
+			kind: 'pivot',
+			rowDimension: { key: 'status', label: 'Status' },
+			columnDimension: { key: 'weekday', label: 'Weekday' },
+			rows: ['Open', 'Paid', 'Refunded'],
+			columns: ['Monday', 'Tuesday'],
+			values: [
+				[0, 0],
+				[10, 30],
+				[0, 0]
+			],
+			cellTooltips: [
+				['', ''],
+				['Paid on Monday: 1 orders', 'Paid on Tuesday: 3 orders'],
+				['', '']
+			],
+			// An average does not add up: 25, not 10 + 30.
+			totals: { rowTotals: [0, 25, 0], columnTotals: [10, 30], grandTotal: 25 }
+		})
+		expect(
+			presentPivot(result, {
+				rows: 'status',
+				columns: 'weekday',
+				measure: 'averageAmount',
+				columnKeys: [3, 1]
+			}).columns
+		).toEqual(['3', 'Monday', 'Tuesday'])
+		const { groupingSets: _, ...withoutSets } = result
+		expect(() =>
+			presentPivot(withoutSets, {
+				rows: 'status',
+				columns: 'weekday',
+				measure: 'averageAmount',
+				totals: 'groupingSets'
+			})
+		).toThrow(
+			"totals: 'groupingSets' needs the grouping sets [status], [weekday]"
+		)
+	})
+
+	test('presentTable lists every row of a closed dimension', () => {
+		const result = resultOf(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status'],
+				period: week
+			},
+			{ rows: [{ status: status('PAID'), orders: 2, revenue: 50 }] }
+		)
+		expect(presentTable(result, { rowKeys: 'all' }).rows).toEqual([
+			{ status: 'Open', orders: 0, revenue: null },
+			{ status: 'Paid', orders: 2, revenue: 50 },
+			{ status: 'Refunded', orders: 0, revenue: null }
+		])
+		expect(() => presentTable(grid2(), { rowKeys: [1] })).toThrow(
+			'rowKeys needs a result grouped by one dimension; it has weekday, hour'
+		)
+	})
+})
+
+const grid2 = () =>
+	resultOf(
+		{
+			dataset: 'orders',
+			measures: ['orders'],
+			groupBy: ['weekday', 'hour'],
+			period: week
+		},
+		{ rows: [{ weekday: monday, hour: nine, orders: 2 }] }
+	)
+
 test('pickRenderer covers every kind and falls back for an unknown one', () => {
 	const map = Object.fromEntries(
 		OUTPUT_KINDS.map((kind) => [kind, kind])

@@ -66,6 +66,7 @@ import {
 	previousRow,
 	resolvedSort,
 	periodOnField,
+	perDayValues,
 	resultNotes,
 	rollupRawTotals,
 	shapeMeasures,
@@ -102,6 +103,7 @@ import {
 	MAX_LIMIT,
 	MAX_MEASURES,
 	buildPeriodSchema,
+	describePeriod,
 	buildQuerySchema,
 	datasetResultSchema
 } from './query.js'
@@ -336,7 +338,13 @@ type MeasureAccess<
 									readonly uses: readonly (infer U extends keyof M)[]
 								}
 							? MeasureAccess<M, U, Seen | K>
-							: never)
+							: M[K] extends {
+										readonly kind: 'perDay'
+										readonly of: infer O extends keyof M
+										readonly per: infer P
+									}
+								? MeasureAccess<M, O | Extract<P, keyof M>, Seen | K>
+								: never)
 
 /**
  * The measure, dimension and row-column keys of `D` that require `authorizeField` (marked
@@ -892,6 +900,8 @@ export type DatasetCatalogEntry<Key extends string = string> = {
 	key: Key
 	label: string
 	description: string
+	/** What a query that names no period counts. */
+	defaultPeriod?: PeriodInput | undefined
 	time: {
 		key: string
 		label: string
@@ -1148,6 +1158,13 @@ export type Analytics<
 	currency(ctx: Ctx): Promise<CurrencyScope | null>
 	/** The datasets `ctx` may query, with the measures and dimensions it may use. */
 	listDatasets(ctx: Ctx): Promise<DatasetCatalogEntry<DS[number]['key']>[]>
+	/**
+	 * A short overview of the datasets `ctx` may query, one markdown line each (key, label, the
+	 * description's first sentence, default period), for a tool description a model reads
+	 * before the schema: `describeDatasets(await listDatasets(ctx))`. Empty when none is
+	 * allowed.
+	 */
+	describe(ctx: Ctx): Promise<string>
 	/**
 	 * Lists distinct values (keys and labels) of a discrete (`closed` or `open`) dimension for
 	 * filter pickers or LLM discovery, scoped to `ctx`'s tenant, access hooks and `rowScope`.
@@ -2076,7 +2093,10 @@ export function createAnalytics<
 		const filters = resolvedFilters(query, resolvedValues)
 		const plan = planOf(prepared, metric, resolvedValues)
 
-		/** Fills each resolved measure into `rows`, shaped from `kept`, and into `totals` if given. */
+		/**
+		 * Finishes what the database cannot compute in `rows` (shaped from `kept`) and `totals` if
+		 * given: divides each per-day measure by its days, and fills each resolved measure.
+		 */
 		const resolveMeasures = async (
 			target: ResolvedPeriod | null,
 			groupBy: readonly string[],
@@ -2085,6 +2105,15 @@ export function createAnalytics<
 			rawTotals: Row,
 			totals: Row | undefined
 		) => {
+			perDayValues(
+				dataset,
+				query.measures,
+				query.time,
+				groupBy,
+				target,
+				rows,
+				totals
+			)
 			for (const key of query.measures) {
 				const entry: AnyMeasure | undefined = dataset.measures[key]
 				if (entry?.kind !== 'resolved') continue
@@ -3100,6 +3129,8 @@ export function createAnalytics<
 				(dataset) =>
 					catalogEntry(dataset) as DatasetCatalogEntry<DS[number]['key']>
 			),
+		describe: async (ctx) =>
+			describeDatasets((await allowedDatasets(ctx)).map(catalogEntry)),
 		listValues: listValues as Instance['listValues'],
 		rows: rows as unknown as Instance['rows'],
 		explainRows: explainRows as unknown as Instance['explainRows']
@@ -4060,6 +4091,12 @@ function restrictedFields(dataset: AnyDataset): RestrictedField[] {
 				return [...own, ...entry.refs.flatMap(accessOf)]
 			case 'resolved':
 				return [...own, ...entry.uses.flatMap(accessOf)]
+			case 'perDay':
+				return [
+					...own,
+					...accessOf(entry.of),
+					...(entry.per === undefined ? [] : accessOf(entry.per))
+				]
 			default:
 				return own
 		}
@@ -4119,11 +4156,53 @@ function withoutFields(
 	}
 }
 
+/**
+ * One markdown line per dataset: its key, label, the first sentence of its description and its
+ * default period. The fields are left to the schema (`querySchema`, `querySchemaFor`), which
+ * describes each of them, so a tool description does not spend a model's tokens twice.
+ *
+ * Give it `listDatasets(ctx)` for one caller (or call `analytics.describe(ctx)`), or the
+ * datasets themselves for a description built once at startup, shown to everyone. Then
+ * `excludeRestricted: true` leaves out every field marked with `access`, and the datasets left
+ * with no measure, so it never advertises staff-only data.
+ */
+export function describeDatasets(
+	input:
+		| readonly DatasetCatalogEntry[]
+		| { datasets: readonly AnyDataset[]; excludeRestricted: boolean }
+): string {
+	const entries =
+		'datasets' in input
+			? input.datasets.flatMap((dataset) => {
+					if (!input.excludeRestricted) return [catalogEntry(dataset)]
+					const view = withoutFields(
+						dataset,
+						restrictedFields(dataset).filter((field) => field.access.length > 0)
+					)
+					return Object.keys(view.measures).length > 0
+						? [catalogEntry(view)]
+						: []
+				})
+			: input
+	return entries
+		.map((entry) => {
+			const [sentence] = entry.description
+				.trim()
+				.match(/^.*?[.!?](?=\s|$)/s) ?? [entry.description.trim()]
+			const period = entry.defaultPeriod
+				? ` Default period: ${describePeriod(entry.defaultPeriod)}.`
+				: ''
+			return `- \`${entry.key}\` (${entry.label}): ${sentence}${period}`
+		})
+		.join('\n')
+}
+
 function catalogEntry(dataset: AnyDataset): DatasetCatalogEntry {
 	return {
 		key: dataset.key,
 		label: dataset.label,
 		description: dataset.description,
+		defaultPeriod: dataset.defaultPeriod,
 		time: Object.entries<TimeField>(dataset.time).map(([key, field]) => ({
 			key,
 			label: field.label,

@@ -24,6 +24,7 @@ export {
 	type CellPredicate,
 	type CurrencyScope,
 	createAnalytics,
+	describeDatasets,
 	type DatasetCatalogEntry,
 	type DatasetsWithRows,
 	type DimensionValueOption,
@@ -91,6 +92,7 @@ export {
 	type MinorUnits,
 	type MoneyUnit,
 	measure,
+	type PerDayMeasure,
 	type Ratio,
 	type ResolvedMeasure,
 	type RowColumn,
@@ -159,7 +161,7 @@ export type {
 	ResolvedPeriod,
 	TimeBucketKey
 } from './period.js'
-export { localDate } from './period.js'
+export { localDate, PeriodError, periodFromInstants } from './period.js'
 export {
 	allRows,
 	allTenants,
@@ -199,6 +201,7 @@ export {
 	type AnyRollup,
 	type Rollup,
 	type RollupDimensionMappingFor,
+	type RollupDistinctMapping,
 	type RollupEligibilityContext,
 	type RollupMeasureMappingFor,
 	type RollupSpec,
