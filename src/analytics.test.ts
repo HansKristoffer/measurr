@@ -1091,6 +1091,9 @@ test('listDatasets says what values each measure gives', async () => {
 		averageAmount: 'number',
 		medianAmount: 'number',
 		averageRating: 'number',
+		p90Amount: 'number',
+		largestAmount: 'number',
+		hoursToShip: 'number',
 		paidShare: 'ratio',
 		refundRate: 'ratio'
 	})

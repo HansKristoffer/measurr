@@ -394,7 +394,7 @@ const ordersOfA = (from: Date, to = new Date(NOW.getTime() + 86_400_000)) =>
 const ORDER_MEASURES = [
 	['orders', 'customers', 'revenue', 'averageAmount'],
 	['medianAmount', 'averageRating', 'refunded', 'paidShare'],
-	['refundRate', 'orders']
+	['refundRate', 'p90Amount', 'largestAmount', 'hoursToShip']
 ]
 const ORDER_GROUPINGS = [
 	[],
@@ -406,6 +406,8 @@ const ORDER_GROUPINGS = [
 	['day'],
 	['week'],
 	['month'],
+	['quarter'],
+	['customerKind'],
 	['weekday'],
 	['hour'],
 	['status', 'region'],
@@ -428,6 +430,7 @@ const ORDER_FILTERS = [
 	{ dimension: 'tag', op: 'isNotEmpty' },
 	{ dimension: 'size', op: 'in', values: ['large'] },
 	{ dimension: 'size', op: 'notIn', values: ['small'] },
+	{ dimension: 'customerKind', op: 'in', values: ['lucky', 'three'] },
 	{ dimension: 'rating', op: 'between', from: 2, to: 4 },
 	{ dimension: 'rating', op: 'isEmpty' },
 	{ dimension: 'day', op: 'between', from: '2026-09-10', to: '2026-09-25' },

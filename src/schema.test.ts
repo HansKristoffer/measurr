@@ -32,8 +32,8 @@ describe('query schema', () => {
 		// Every date in a model's schema once carried z.iso.date()'s 290-character pattern.
 		expect(json).not.toContain('[13579][26]00')
 		expect(json).toContain("Same as compare: 'previousPeriod'.")
-		// 18 890 characters with z.iso.date() and the longer compare text (measurr 0.10.0).
-		expect(json.length).toBeLessThan(16_500)
+		// Without both, the fixture's schema was 2 400 characters longer.
+		expect(json.length).toBeLessThan(18_500)
 	})
 
 	test('dates are still checked against the calendar', () => {

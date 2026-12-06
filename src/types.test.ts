@@ -1262,6 +1262,9 @@ describe('integrations', () => {
 					averageAmount?: number | null
 					medianAmount?: number | null
 					averageRating?: number | null
+					p90Amount?: number | null
+					largestAmount?: number | null
+					hoursToShip?: number | null
 					refunded?: number
 					paidShare?: Ratio | null
 					refundRate?: Ratio | null

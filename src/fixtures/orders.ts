@@ -5,12 +5,16 @@
  */
 import {
 	caseWhen,
+	contains,
 	defineDataset,
 	dimension,
+	duration,
+	endsWith,
 	eq,
 	exists,
 	gte,
 	measure,
+	startsWith,
 	table
 } from '../index.js'
 
@@ -75,6 +79,14 @@ const orderMeasures = {
 	averageRating: measure.avg(order.col('rating'), {
 		label: 'Average rating'
 	}),
+	p90Amount: measure.percentile(order.col('amount'), 0.9, {
+		label: 'P90 amount'
+	}),
+	largestAmount: measure.max(order.col('amount'), { label: 'Largest amount' }),
+	hoursToShip: measure.avg(
+		duration(order.col('shippedAt'), order.col('createdAt'), 'hours'),
+		{ label: 'Hours to ship' }
+	),
 	paidShare: measure.share({
 		label: 'Paid',
 		numerator: eq(order.col('status'), 'PAID')
@@ -113,10 +125,23 @@ const orderDimensions = {
 		),
 		values: { large: 'Large', medium: 'Medium', small: 'Small' }
 	}),
+	customerKind: dimension.computed({
+		label: 'Customer kind',
+		expr: caseWhen(
+			[
+				[startsWith(order.col('customerId'), 'c1'), 'first'],
+				[endsWith(order.col('customerId'), '7'), 'lucky'],
+				[contains(order.col('customerId'), '3'), 'three']
+			],
+			'other'
+		),
+		values: { first: 'First', lucky: 'Lucky', three: 'Three', other: 'Other' }
+	}),
 	rating: dimension.number(order.col('rating'), { label: 'Rating' }),
 	day: dimension.timeBucket('created', 'day'),
 	week: dimension.timeBucket('created', 'week'),
 	month: dimension.timeBucket('created', 'month'),
+	quarter: dimension.timeBucket('created', 'quarter'),
 	weekday: dimension.timePart('created', 'isodow'),
 	hour: dimension.timePart('created', 'hour')
 }
