@@ -255,9 +255,6 @@ export function measureNode(dataset: AnyDataset, key: string): ExprNode {
 			return entry.rollupNode ?? entry.node
 		case 'share': {
 			if (entry.rollupNode) return entry.rollupNode
-			const numeratorWhere = entry.denominator
-				? and([entry.numerator, entry.denominator])
-				: entry.numerator
 			return {
 				kind: 'arithmetic',
 				op: '/',
@@ -265,7 +262,7 @@ export function measureNode(dataset: AnyDataset, key: string): ExprNode {
 					kind: 'aggregate',
 					fn: 'count',
 					arg: null,
-					where: numeratorWhere
+					where: measureWhereNode(dataset, key)
 				},
 				right: {
 					kind: 'aggregate',
@@ -1961,25 +1958,9 @@ function rowsWhere(
 	dataset: AnyDataset,
 	query: NormalizedQuery,
 	context: PlanContext,
-	options: Pick<
-		PlanRowsOptions,
-		'cell' | 'measure' | 'search' | 'searchableColumns'
-	>
+	options: PlanRowsOptions
 ): ExprNode[] {
-	const where: ExprNode[] = [
-		...baseWhere(
-			dataset,
-			context.tenant,
-			context.period && {
-				time: query.time,
-				start: context.period.start,
-				end: context.period.end,
-				timezone: context.timezone
-			},
-			context.rowScope
-		),
-		...query.filters.map((filter) => filterNode(dataset, filter, context))
-	]
+	const where = queryWhere(dataset, query, context, context.period)
 	if (options.cell) {
 		where.push(...cellFilterNodes(dataset, options.cell, context))
 	}
@@ -2087,14 +2068,9 @@ export function planRows(
 	}
 
 	if (!hasTiebreak) {
-		let keyIndex = -1
-		for (let i = 0; i < select.length; i++) {
-			const item = select[i]
-			if (item && sameColumnNode(item.node, rowsConfig.key)) {
-				keyIndex = i
-				break
-			}
-		}
+		let keyIndex = select.findIndex((item) =>
+			sameColumnNode(item.node, rowsConfig.key)
+		)
 		if (keyIndex < 0) {
 			keyIndex = select.length
 			select.push({ alias: '__row_key', node: rowsConfig.key })
@@ -2111,28 +2087,6 @@ export function planRows(
 		orderBy: orderByList,
 		limit: options.limit + 1,
 		offset: options.offset,
-		now: context.now
-	}
-}
-
-/** Plans the matching-row `COUNT(*)` companion query when `includeTotal: true`. */
-export function planRowsCount(
-	dataset: AnyDataset,
-	query: NormalizedQuery,
-	context: PlanContext,
-	options: Pick<
-		PlanRowsOptions,
-		'cell' | 'measure' | 'search' | 'searchableColumns'
-	>
-): SelectStatement {
-	return {
-		from: dataset.from,
-		virtualJoins: [],
-		where: rowsWhere(dataset, query, context, options),
-		select: [ROW_COUNT],
-		groupBy: [],
-		orderBy: [],
-		limit: null,
 		now: context.now
 	}
 }

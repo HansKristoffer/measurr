@@ -39,6 +39,7 @@ import {
 	type ParsedQuery,
 	type PlanContext,
 	type PlanRowsOptions,
+	ROW_COUNT,
 	ROW_CURRENCY_ALIAS,
 	type Tenant,
 	type TenantId,
@@ -60,7 +61,6 @@ import {
 	planLookup,
 	planQuery,
 	planRows,
-	planRowsCount,
 	previousRow,
 	resolvedSort,
 	resultNotes,
@@ -103,7 +103,7 @@ import {
 } from './query.js'
 
 import { minorUnitsOf } from './shapes.js'
-import { type Shared, createTimeoutSignal, share } from './share.js'
+import { type Shared, createTimeoutSignal, pushTo, share } from './share.js'
 import { didYouMeanSuffix } from './suggest.js'
 
 /** Internal channel for `metrics.ts` to observe cache hit/miss on `analytics.query`. */
@@ -223,6 +223,11 @@ export class AnalyticsError<
 		super(message)
 		this.details = details as AnalyticsErrorDetails[C]
 	}
+}
+
+/** An `invalid_query` error without schema issues. */
+function invalidQuery(message: string): AnalyticsError<'invalid_query'> {
+	return new AnalyticsError('invalid_query', message, [])
 }
 
 /** One `AnalyticsError` type per code, so checking `code` narrows `details`. */
@@ -1581,11 +1586,7 @@ export function createAnalytics<
 	const datasetOf = (key: string): AnyDataset => {
 		const dataset = byKey.get(key)
 		if (!dataset) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`Unknown dataset ${key}${unknownDatasetHint(key)}`,
-				[]
-			)
+			throw invalidQuery(`Unknown dataset ${key}${unknownDatasetHint(key)}`)
 		}
 		return dataset
 	}
@@ -1872,6 +1873,11 @@ export function createAnalytics<
 		callerCtx: Ctx
 	): Promise<ResolvedCurrencyScope | null> => {
 		if (!currencyHook) return null
+		const refuse = (message: string) =>
+			new AnalyticsError('mixed_currency', message, {
+				measure: '',
+				currencies: []
+			})
 		const raw: unknown = await currencyHook(callerCtx)
 		if (raw === mixedCurrency) {
 			return { kind: 'mixed', currencies: [], raw: mixedCurrency }
@@ -1879,30 +1885,20 @@ export function createAnalytics<
 		if (typeof raw === 'string') {
 			const code = raw.trim()
 			if (code === '') {
-				throw new AnalyticsError(
-					'mixed_currency',
-					'Refusing to query with an empty currency code',
-					{ measure: '', currencies: [] }
-				)
+				throw refuse('Refusing to query with an empty currency code')
 			}
 			return { kind: 'single', code, raw: code }
 		}
 		if (Array.isArray(raw)) {
 			if (raw.length === 0) {
-				throw new AnalyticsError(
-					'mixed_currency',
-					'Refusing to query with an empty currency list',
-					{ measure: '', currencies: [] }
-				)
+				throw refuse('Refusing to query with an empty currency list')
 			}
 			const codes: string[] = []
 			const seen = new Set<string>()
 			for (const item of raw) {
 				if (typeof item !== 'string' || item.trim() === '') {
-					throw new AnalyticsError(
-						'mixed_currency',
-						'Currency list must contain only non-empty currency codes',
-						{ measure: '', currencies: [] }
+					throw refuse(
+						'Currency list must contain only non-empty currency codes'
 					)
 				}
 				const code = item.trim()
@@ -1916,10 +1912,8 @@ export function createAnalytics<
 			}
 			return { kind: 'mixed', currencies: codes, raw: codes }
 		}
-		throw new AnalyticsError(
-			'mixed_currency',
-			'Currency hook must return a currency code, list of codes, or mixedCurrency',
-			{ measure: '', currencies: [] }
+		throw refuse(
+			'Currency hook must return a currency code, list of codes, or mixedCurrency'
 		)
 	}
 
@@ -2071,14 +2065,7 @@ export function createAnalytics<
 					})
 				: new Map<string, (string | number)[]>()
 		const filters = resolvedFilters(query, resolvedValues)
-		const plan = planPrepared(
-			prepared,
-			filters,
-			planContextOf(prepared, resolvedValues),
-			dialect,
-			metric,
-			commentTags
-		)
+		const plan = planOf(prepared, metric, resolvedValues)
 
 		/** Fills each resolved measure into `rows`, shaped from `kept`, and into `totals` if given. */
 		const resolveMeasures = async (
@@ -2279,10 +2266,10 @@ export function createAnalytics<
 				currentRows = rowsCurrentRes ?? []
 				previousRows = rowsPreviousRes ?? []
 			}
-			totalsRow = slots.rollupCurrent
+			totalsRow = slots.rollupTotals
 				? rollupRawTotals(dataset, query.measures, currentRows, dialect)
 				: totalsCurrentRes?.[0]
-			previousTotalsRow = slots.rollupPrevious
+			previousTotalsRow = slots.rollupTotals
 				? rollupRawTotals(dataset, query.measures, previousRows, dialect)
 				: slots.combinedComparison
 					? totalsRow && previousRow(totalsRow)
@@ -2422,18 +2409,11 @@ export function createAnalytics<
 			slot = batch?.join()
 			const prepared = await prepare(input, ctx, batch, useRollups)
 			rollupUsed = prepared.rollupKey ?? undefined
-			const entryPeriod: ResultPeriod = prepared.period
-				? {
-						from: prepared.period.from,
-						to: prepared.period.to,
-						timezone: prepared.period.timezone
-					}
-				: { all: true, timezone: prepared.timezone }
 			const entry: CacheEntry<Ctx, DS[number]['key']> = {
 				dataset: prepared.dataset.key,
 				ctx,
 				...(metric !== undefined && { metric }),
-				period: entryPeriod,
+				period: resultPeriod(prepared.period, prepared.timezone),
 				historical: Boolean(
 					prepared.period &&
 						prepared.period.end.getTime() <= prepared.now.getTime()
@@ -2459,30 +2439,21 @@ export function createAnalytics<
 					deduplicateInFlight && !bypassCache
 						? (key ?? inFlightKey(prepared))
 						: null
+				const runAndStore = async (runSignal: AbortSignal | undefined) => {
+					const fresh = await runQuery(
+						prepared,
+						ctx,
+						runSignal,
+						batch,
+						metric,
+						bypassCache
+					)
+					if (key) store(key, fresh, entry)
+					return fresh
+				}
 				const running = dedupeKey
-					? share(
-							inFlight,
-							dedupeKey,
-							async (shared) => {
-								const fresh = await runQuery(
-									prepared,
-									ctx,
-									shared,
-									batch,
-									metric,
-									bypassCache
-								)
-								if (key) store(key, fresh, entry)
-								return fresh
-							},
-							signal
-						)
-					: runQuery(prepared, ctx, signal, batch, metric, bypassCache).then(
-							(fresh) => {
-								if (key) store(key, fresh, entry)
-								return fresh
-							}
-						)
+					? share(inFlight, dedupeKey, runAndStore, signal)
+					: runAndStore(signal)
 				// Its statements are with the batch by now, or come after its label lookups.
 				slot?.done()
 				result = await running
@@ -2513,23 +2484,20 @@ export function createAnalytics<
 		}
 	}
 
-	/** The plan of a prepared query without running it: no lookups, resolvers or hooks. */
-	const planToExplain = (prepared: Prepared, metric?: string) =>
+	/** The plan of a prepared query, with the keys its label lookups found (none to explain it). */
+	const planOf = (
+		prepared: Prepared,
+		metric?: string,
+		resolvedValues: PlanContext['resolvedValues'] = new Map()
+	) =>
 		planPrepared(
 			prepared,
-			prepared.query.filters,
-			planContextOf(prepared),
+			// Its statements read `effectiveDataset`, so the row scope is rewritten onto it.
+			planContextOf(prepared, prepared.effectiveRowScope, resolvedValues),
 			sourceFor(prepared.dataset).source.dialect,
 			metric,
 			commentTags
 		)
-
-	/**
-	 * A planned statement as its source runs it. Statements read `effectiveDataset` (a rollup's,
-	 * when routed to one), so its time fields are the ones whose partitions bound them.
-	 */
-	const compileStatement = (prepared: Prepared, statement: SelectStatement) =>
-		compileFor(prepared.effectiveDataset, statement)
 
 	const explain = async (
 		input: unknown,
@@ -2542,7 +2510,7 @@ export function createAnalytics<
 			undefined,
 			explainOptions?.useRollups ?? true
 		)
-		const plan = planToExplain(prepared)
+		const plan = planOf(prepared)
 		// The statements the query runs on its own, even those it skips as provably empty.
 		const statements =
 			plan.kind === 'groupingSets'
@@ -2551,8 +2519,9 @@ export function createAnalytics<
 					)
 				: SLOT_NAMES.flatMap((name) => plan.statements[name]?.alone() ?? [])
 		return statements.map((statement) =>
-			compileStatement(
-				prepared,
+			// Statements read `effectiveDataset`, whose time fields bound their partitions.
+			compileFor(
+				prepared.effectiveDataset,
 				withComment(statement, commentTags, prepared.dataset.key, [])
 			)
 		)
@@ -2577,14 +2546,14 @@ export function createAnalytics<
 			const source = sourceFor(dataset).name
 			const record = (statement: SelectStatement): Promise<readonly Row[]> => {
 				captured.push({
-					...compileStatement(prepared, statement),
+					...compileFor(prepared.effectiveDataset, statement),
 					source,
 					dataset: dataset.key,
 					...(rollupKey !== null && { rollup: rollupKey })
 				})
 				return Promise.resolve([])
 			}
-			const plan = planToExplain(prepared, metric)
+			const plan = planOf(prepared, metric)
 			if (plan.kind === 'groupingSets') {
 				for (const planned of [plan.current, plan.previous]) {
 					if (!planned || planned.empty) continue
@@ -2625,10 +2594,8 @@ export function createAnalytics<
 			signal?.throwIfAborted()
 			const limit = listOptions.limit ?? 50
 			if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
-				throw new AnalyticsError(
-					'invalid_query',
-					`limit must be an integer between 1 and 500 (got ${limit})`,
-					[]
+				throw invalidQuery(
+					`limit must be an integer between 1 and 500 (got ${limit})`
 				)
 			}
 			const dataset = datasetOf(datasetKey)
@@ -2636,17 +2603,13 @@ export function createAnalytics<
 				const dimension: AnyDimension | undefined =
 					dataset.dimensions[dimensionKey]
 				if (!dimension) {
-					throw new AnalyticsError(
-						'invalid_query',
-						`Dataset ${dataset.key} has no dimension ${dimensionKey}${didYouMeanSuffix(dimensionKey, Object.keys(dataset.dimensions))}`,
-						[]
+					throw invalidQuery(
+						`Dataset ${dataset.key} has no dimension ${dimensionKey}${didYouMeanSuffix(dimensionKey, Object.keys(dataset.dimensions))}`
 					)
 				}
 				if (dimension.category !== 'closed' && dimension.category !== 'open') {
-					throw new AnalyticsError(
-						'invalid_query',
-						`Dimension ${dimensionKey} of ${dataset.key} is not a discrete dimension and cannot list values`,
-						[]
+					throw invalidQuery(
+						`Dimension ${dimensionKey} of ${dataset.key} is not a discrete dimension and cannot list values`
 					)
 				}
 				return restricted.filter(
@@ -2698,19 +2661,13 @@ export function createAnalytics<
 		rawOptions?: RowsCallOptions
 	): Promise<PreparedRows> => {
 		if (typeof input !== 'object' || input === null || !('dataset' in input)) {
-			throw new AnalyticsError(
-				'invalid_query',
-				'Rows query must specify a dataset',
-				[]
-			)
+			throw invalidQuery('Rows query must specify a dataset')
 		}
 		const datasetKey = String((input as { dataset: unknown }).dataset)
 		const dataset = datasetOf(datasetKey)
 		if (!dataset.rows) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`Dataset ${dataset.key} does not declare a rows drill-down configuration`,
-				[]
+			throw invalidQuery(
+				`Dataset ${dataset.key} does not declare a rows drill-down configuration`
 			)
 		}
 		const rowsConfig = dataset.rows
@@ -2737,11 +2694,7 @@ export function createAnalytics<
 
 		const page = rawOptions?.page ?? 1
 		if (!Number.isInteger(page) || page < 1) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`page must be a positive integer (got ${page})`,
-				[]
-			)
+			throw invalidQuery(`page must be a positive integer (got ${page})`)
 		}
 		const pageSize = rawOptions?.pageSize ?? 50
 		if (
@@ -2749,18 +2702,14 @@ export function createAnalytics<
 			pageSize < 1 ||
 			pageSize > maxRowsPageSize
 		) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`pageSize must be an integer between 1 and ${maxRowsPageSize} (got ${pageSize})`,
-				[]
+			throw invalidQuery(
+				`pageSize must be an integer between 1 and ${maxRowsPageSize} (got ${pageSize})`
 			)
 		}
 		const offset = (page - 1) * pageSize
 		if (offset > maxRowsOffset) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`Row offset ${offset} exceeds maximum allowed offset ${maxRowsOffset}`,
-				[]
+			throw invalidQuery(
+				`Row offset ${offset} exceeds maximum allowed offset ${maxRowsOffset}`
 			)
 		}
 
@@ -2770,18 +2719,12 @@ export function createAnalytics<
 			? [...new Set(rawOptions.columns)]
 			: allRowColKeys
 		if (columns.length === 0) {
-			throw new AnalyticsError(
-				'invalid_query',
-				'rows requires at least one column',
-				[]
-			)
+			throw invalidQuery('rows requires at least one column')
 		}
 		for (const colKey of columns) {
 			if (!(colKey in rowsConfig.columns)) {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dataset ${dataset.key} has no row column ${colKey}${didYouMeanSuffix(colKey, allRowColKeys)}`,
-					[]
+				throw invalidQuery(
+					`Dataset ${dataset.key} has no row column ${colKey}${didYouMeanSuffix(colKey, allRowColKeys)}`
 				)
 			}
 		}
@@ -2793,10 +2736,8 @@ export function createAnalytics<
 				if (val === undefined) continue
 				const dim = dataset.dimensions[dimKey]
 				if (!dim?.groupable) {
-					throw new AnalyticsError(
-						'invalid_query',
-						`Dataset ${dataset.key} has no groupable dimension ${dimKey} for cell`,
-						[]
+					throw invalidQuery(
+						`Dataset ${dataset.key} has no groupable dimension ${dimKey} for cell`
 					)
 				}
 				cellDims.push(dimKey)
@@ -2807,17 +2748,13 @@ export function createAnalytics<
 		if (measureKey !== undefined) {
 			const entry = dataset.measures[measureKey]
 			if (!entry) {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dataset ${dataset.key} has no measure ${measureKey}`,
-					[]
+				throw invalidQuery(
+					`Dataset ${dataset.key} has no measure ${measureKey}`
 				)
 			}
 			if (entry.kind === 'resolved') {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Resolved measure ${measureKey} cannot filter drill-down rows`,
-					[]
+				throw invalidQuery(
+					`Resolved measure ${measureKey} cannot filter drill-down rows`
 				)
 			}
 		}
@@ -2825,10 +2762,8 @@ export function createAnalytics<
 		const rawSort = rawOptions?.sort ?? rowsConfig.defaultSort
 		const sort = rawSort.map((term) => {
 			if (!(term.by in rowsConfig.columns)) {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dataset ${dataset.key} has no row column ${term.by} to sort by${didYouMeanSuffix(term.by, allRowColKeys)}`,
-					[]
+				throw invalidQuery(
+					`Dataset ${dataset.key} has no row column ${term.by} to sort by${didYouMeanSuffix(term.by, allRowColKeys)}`
 				)
 			}
 			return {
@@ -2843,11 +2778,7 @@ export function createAnalytics<
 			(k) => rowsConfig.columns[k]?.searchable === true
 		)
 		if (search !== undefined && search !== '' && allSearchable.length === 0) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`Dataset ${dataset.key} has no searchable row columns`,
-				[]
-			)
+			throw invalidQuery(`Dataset ${dataset.key} has no searchable row columns`)
 		}
 
 		const usedDimensions = new Set<string>([
@@ -2936,15 +2867,8 @@ export function createAnalytics<
 		prepared: PreparedRows,
 		resolvedValues: PlanContext['resolvedValues'] = new Map()
 	) => {
-		const { dataset, query, tenant, timezone, period, now, plan } = prepared
-		const context: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now,
-			resolvedValues,
-			rowScope: prepared.rowScope
-		}
+		const { dataset, query, period, plan } = prepared
+		const context = planContextOf(prepared, prepared.rowScope, resolvedValues)
 		const comment = (statement: SelectStatement) =>
 			withComment(statement, commentTags, dataset.key, [])
 		// A search no readable column can match finds nothing.
@@ -2952,10 +2876,18 @@ export function createAnalytics<
 			plan.search !== undefined &&
 			plan.search !== '' &&
 			plan.searchableColumns?.length === 0
+		const page = planRows(dataset, query, context, plan)
 		return {
-			page: comment(planRows(dataset, query, context, plan)),
+			page: comment(page),
+			// The rows the page reads, counted.
 			count: prepared.includeTotal
-				? comment(planRowsCount(dataset, query, context, plan))
+				? comment({
+						...page,
+						select: [ROW_COUNT],
+						orderBy: [],
+						limit: null,
+						offset: null
+					})
 				: null,
 			empty: unsearchable || isUnsatisfiable(dataset, query, context, period)
 		}
@@ -3389,18 +3321,11 @@ type PlannedSlot = {
 	}) => BatchRequest
 }
 
-type PlannedStatements = {
-	rowsComparison: PlannedSlot | null
-	rowsCurrent: PlannedSlot | null
-	rowsPrevious: PlannedSlot | null
-	totalsCurrent: PlannedSlot | null
-	totalsPrevious: PlannedSlot | null
+type PlannedStatements = Record<SlotName, PlannedSlot | null> & {
 	/** True when `totalsCurrent` is `planComparison` and holds both current and previous columns. */
 	combinedComparison: boolean
-	/** True when current grouped totals are rolled up from grouped rows in JS (no totals SQL). */
-	rollupCurrent: boolean
-	/** True when previous grouped totals are rolled up from grouped rows in JS (no totals SQL). */
-	rollupPrevious: boolean
+	/** True when every period's grouped totals are rolled up from its grouped rows in JS (no totals SQL). */
+	rollupTotals: boolean
 }
 
 /** Per-set query slice for an explicit `groupingSets` query: keeps `sort` when applicable to `dims`. */
@@ -3487,29 +3412,24 @@ async function groupingSetRows(
 	run: (statement: SelectStatement) => Promise<readonly Row[]>,
 	dialect: Dialect
 ): Promise<{ perSet: (readonly Row[])[]; totals: Row | undefined }> {
-	const found = new Map<string | number, readonly Row[]>()
+	const found = new Map<string | number, Row[]>()
 	if (empty) {
 		// Nothing to read.
 	} else if (plan.mode === 'native') {
 		const { statement, setGids } = plan.planned
 		// When every set is `[]`, the statement is ungrouped and has no mask: all is gid -1.
 		const ungrouped = setGids[0] === -1
-		const byGid = new Map<number, Row[]>()
 		for (const row of await run(statement)) {
 			const gid = ungrouped
 				? -1
 				: dialect.decodeNumber(row[GROUPING_MASK_ALIAS])
-			if (gid === null) continue
-			const list = byGid.get(gid)
-			if (list) list.push(row)
-			else byGid.set(gid, [row])
+			if (gid !== null) pushTo(found, gid, row)
 		}
-		for (const [gid, rows] of byGid) found.set(gid, rows)
 	} else {
 		const entries = [...plan.statements]
 		const results = await Promise.all(entries.map(([, stmt]) => run(stmt)))
 		for (const [index, [key]] of entries.entries()) {
-			found.set(key, results[index] ?? [])
+			found.set(key, [...(results[index] ?? [])])
 		}
 	}
 
@@ -3533,19 +3453,14 @@ type GroupingSetsPeriod = {
 	empty: boolean
 }
 
-type SlotName =
-	| 'rowsComparison'
-	| 'rowsCurrent'
-	| 'rowsPrevious'
-	| 'totalsCurrent'
-	| 'totalsPrevious'
-const SLOT_NAMES: readonly SlotName[] = [
+const SLOT_NAMES = [
 	'rowsComparison',
 	'rowsCurrent',
 	'rowsPrevious',
 	'totalsCurrent',
 	'totalsPrevious'
-]
+] as const
+type SlotName = (typeof SLOT_NAMES)[number]
 
 /** What a prepared query runs, planned once for running it, explaining it and batching it. */
 type QueryPlan =
@@ -3564,7 +3479,6 @@ type QueryPlan =
 
 function planPrepared(
 	prepared: Prepared,
-	filters: readonly NormalizedFilter[],
 	context: PlanContext,
 	dialect: Dialect,
 	metric: string | undefined,
@@ -3597,7 +3511,6 @@ function planPrepared(
 
 	const statements = queryStatements(
 		prepared,
-		filters,
 		context,
 		dialect,
 		metric,
@@ -3619,20 +3532,13 @@ function planPrepared(
 	}
 }
 
-/** The plan context of a prepared query, scoped as its statements read `effectiveDataset`. */
+/** The plan context of a scoped call whose statements read `rowScope`. */
 function planContextOf(
-	prepared: Prepared,
-	resolvedValues: PlanContext['resolvedValues'] = new Map()
+	{ tenant, timezone, period, now }: Scoped,
+	rowScope: ExprNode | null,
+	resolvedValues: PlanContext['resolvedValues']
 ): PlanContext {
-	const { tenant, timezone, period, now, effectiveRowScope } = prepared
-	return {
-		tenant,
-		timezone,
-		period,
-		now,
-		resolvedValues,
-		rowScope: effectiveRowScope
-	}
+	return { tenant, timezone, period, now, resolvedValues, rowScope }
 }
 
 /** A period as a result reports it. */
@@ -3660,11 +3566,10 @@ function resultPeriod(
  */
 function queryStatements(
 	prepared: Prepared,
-	filters: readonly NormalizedFilter[],
 	context: PlanContext,
 	dialect: Dialect,
-	metric?: string,
-	commentTags?: boolean
+	metric: string | undefined,
+	commentTags: boolean
 ): PlannedStatements {
 	const {
 		effectiveDataset: dataset,
@@ -3685,39 +3590,29 @@ function queryStatements(
 			(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
 	)
 	const sort = grouped ? resolvedSort(dataset, query) : null
-	const hasManyToMany = query.groupBy.some(
-		(key) => dataset.dimensions[key]?.kind === 'manyToMany'
-	)
-	const hasTimeBucket = query.groupBy.some(
-		(key) => dataset.dimensions[key]?.kind === 'timeBucket'
-	)
 	const allTimeBucketsOnQueryTime = query.groupBy.every((key) => {
 		const dim = dataset.dimensions[key]
 		return dim?.kind !== 'timeBucket' || dim.time === query.time
 	})
 	const tenantKey = stableJson(scopeKey(tenant))
+	const filters = resolvedFilters(query, context.resolvedValues)
 	const filterKeys = filters.map((filter) => stableJson(filter))
 	const filterNodes = filters.map((filter) =>
 		filterNode(dataset, filter, context)
 	)
 	const needsTotals = !grouped || query.totals || resolved
-	const rollupCurrent = Boolean(
-		grouped && needsTotals && canRollupTotals(dataset, query, period)
-	)
-	const rollupPrevious = Boolean(
+	// Bounded additive groups give the totals of every period without a statement for them.
+	const rollupTotals =
 		grouped &&
-			needsTotals &&
-			previous &&
-			canRollupTotals(dataset, query, previous)
-	)
-	const skipTotalsSql =
-		grouped && rollupCurrent && (!previous || rollupPrevious)
+		needsTotals &&
+		canRollupTotals(dataset, query, period) &&
+		(!previous || canRollupTotals(dataset, query, previous))
 
 	const groupedLeafMeasures = sqlMeasures(
 		dataset,
 		query.measures,
 		grouped && sort ? sort.by : undefined,
-		skipTotalsSql
+		rollupTotals
 	)
 	const ungroupedLeafMeasures = sqlMeasures(dataset, query.measures)
 
@@ -3730,62 +3625,32 @@ function queryStatements(
 	}): PlannedSlot => ({
 		grouped: spec.grouped,
 		alone: spec.alone,
-		toBatchRequest: ({ execute, signal }) => {
-			let maxGroups = 1
-			let isBounded = true
-			if (spec.grouped) {
-				const currMax = maxPossibleGroups(
-					dataset,
-					query.groupBy,
-					spec.period,
-					query.time
-				)
-				if (spec.previous && spec.period) {
-					const prevMax = maxPossibleGroups(
-						dataset,
-						query.groupBy,
-						spec.previous,
-						query.time
-					)
-					maxGroups = hasTimeBucket ? currMax + prevMax : currMax
-					isBounded = currMax <= query.limit && prevMax <= query.limit
-				} else {
-					maxGroups = currMax
-					isBounded = currMax <= query.limit
-				}
-			}
-			return {
-				dataset,
-				dialect,
-				execute,
-				query,
-				tenant,
-				tenantKey,
-				timezone,
-				rowScope,
-				rowScopeKey,
-				currencyKey: currencyScopeKey,
-				rollupKey,
-				now,
-				filters,
-				filterKeys,
-				filterNodes,
-				period: spec.period,
-				previous: spec.previous,
-				grouped: spec.grouped,
-				groupBy: spec.grouped ? query.groupBy : [],
-				sort: spec.grouped ? sort : null,
-				limit: query.limit,
-				maxGroups,
-				isBounded,
-				hasManyToMany: spec.grouped && hasManyToMany,
-				measures: spec.measures,
-				metric,
-				commentTags,
-				signal,
-				alone: spec.alone
-			}
-		}
+		toBatchRequest: ({ execute, signal }) => ({
+			dataset,
+			dialect,
+			execute,
+			query: spec.grouped
+				? { ...query, filters: [...filters], sort }
+				: { ...query, filters: [...filters], groupBy: [], sort: null },
+			tenant,
+			tenantKey,
+			timezone,
+			rowScope,
+			rowScopeKey,
+			currencyKey: currencyScopeKey,
+			rollupKey,
+			now,
+			filterKeys,
+			filterNodes,
+			period: spec.period,
+			previous: spec.previous,
+			grouped: spec.grouped,
+			measures: spec.measures,
+			metric,
+			commentTags,
+			signal,
+			alone: spec.alone
+		})
 	})
 
 	const groupedOf = (target: ResolvedPeriod | null): PlannedSlot =>
@@ -3819,7 +3684,6 @@ function queryStatements(
 	const adjacent = Boolean(
 		period && previous && previous.end.getTime() === period.start.getTime()
 	)
-	const nonAdjacent = Boolean(period && previous && !adjacent)
 
 	// Single-scan grouped comparison for adjacent comparisons when every group
 	// (including `timeBucket` series on `query.time`) fits inside `limit` and is one-pass.
@@ -3840,7 +3704,7 @@ function queryStatements(
 	let totalsPrevious: PlannedSlot | null = null
 	let combinedComparison = false
 
-	if (needsTotals && !skipTotalsSql) {
+	if (needsTotals && !rollupTotals) {
 		if (adjacent && period && previous) {
 			combinedComparison = true
 			totalsCurrent = makeSlot({
@@ -3858,9 +3722,7 @@ function queryStatements(
 			})
 		} else {
 			totalsCurrent = ungroupedOf(period)
-			if (nonAdjacent && previous) {
-				totalsPrevious = ungroupedOf(previous)
-			}
+			if (previous) totalsPrevious = ungroupedOf(previous)
 		}
 	}
 
@@ -3884,8 +3746,7 @@ function queryStatements(
 		totalsCurrent,
 		totalsPrevious,
 		combinedComparison,
-		rollupCurrent: skipTotalsSql && rollupCurrent,
-		rollupPrevious: skipTotalsSql && rollupPrevious
+		rollupTotals
 	}
 }
 
@@ -4125,43 +3986,21 @@ async function resolveOpenValues(
 		// Index keys and lowercased labels once so resolution is O(W + F) instead of O(W * F).
 		const byExactKey = new Map<string, (string | number)[]>()
 		const byLowerLabel = new Map<string, (string | number)[]>()
-		for (let i = 0; i < found.length; i++) {
-			const row = found[i]
-			if (!row) continue
+		for (const row of found) {
 			const decoded = decodeKey(dimension, row.key, dialect) as string | number
-			const exact = String(row.key)
-			let exactList = byExactKey.get(exact)
-			if (!exactList) {
-				exactList = []
-				byExactKey.set(exact, exactList)
-			}
-			exactList.push(decoded)
-
-			const lower = String(row.label ?? '').toLowerCase()
-			let lowerList = byLowerLabel.get(lower)
-			if (!lowerList) {
-				lowerList = []
-				byLowerLabel.set(lower, lowerList)
-			}
-			lowerList.push(decoded)
+			pushTo(byExactKey, String(row.key), decoded)
+			pushTo(byLowerLabel, String(row.label ?? '').toLowerCase(), decoded)
 		}
 
 		const keys = new Set<string | number>()
 		const unknown: string[] = []
-		for (let i = 0; i < wanted.length; i++) {
-			const value = wanted[i] as string
-			const exactMatches = byExactKey.get(value)
-			const labelMatches = byLowerLabel.get(value.toLowerCase())
-			if (!exactMatches && !labelMatches) {
-				unknown.push(value)
-				continue
-			}
-			if (exactMatches) {
-				for (const key of exactMatches) keys.add(key)
-			}
-			if (labelMatches) {
-				for (const key of labelMatches) keys.add(key)
-			}
+		for (const value of wanted) {
+			const matches = [
+				...(byExactKey.get(value) ?? []),
+				...(byLowerLabel.get(value.toLowerCase()) ?? [])
+			]
+			if (matches.length === 0) unknown.push(value)
+			for (const key of matches) keys.add(key)
 		}
 
 		if (unknown.length > 0) {

@@ -3,6 +3,13 @@
  * the queries of a batch that count the same rows.
  */
 
+/** Appends `value` to `key`'s list in `map`, starting the list when there is none. */
+export function pushTo<K, V>(map: Map<K, V[]>, key: K, value: V): void {
+	const list = map.get(key)
+	if (list) list.push(value)
+	else map.set(key, [value])
+}
+
 export type Shared<T> = {
 	promise: Promise<T>
 	controller: AbortController

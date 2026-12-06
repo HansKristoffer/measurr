@@ -27,7 +27,6 @@ import type { ResolvedPeriod } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
 	GROUPING_PREVIOUS_COUNT,
-	type NormalizedFilter,
 	type NormalizedQuery,
 	type PlanContext,
 	ROW_COUNT,
@@ -40,6 +39,7 @@ import {
 	groupColumns,
 	groupingSets,
 	isOnePass,
+	maxPossibleGroups,
 	measureColumns,
 	measureNode,
 	moneyLeafMeasures,
@@ -52,7 +52,7 @@ import {
 	withComment
 } from './plan.js'
 import { MAX_GROUPING_SET_COLUMNS } from './query.js'
-import { type Shared, share } from './share.js'
+import { type Shared, pushTo, share } from './share.js'
 
 type Row = Record<string, unknown>
 
@@ -63,6 +63,10 @@ export type BatchRequest = {
 		statement: SelectStatement,
 		signal: AbortSignal | undefined
 	) => Promise<readonly Row[]>
+	/**
+	 * The query this statement reads, with its filters' resolved keys, and its resolved sort and
+	 * `groupBy` only when grouped.
+	 */
 	query: NormalizedQuery
 	tenant: Tenant
 	tenantKey: string
@@ -73,20 +77,12 @@ export type BatchRequest = {
 	/** Active rollup key, or `null` for the base table; partitions batch coalescing. */
 	rollupKey?: string | null | undefined
 	now: Date
-	filters: readonly NormalizedFilter[]
 	filterKeys: readonly string[]
 	filterNodes: readonly ExprNode[]
 	period: ResolvedPeriod | null
 	/** Non-null only for adjacent comparison requests (`previous.end === period.start`). */
 	previous: ResolvedPeriod | null
 	grouped: boolean
-	groupBy: readonly string[]
-	sort: { by: string; direction: 'asc' | 'desc' } | null
-	limit: number
-	maxGroups: number
-	/** True when `groupBy` cardinality is bounded within `limit` for every period in this statement. */
-	isBounded: boolean
-	hasManyToMany: boolean
 	/** Leaf SQL measures required by this statement. */
 	measures: readonly string[]
 	metric?: string | undefined
@@ -113,7 +109,7 @@ const MAX_GROUPING_SET_ROWS = 1000
 
 /** Stable identifier for the join tables a request's statement pulls in. */
 function requestJoinSignature(req: BatchRequest): string {
-	const groups = groupColumns(req.dataset, req.groupBy, req.timezone)
+	const groups = groupColumns(req.dataset, req.query.groupBy, req.timezone)
 	const nodes: ExprNode[] = [
 		...req.filterNodes,
 		...groups.select.map((item) => item.node),
@@ -235,8 +231,24 @@ function sortedFilterKey(filterKeys: readonly string[]): string {
 	return [...filterKeys].sort().join('\u0000')
 }
 
-function hasExistsNode(nodes: readonly ExprNode[]): boolean {
-	return nodes.some(hasExists)
+/** Runs `req`'s own statement, as when nothing shares it. */
+function runAlone(
+	req: BatchRequest,
+	signal: AbortSignal | undefined
+): Promise<readonly Row[]> {
+	return req.execute(
+		withComment(req.alone(), req.commentTags, req.dataset.key, [req.metric]),
+		signal
+	)
+}
+
+/** Stops `entry` hearing its signal's abort while queued: what runs it listens from then on. */
+function detach(entry: PendingEntry): void {
+	const { signal } = entry.request
+	if (entry.onAbort && signal) {
+		signal.removeEventListener('abort', entry.onAbort)
+		entry.onAbort = undefined
+	}
 }
 
 /** Runs `statement` for a group of callers with shared abort & isolated retry on error. */
@@ -254,11 +266,8 @@ function runShared(
 	const cleanups: (() => void)[] = []
 
 	for (const entry of active) {
+		detach(entry)
 		const { signal } = entry.request
-		if (entry.onAbort && signal) {
-			signal.removeEventListener('abort', entry.onAbort)
-			entry.onAbort = undefined
-		}
 		if (!signal) continue
 		const onAbort = () => {
 			if (entry.aborted) return
@@ -300,32 +309,20 @@ function runShared(
 					entry.reject(error)
 					continue
 				}
-				const req = entry.request
 				// Retry solo so one failing measure never fails sibling queries in the batch.
-				req
-					.execute(
-						withComment(req.alone(), req.commentTags, req.dataset.key, [
-							req.metric
-						]),
-						req.signal
-					)
-					.then(entry.resolve, entry.reject)
+				runAlone(entry.request, entry.request.signal).then(
+					entry.resolve,
+					entry.reject
+				)
 			}
 		}
 	)
 }
 
 function runSolo(entry: PendingEntry): void {
-	const req = entry.request
 	runShared(
 		[entry],
-		(signal) =>
-			req.execute(
-				withComment(req.alone(), req.commentTags, req.dataset.key, [
-					req.metric
-				]),
-				signal
-			),
+		(signal) => runAlone(entry.request, signal),
 		(_e, rows) => rows
 	)
 }
@@ -398,12 +395,7 @@ export class BatchPlanner {
 	): Promise<unknown> {
 		return new Promise<unknown>((resolve) => {
 			const fn = getMany as unknown as CacheGetMany<never>
-			let queue = this.pendingCacheGets.get(fn)
-			if (!queue) {
-				queue = []
-				this.pendingCacheGets.set(fn, queue)
-			}
-			queue.push({ key, entry, resolve })
+			pushTo(this.pendingCacheGets, fn, { key, entry, resolve })
 			if (slot) {
 				slot.reachedCache()
 			} else if (this.preCache === 0 && !this.cacheFlushScheduled) {
@@ -535,12 +527,7 @@ export class BatchPlanner {
 				req.currencyKey,
 				req.query.time
 			])
-			let list = partitions.get(key)
-			if (!list) {
-				list = []
-				partitions.set(key, list)
-			}
-			list.push(entry)
+			pushTo(partitions, key, entry)
 		}
 
 		for (const entries of partitions.values()) {
@@ -602,16 +589,11 @@ export class BatchPlanner {
 			const key = JSON.stringify([
 				req.period && [req.period.start.getTime(), req.period.end.getTime()],
 				req.previous?.start.getTime() ?? null,
-				req.groupBy,
-				req.sort && [req.sort.by, req.sort.direction],
+				req.query.groupBy,
+				req.query.sort && [req.query.sort.by, req.query.sort.direction],
 				sortedFilterKey(req.filterKeys)
 			])
-			let bucket = groupedBuckets.get(key)
-			if (!bucket) {
-				bucket = []
-				groupedBuckets.set(key, bucket)
-			}
-			bucket.push(entry)
+			pushTo(groupedBuckets, key, entry)
 		}
 
 		const groupedSlots = [...groupedBuckets.values()]
@@ -653,9 +635,9 @@ export class BatchPlanner {
 			return
 		}
 		const measures = new Set<string>()
-		let maxLimit = first.limit
+		let maxLimit = first.query.limit
 		for (const { request } of entries) {
-			maxLimit = Math.max(maxLimit, request.limit)
+			maxLimit = Math.max(maxLimit, request.query.limit)
 			for (const m of request.measures) measures.add(m)
 		}
 		const statement = withComment(
@@ -672,7 +654,9 @@ export class BatchPlanner {
 			entries,
 			(signal) => first.execute(statement, signal),
 			(entry, rows) =>
-				entry.request.previous ? rows : rows.slice(0, entry.request.limit + 1)
+				entry.request.previous
+					? rows
+					: rows.slice(0, entry.request.query.limit + 1)
 		)
 	}
 
@@ -687,8 +671,12 @@ export class BatchPlanner {
 		usedGroupedSlots: Set<PendingEntry[]>,
 		usedUngrouped: Set<PendingEntry>
 	): void {
-		type Candidate = { entries: PendingEntry[]; lead: BatchRequest }
-		const setKey = (c: Candidate) => c.lead.groupBy.join(',')
+		type Candidate = {
+			entries: PendingEntry[]
+			lead: BatchRequest
+			maxGroups: number
+		}
+		const setKey = (c: Candidate) => c.lead.query.groupBy.join(',')
 
 		const byScan = new Map<string, Candidate[]>()
 		const addCandidate = (candidate: Candidate) => {
@@ -703,28 +691,23 @@ export class BatchPlanner {
 				sortedFilterKey(lead.filterKeys),
 				requestJoinSignature(lead)
 			].join('\u0001')
-			let list = byScan.get(key)
-			if (!list) {
-				list = []
-				byScan.set(key, list)
-			}
-			list.push(candidate)
+			pushTo(byScan, key, candidate)
 		}
 
 		for (const slot of groupedSlots) {
 			const lead = slot[0]?.request
+			if (!lead || hasManyToMany(lead)) continue
+			const { total, perPeriod } = groupBounds(lead)
 			if (
-				!lead ||
-				lead.hasManyToMany ||
-				lead.maxGroups > MAX_GROUPING_SET_ROWS ||
-				!slot.every((e) => e.request.isBounded)
+				total > MAX_GROUPING_SET_ROWS ||
+				slot.some((e) => perPeriod > e.request.query.limit)
 			) {
 				continue
 			}
-			addCandidate({ entries: slot, lead })
+			addCandidate({ entries: slot, lead, maxGroups: total })
 		}
 		for (const entry of ungroupedEntries) {
-			addCandidate({ entries: [entry], lead: entry.request })
+			addCandidate({ entries: [entry], lead: entry.request, maxGroups: 1 })
 		}
 
 		for (const candidates of byScan.values()) {
@@ -738,20 +721,20 @@ export class BatchPlanner {
 			let rowCount = 0
 			const picked: Candidate[] = []
 			for (const candidate of candidates) {
-				const added = candidate.lead.groupBy.filter(
+				const added = candidate.lead.query.groupBy.filter(
 					(d) => !groupDims.includes(d)
 				)
 				const addedColumns = groupColumns(lead.dataset, added, lead.timezone)
 					.select.length
 				if (
 					columnCount + addedColumns > MAX_GROUPING_SET_COLUMNS ||
-					rowCount + candidate.lead.maxGroups > MAX_GROUPING_SET_ROWS
+					rowCount + candidate.maxGroups > MAX_GROUPING_SET_ROWS
 				) {
 					continue
 				}
 				groupDims.push(...added)
 				columnCount += addedColumns
-				rowCount += candidate.lead.maxGroups
+				rowCount += candidate.maxGroups
 				picked.push(candidate)
 			}
 			if (new Set(picked.map(setKey)).size < 2) continue
@@ -776,7 +759,7 @@ export class BatchPlanner {
 				if (requestJoinSignature(req) !== joinSig) continue
 				if (![...shared].every((key) => req.filterKeys.includes(key))) continue
 				const extra = extraFilters(req, shared)
-				if (hasExistsNode(extra)) continue
+				if (extra.some(hasExists)) continue
 				const slice = sliceOf(req, extra, span)
 				if (slice.current.length > 0 || slice.previous) {
 					absorbed.push({ entry, slice })
@@ -789,7 +772,7 @@ export class BatchPlanner {
 			const gidOf = new Map<PendingEntry, number>()
 			const measures = new Set<string>()
 			for (const candidate of picked) {
-				const gid = sets.register(candidate.lead.groupBy)
+				const gid = sets.register(candidate.lead.query.groupBy)
 				for (const entry of candidate.entries) {
 					gidOf.set(entry, gid)
 					for (const m of entry.request.measures) measures.add(m)
@@ -881,7 +864,7 @@ export class BatchPlanner {
 						req.query,
 						matched,
 						req.dialect
-					).slice(0, req.limit + 1)
+					).slice(0, req.query.limit + 1)
 				}
 			)
 		}
@@ -933,7 +916,7 @@ export class BatchPlanner {
 			// A filter left out of WHERE moves into FILTER (WHERE ...), where `exists` is costly.
 			const members = [...cluster.entries, info.entry]
 			return members.some((member) =>
-				hasExistsNode(extraFilters(member.request, common))
+				extraFilters(member.request, common).some(hasExists)
 			)
 				? null
 				: common
@@ -1057,6 +1040,31 @@ type UngroupedCluster = {
 	entries: PendingEntry[]
 }
 
+function hasManyToMany({ dataset, query }: BatchRequest): boolean {
+	return query.groupBy.some(
+		(key) => dataset.dimensions[key]?.kind === 'manyToMany'
+	)
+}
+
+/** The most groups grouped `req` returns over both its periods, and over either one. */
+function groupBounds({ dataset, query, period, previous }: BatchRequest): {
+	total: number
+	perPeriod: number
+} {
+	const groupsIn = (target: ResolvedPeriod | null) =>
+		maxPossibleGroups(dataset, query.groupBy, target, query.time)
+	const current = groupsIn(period)
+	const before = previous ? groupsIn(previous) : 0
+	// A time series has other buckets in each period; other groups recur in both.
+	const series = query.groupBy.some(
+		(key) => dataset.dimensions[key]?.kind === 'timeBucket'
+	)
+	return {
+		total: series ? current + before : current,
+		perPeriod: Math.max(current, before)
+	}
+}
+
 function definitionOrder(
 	dataset: AnyDataset,
 	measures: ReadonlySet<string>
@@ -1110,7 +1118,7 @@ function simplifyDisjunction(predicates: readonly ExprNode[]): ExprNode | null {
 function plannedStatement(
 	req: BatchRequest,
 	measures: readonly string[],
-	limit = req.limit
+	limit = req.query.limit
 ): SelectStatement {
 	const context: PlanContext = {
 		tenant: req.tenant,
@@ -1120,13 +1128,9 @@ function plannedStatement(
 		resolvedValues: new Map(),
 		rowScope: req.rowScope
 	}
-	// `req.filters` already holds resolved keys.
 	const query: NormalizedQuery = {
 		...req.query,
-		groupBy: [...req.groupBy],
-		filters: [...req.filters],
 		measures: [...measures],
-		sort: req.sort,
 		limit
 	}
 	return req.previous && req.period
@@ -1146,10 +1150,7 @@ function splitEntry(
 ): PendingEntry[] {
 	const req = entry.request
 	// The halves listen for the abort themselves once they run.
-	if (entry.onAbort && req.signal) {
-		req.signal.removeEventListener('abort', entry.onAbort)
-		entry.onAbort = undefined
-	}
+	detach(entry)
 	const results: (readonly Row[] | undefined)[] = parts.map(() => undefined)
 	let failed = false
 	return parts.map((measures, i) => ({
