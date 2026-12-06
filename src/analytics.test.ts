@@ -1,4 +1,4 @@
-import { describe, expect, test } from 'bun:test'
+import { describe, expect, spyOn, test } from 'bun:test'
 import { z } from 'zod'
 import {
 	type AnalyticsCache,
@@ -33,7 +33,7 @@ import {
 	orders,
 	sales
 } from './fixtures/orders.js'
-import type { Row } from './analytics.js'
+import { type Row, sha256 } from './analytics.js'
 import { queryBatch } from './handler.js'
 import { planLookup } from './plan.js'
 import { memorySource } from './rows.js'
@@ -933,6 +933,82 @@ describe('cache', () => {
 		const result = await analytics.query(ordersQuery, ctx)
 
 		expect(result.totals.orders).toBe(3)
+	})
+
+	test('a key hashes the same identity text from release to release (apps persist keys)', async () => {
+		const keys: string[] = []
+		const o = table<Order>('orders')
+		const ordersOnly = defineDataset({
+			key: 'orders',
+			label: 'Orders',
+			description: 'One row per order.',
+			from: o,
+			tenantColumn: o.col('tenantId'),
+			time: { created: { column: o.col('createdAt'), label: 'Created' } },
+			measures: {
+				orders: measure.count({ label: 'Orders' }),
+				revenue: measure.sum(o.col('amount'), { label: 'Revenue' })
+			},
+			dimensions: {
+				status: dimension.enum(o.col('status'), {
+					label: 'Status',
+					labels: { PAID: 'Paid', OPEN: 'Open', REFUNDED: 'Refunded' }
+				})
+			}
+		})
+		const analytics = createAnalytics({
+			datasets: [ordersOnly],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			timezone: () => 'Europe/Copenhagen',
+			rowScope: () => ({
+				where: eq(o.col('status'), 'PAID'),
+				cacheKey: 'paid-only'
+			}),
+			currency: () => 'EUR',
+			now: () => new Date('2026-10-20T12:00:00Z'),
+			cache: {
+				get: (key) => {
+					keys.push(key)
+					return undefined
+				},
+				set: () => {}
+			}
+		})
+		const hashed: string[] = []
+		const digest = crypto.subtle.digest.bind(crypto.subtle)
+		const spy = spyOn(crypto.subtle, 'digest').mockImplementation(
+			(algorithm, data) => {
+				hashed.push(new TextDecoder().decode(data as Uint8Array))
+				return digest(algorithm, data)
+			}
+		)
+		try {
+			await analytics.query(
+				{
+					dataset: 'orders',
+					measures: ['orders', 'revenue'],
+					groupBy: ['status'],
+					filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }],
+					period: { last: { days: 7 } },
+					compareToPrevious: true
+				},
+				{ tenantId: 't1' }
+			)
+		} finally {
+			spy.mockRestore()
+		}
+
+		const [text] = hashed
+		expect(hashed).toHaveLength(1)
+		expect(keys).toEqual([`measurr:orders:${await sha256(text ?? '')}`])
+		expect(
+			text?.replace(/"definition":"[0-9a-f]{64}"/, '"definition":"…"')
+		).toBe(
+			'{"currency":"single:EUR","definition":"…","period":["2026-10-14","2026-10-20"],"previous":["2026-10-07","2026-10-13"],"query":{"compare":"previousPeriod","compareToPrevious":true,"dataset":"orders","filters":[{"dimension":"status","op":"in","values":["PAID"]}],"groupBy":["status"],"groupingSets":null,"limit":20,"measures":["orders","revenue"],"period":{"last":{"days":7}},"sort":null,"time":"created","totals":true},"rowScope":"paid-only","tenant":"t1","timezone":"Europe/Copenhagen"}'
+		)
 	})
 })
 
