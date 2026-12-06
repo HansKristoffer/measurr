@@ -38,6 +38,7 @@ import {
 	type NormalizedQuery,
 	type ParsedQuery,
 	type PlanContext,
+	type PlanRowsOptions,
 	ROW_CURRENCY_ALIAS,
 	type Tenant,
 	type TenantId,
@@ -2689,15 +2690,8 @@ export function createAnalytics<
 		rowScopeKey: string | null
 		currencyScope: ResolvedCurrencyScope | null
 		now: Date
-		columns: string[]
-		cell: Record<string, string | number | null | undefined> | undefined
-		measure: string | undefined
-		search: string | undefined
-		searchableColumns: string[]
-		sort: { by: string; direction: 'asc' | 'desc'; nulls: 'first' | 'last' }[]
+		plan: PlanRowsOptions
 		page: number
-		pageSize: number
-		offset: number
 		includeTotal: boolean
 		hasMoneyColumn: boolean
 	}
@@ -2705,22 +2699,7 @@ export function createAnalytics<
 	const prepareRows = async (
 		input: unknown,
 		ctx: Ctx,
-		rawOptions?: {
-			cell?: Record<string, string | number | null | undefined> | undefined
-			measure?: string | undefined
-			columns?: readonly string[] | undefined
-			search?: string | undefined
-			sort?:
-				| readonly {
-						by: string
-						direction?: 'asc' | 'desc' | undefined
-						nulls?: 'first' | 'last' | undefined
-				  }[]
-				| undefined
-			page?: number | undefined
-			pageSize?: number | undefined
-			includeTotal?: boolean | undefined
-		}
+		rawOptions?: RowsCallOptions
 	): Promise<PreparedRows> => {
 		if (typeof input !== 'object' || input === null || !('dataset' in input)) {
 			throw new AnalyticsError(
@@ -2938,46 +2917,65 @@ export function createAnalytics<
 			rowScopeKey: scope.cacheKey,
 			currencyScope,
 			now: at,
-			columns,
-			cell,
-			measure: measureKey,
-			search,
-			searchableColumns,
-			sort,
+			plan: {
+				columns,
+				cell,
+				measure: measureKey,
+				search,
+				searchableColumns,
+				sort,
+				limit: pageSize,
+				offset,
+				includeCurrency: Boolean(hasMoneyColumn && dataset.currencyColumn)
+			},
 			page,
-			pageSize,
-			offset,
 			includeTotal: Boolean(rawOptions?.includeTotal),
 			hasMoneyColumn
+		}
+	}
+
+	/** A rows call's page and count statements, and whether they provably match no rows. */
+	const rowsStatements = (
+		prepared: PreparedRows,
+		resolvedValues: PlanContext['resolvedValues'] = new Map()
+	) => {
+		const { dataset, query, tenant, timezone, period, now, plan } = prepared
+		const context: PlanContext = {
+			tenant,
+			timezone,
+			period,
+			now,
+			resolvedValues,
+			rowScope: prepared.rowScope
+		}
+		const comment = (statement: SelectStatement) =>
+			withComment(statement, commentTags, dataset.key, [])
+		// A search no readable column can match finds nothing.
+		const unsearchable =
+			plan.search !== undefined &&
+			plan.search !== '' &&
+			plan.searchableColumns?.length === 0
+		return {
+			page: comment(planRows(dataset, query, context, plan)),
+			count: prepared.includeTotal
+				? comment(planRowsCount(dataset, query, context, plan))
+				: null,
+			empty: unsearchable || isUnsatisfiable(dataset, query, context, period)
 		}
 	}
 
 	const rows = async (
 		input: unknown,
 		ctx: Ctx,
-		rawOptions?: {
-			cell?: Record<string, string | number | null | undefined> | undefined
-			measure?: string | undefined
-			columns?: readonly string[] | undefined
-			search?: string | undefined
-			sort?:
-				| readonly {
-						by: string
-						direction?: 'asc' | 'desc' | undefined
-						nulls?: 'first' | 'last' | undefined
-				  }[]
-				| undefined
-			page?: number | undefined
-			pageSize?: number | undefined
-			includeTotal?: boolean | undefined
+		rawOptions?: RowsCallOptions & {
 			signal?: AbortSignal | undefined
 			timeoutMs?: number | undefined
 		}
 	): Promise<RowsResult<Row>> => {
 		const startedAt = performance.now()
-		const dataset = knownDatasetKey(input)
+		const datasetKey = knownDatasetKey(input)
 		const heard = (rows: number) => ({
-			dataset,
+			dataset: datasetKey,
 			kind: 'rows' as const,
 			durationMs: Math.round(performance.now() - startedAt),
 			rows
@@ -2989,33 +2987,11 @@ export function createAnalytics<
 		try {
 			signal?.throwIfAborted()
 			const prepared = await prepareRows(input, ctx, rawOptions)
-			const {
-				dataset,
-				query,
-				tenant,
-				timezone,
-				period,
-				rowScope,
-				rowScopeKey,
-				currencyScope,
-				now: at,
-				columns,
-				cell,
-				measure: measureKey,
-				search,
-				searchableColumns,
-				sort,
-				page,
-				pageSize,
-				offset,
-				includeTotal,
-				hasMoneyColumn
-			} = prepared
+			const { dataset, query, tenant, timezone, period, plan } = prepared
+			const { columns, limit: pageSize } = plan
 			const { dialect } = sourceFor(dataset).source
-			const runWithSignal = (
-				statement: SelectStatement,
-				sig: AbortSignal | undefined
-			) => execute(dataset, statement, sig, tenant, {})
+			const run = (statement: SelectStatement, sig: AbortSignal | undefined) =>
+				execute(dataset, statement, sig, tenant, {})
 			const open = openFilters(dataset, query)
 			const resolvedValues =
 				open.length > 0
@@ -3023,77 +2999,36 @@ export function createAnalytics<
 							dataset,
 							open,
 							tenant,
-							at,
+							prepared.now,
 							timezone,
-							rowScope,
-							rowScopeKey,
-							runWithSignal,
+							prepared.rowScope,
+							prepared.rowScopeKey,
+							run,
 							signal,
 							undefined,
 							dialect,
 							lookupCache
 						)
 					: new Map<string, (string | number)[]>()
-			const planContext: PlanContext = {
-				tenant,
-				timezone,
-				period,
-				now: at,
-				resolvedValues,
-				rowScope
-			}
 			const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
-			const emptySearch =
-				search !== undefined && search !== '' && searchableColumns.length === 0
-			const empty =
-				emptySearch || isUnsatisfiable(dataset, query, planContext, period)
-			const includeCurrency = Boolean(hasMoneyColumn && dataset.currencyColumn)
-			const planOpts = {
-				columns,
-				cell,
-				measure: measureKey,
-				search,
-				searchableColumns,
-				sort,
-				limit: pageSize,
-				offset,
-				includeCurrency
-			}
-			const [rawRows, countRows] = empty
-				? [[], includeTotal ? [{ row_count: 0 }] : undefined]
+			const statements = rowsStatements(prepared, resolvedValues)
+			const [rawRows, countRows] = statements.empty
+				? [[], prepared.includeTotal ? [{ row_count: 0 }] : undefined]
 				: await Promise.all([
-						runWithSignal(
-							withComment(
-								planRows(dataset, query, planContext, planOpts),
-								commentTags,
-								dataset.key,
-								[]
-							),
-							signal
-						),
-						includeTotal
-							? runWithSignal(
-									withComment(
-										planRowsCount(dataset, query, planContext, planOpts),
-										commentTags,
-										dataset.key,
-										[]
-									),
-									signal
-								)
-							: Promise.resolve(undefined)
+						run(statements.page, signal),
+						statements.count && run(statements.count, signal)
 					])
 
 			const hasMore = rawRows.length > pageSize
 			const kept = hasMore ? rawRows.slice(0, pageSize) : rawRows
 			const totalCount =
-				includeTotal && countRows
+				prepared.includeTotal && countRows
 					? (dialect.decodeNumber(countRows[0]?.row_count) ?? 0)
 					: undefined
 
 			// Detect uniform currency across returned page when currencyColumn is present.
 			let uniformCurrency: string | null = null
-			if (hasMoneyColumn) {
+			if (prepared.hasMoneyColumn) {
 				if (dataset.currencyColumn) {
 					const found = new Set<string>()
 					let sawEmpty = false
@@ -3106,8 +3041,8 @@ export function createAnalytics<
 					if (!sawEmpty && found.size === 1) {
 						uniformCurrency = [...found][0] ?? null
 					}
-				} else if (currencyScope?.kind === 'single') {
-					uniformCurrency = currencyScope.code
+				} else if (prepared.currencyScope?.kind === 'single') {
+					uniformCurrency = prepared.currencyScope.code
 				}
 			}
 
@@ -3156,16 +3091,12 @@ export function createAnalytics<
 				return { key: colKey, label: col.label, sqlType }
 			})
 
-			const resultPeriod: ResultPeriod = period
-				? { from: period.from, to: period.to, timezone }
-				: { all: true, timezone }
-
 			report({ ...heard(outRows.length), outcome: 'success' }, ctx)
 
 			return {
-				period: resultPeriod,
+				period: resultPeriod(period, timezone),
 				rows: outRows,
-				page,
+				page: prepared.page,
 				pageSize,
 				hasMore,
 				...(totalCount !== undefined && { totalCount }),
@@ -3182,70 +3113,12 @@ export function createAnalytics<
 	const explainRows = async (
 		input: unknown,
 		ctx: Ctx,
-		rawOptions?: {
-			cell?: Record<string, string | number | null | undefined> | undefined
-			measure?: string | undefined
-			columns?: readonly string[] | undefined
-			search?: string | undefined
-			sort?:
-				| readonly {
-						by: string
-						direction?: 'asc' | 'desc' | undefined
-						nulls?: 'first' | 'last' | undefined
-				  }[]
-				| undefined
-			page?: number | undefined
-			pageSize?: number | undefined
-			includeTotal?: boolean | undefined
-		}
+		rawOptions?: RowsCallOptions
 	): Promise<CompiledStatement[]> => {
 		const prepared = await prepareRows(input, ctx, rawOptions)
-		const {
-			dataset,
-			query,
-			tenant,
-			timezone,
-			period,
-			rowScope,
-			now: at,
-			columns,
-			cell,
-			measure: measureKey,
-			search,
-			searchableColumns,
-			sort,
-			pageSize,
-			offset,
-			includeTotal,
-			hasMoneyColumn
-		} = prepared
-		const planContext: PlanContext = {
-			tenant,
-			timezone,
-			period,
-			now: at,
-			resolvedValues: new Map(),
-			rowScope
-		}
-		const planOpts = {
-			columns,
-			cell,
-			measure: measureKey,
-			search,
-			searchableColumns,
-			sort,
-			limit: pageSize,
-			offset,
-			includeCurrency: Boolean(hasMoneyColumn && dataset.currencyColumn)
-		}
-		const statements: SelectStatement[] = [
-			planRows(dataset, query, planContext, planOpts)
-		]
-		if (includeTotal) {
-			statements.push(planRowsCount(dataset, query, planContext, planOpts))
-		}
-		return statements.map((stmt) =>
-			compileFor(dataset, withComment(stmt, commentTags, dataset.key, []))
+		const { page, count } = rowsStatements(prepared)
+		return [page, ...(count ? [count] : [])].map((statement) =>
+			compileFor(prepared.dataset, statement)
 		)
 	}
 
@@ -3495,6 +3368,24 @@ function isTenantId(value: unknown): value is TenantId {
 		(typeof value === 'string' && value !== '') ||
 		(typeof value === 'number' && Number.isFinite(value))
 	)
+}
+
+/** What `rows` and `explainRows` take besides the query, before validation. */
+type RowsCallOptions = {
+	cell?: Record<string, string | number | null | undefined> | undefined
+	measure?: string | undefined
+	columns?: readonly string[] | undefined
+	search?: string | undefined
+	sort?:
+		| readonly {
+				by: string
+				direction?: 'asc' | 'desc' | undefined
+				nulls?: 'first' | 'last' | undefined
+		  }[]
+		| undefined
+	page?: number | undefined
+	pageSize?: number | undefined
+	includeTotal?: boolean | undefined
 }
 
 type PlannedSlot = {
