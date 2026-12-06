@@ -20,7 +20,6 @@ import {
 } from './compile.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
-	type AggregateFn,
 	type ColumnKey,
 	type ColumnValueOf,
 	type CompareOp,
@@ -115,6 +114,13 @@ function unwrapTableRows(value: unknown, tableName: string): readonly Row[] {
 	)
 }
 
+/** Rows as a loader or a page gives them: bare, in an API response, or in a `Result`. */
+type Page<T> =
+	| readonly T[]
+	| ApiResponseLike<readonly T[]>
+	| SafeResultLike<ApiResponseLike<readonly T[]>>
+	| SafeResultLike<readonly T[]>
+
 type Wrapped = SafeResultLike<unknown> | { readonly data: unknown }
 
 /** The payload of `V`: of a `Result` (and of the response inside it) or of any `{ data }`. */
@@ -148,15 +154,11 @@ export async function unwrap(
 	select?: (data: unknown) => unknown
 ): Promise<unknown> {
 	const resolved = await input
-	let payload: unknown
-	if (isSafeResult(resolved)) {
-		if (!resolved.ok) throw resolved.error
-		payload = isApiResponse(resolved.data) ? resolved.data.data : resolved.data
-	} else if (isRecord(resolved) && 'data' in resolved) {
-		payload = resolved.data
-	} else {
-		payload = resolved
-	}
+	// Unlike a loader's result, any `{ data }` counts as a response here.
+	const payload =
+		isRecord(resolved) && 'data' in resolved && !isSafeResult(resolved)
+			? resolved.data
+			: unwrapValue(resolved)
 	return select ? select(payload) : payload
 }
 
@@ -174,19 +176,7 @@ export async function unwrap(
  * ```
  */
 export function collectPages<T>(
-	pages:
-		| AsyncIterable<
-				| readonly T[]
-				| ApiResponseLike<readonly T[]>
-				| SafeResultLike<ApiResponseLike<readonly T[]>>
-				| SafeResultLike<readonly T[]>
-		  >
-		| Iterable<
-				| readonly T[]
-				| ApiResponseLike<readonly T[]>
-				| SafeResultLike<ApiResponseLike<readonly T[]>>
-				| SafeResultLike<readonly T[]>
-		  >,
+	pages: AsyncIterable<Page<T>> | Iterable<Page<T>>,
 	options?: CollectPagesOptions
 ): Promise<T[]>
 export function collectPages<Page, T>(
@@ -361,18 +351,7 @@ type UnwrapResourceValue<V> = [Awaited<V>] extends [
 	: Awaited<V>
 
 type ResourcesInput<Resources extends Record<string, unknown>, Client> = {
-	readonly [K in keyof Resources]: Resources[K] &
-		(
-			| ((ctx: ResourceContext<NoInfer<Client>>, params: never) => unknown)
-			| {
-					readonly load: (
-						ctx: ResourceContext<NoInfer<Client>>,
-						params: never
-					) => unknown
-					readonly ttlMs?: number | undefined
-					readonly scope?: 'tenant' | 'global' | undefined
-			  }
-		)
+	readonly [K in keyof Resources]: Resources[K] & ResourceEntry<NoInfer<Client>>
 }
 
 /** The loader of a resource entry: the function itself or its `load`. */
@@ -407,17 +386,25 @@ export type ResourceGetter<Resources extends Record<string, unknown>> = [
 export type RowRequest<
 	Client = unknown,
 	Resources extends Record<string, unknown> = Record<string, unknown>
+> = TableRowRequest<string, Row, Client, Resources>
+
+/** What a statement needs from one typed table `Name` with row shape `Row`. */
+export type TableRowRequest<
+	Name extends string = string,
+	Row = Record<string, unknown>,
+	Client = undefined,
+	Resources extends Record<string, unknown> = Record<string, never>
 > = {
 	/** The table's name, as given to `table()`. */
-	table: string
+	table: Name
 	/** The columns the statement reads; every row must hold them under these names. */
-	columns: readonly string[]
+	columns: readonly FilterCol<Row>[]
 	/**
 	 * Conditions the rows must meet, for the API to narrow what it returns: the tenant, the
 	 * period and plain filters for a dataset's own table, the keys of the rows that refer to it
 	 * for a joined one. Returning more rows than these allow is slower, never wrong.
 	 */
-	filters: readonly RowFilter[]
+	filters: readonly TypedRowFilter<Row>[]
 	/** Ergonomic typed accessors over `filters` (`eq`, `in`, `range`, `all`). */
 	filter: RowFilterHelper<Row>
 	/** Resolved tenant scope from `analytics` (available on root, joined and EXISTS tables). */
@@ -430,38 +417,16 @@ export type RowRequest<
 	signal?: AbortSignal | undefined
 }
 
-/** What a statement needs from one typed table `Name` with row shape `Row`. */
-export type TableRowRequest<
-	Name extends string = string,
-	Row = Record<string, unknown>,
-	Client = undefined,
-	Resources extends Record<string, unknown> = Record<string, never>
-> = {
-	table: Name
-	columns: readonly ([string] extends [keyof Row & string]
-		? string
-		: ColumnKey<Row>)[]
-	filters: readonly TypedRowFilter<Row>[]
-	filter: RowFilterHelper<Row>
-	tenant: Tenant | undefined
-	client: Client
-	resource: ResourceGetter<Resources>
-	signal?: AbortSignal | undefined
-}
-
 /** Request subset passed to a table's custom `key(request)` function. */
 export type TableKeyRequest<
 	Name extends string = string,
 	Row = Record<string, unknown>
-> = {
-	readonly table: Name
-	readonly columns: readonly ([string] extends [keyof Row & string]
-		? string
-		: ColumnKey<Row>)[]
-	readonly filters: readonly TypedRowFilter<Row>[]
-	readonly filter: RowFilterHelper<Row>
-	readonly tenant: Tenant | undefined
-}
+> = Readonly<
+	Pick<
+		TableRowRequest<Name, Row>,
+		'table' | 'columns' | 'filters' | 'filter' | 'tenant'
+	>
+>
 
 /** Discriminated request union across every table in `Tables`. */
 export type RowRequestFor<
@@ -483,11 +448,7 @@ type LoadedRow<Row> = [string] extends [keyof Row & string]
 	? Record<string, unknown>
 	: Partial<Row>
 
-type TableLoaderResult<Row> =
-	| readonly LoadedRow<Row>[]
-	| ApiResponseLike<readonly LoadedRow<Row>[]>
-	| SafeResultLike<ApiResponseLike<readonly LoadedRow<Row>[]>>
-	| SafeResultLike<readonly LoadedRow<Row>[]>
+type TableLoaderResult<Row> = Page<LoadedRow<Row>>
 
 type TableLoaderFn<
 	Name extends string,
@@ -521,9 +482,7 @@ export type TableLoaderConfig<
 	 * Timestamp column used for API date-range filtering (e.g. `'createdAt'`). Enables automatic
 	 * superset cache reuse and microtask interval coalescing for overlapping/adjacent ranges.
 	 */
-	readonly rangeColumn?:
-		| ([string] extends [keyof Row & string] ? string : ColumnKey<Row>)
-		| undefined
+	readonly rangeColumn?: FilterCol<Row> | undefined
 	/** Override the source's `ttlMs` (`0` disables TTL caching, keeping per-batch dedup). */
 	readonly ttlMs?: number | undefined
 	/** `'tenant'` (default) partitions by tenant; `'global'` shares across all tenants. */
@@ -766,7 +725,6 @@ function canonicalFilterKey(filter: RowFilter): string {
 }
 
 function canonicalFiltersKey(filters: readonly RowFilter[]): string {
-	if (filters.length === 0) return '[]'
 	const parts = filters.map(canonicalFilterKey).sort()
 	return `[${parts.join(',')}]`
 }
@@ -1059,7 +1017,8 @@ type RangeCacheEntry = CacheMeta &
 		readonly externalKey?: string | undefined
 	}
 
-type InFlightRangeEntry = RangeInterval & {
+type InFlightRangeEntry = {
+	readonly interval: RangeInterval
 	readonly key: string
 	readonly start: (signal: AbortSignal | undefined) => Promise<readonly Row[]>
 	readonly resourceDeps: Set<string>
@@ -1081,13 +1040,12 @@ type PendingRangeBucket = {
 	readonly tenantKey: string
 	readonly table: string
 	readonly rangeColumn: string
-	readonly baseKey: string
+	readonly rangeBucketKey: string
 	otherFilters: readonly RowFilter[]
 	readonly ttlMs: number | undefined
-	readonly loadRaw: (
-		request: RowRequest<unknown, Record<string, unknown>>,
-		resourceDeps: Set<string>
-	) => Promise<readonly Row[]>
+	readonly load: (
+		request: RowRequest<unknown, Record<string, unknown>>
+	) => unknown
 	readonly callers: PendingRangeCaller[]
 }
 
@@ -1118,16 +1076,8 @@ type RawTableRequest = {
 }
 
 function createTargetMatcher(
-	target?: RowSourceInvalidateTarget
+	target: RowSourceInvalidateTarget
 ): (meta: CacheMeta) => boolean {
-	if (
-		!target ||
-		(target.resource === undefined &&
-			target.table === undefined &&
-			target.tenant === undefined)
-	) {
-		return () => true
-	}
 	const wantTenant =
 		target.tenant !== undefined ? tenantScopeKey(target.tenant) : undefined
 	return (meta) => {
@@ -1193,7 +1143,6 @@ export function rowSource(
 		Record<string, unknown>
 	> & { readonly schema?: Record<string, SchemaTableLike> | undefined }
 ): RowSource {
-	const defaultTtlMs = options.ttlMs
 	const maxCacheEntries = Math.max(
 		1,
 		options.maxCacheEntries ?? DEFAULT_MAX_CACHE_ENTRIES
@@ -1208,78 +1157,39 @@ export function rowSource(
 			readonly scope: 'tenant' | 'global'
 		}
 	>()
-	if (options.resources) {
-		for (const [name, entry] of Object.entries(options.resources)) {
-			if (typeof entry === 'function') {
-				resourceConfigs.set(name, {
-					load: entry as (
-						ctx: ResourceContext<unknown>,
-						params: unknown
-					) => unknown,
-					ttlMs: undefined,
-					scope: 'tenant'
-				})
-			} else if (entry) {
-				resourceConfigs.set(name, {
-					load: entry.load as (
-						ctx: ResourceContext<unknown>,
-						params: unknown
-					) => unknown,
-					ttlMs: entry.ttlMs,
-					scope: entry.scope ?? 'tenant'
-				})
-			}
-		}
+	for (const [name, entry] of Object.entries(options.resources ?? {})) {
+		if (!entry) continue
+		const config: ResourceConfig<unknown> =
+			typeof entry === 'function' ? { load: entry } : entry
+		resourceConfigs.set(name, {
+			load: config.load as (
+				ctx: ResourceContext<unknown>,
+				params: unknown
+			) => unknown,
+			ttlMs: config.ttlMs,
+			scope: config.scope ?? 'tenant'
+		})
 	}
 
-	type NormalizedTableConfig = {
-		readonly load: (
-			request: RowRequest<unknown, Record<string, unknown>>
-		) => unknown
-		readonly key: 'all' | ((request: TableKeyRequest) => unknown) | undefined
-		readonly rangeColumn: string | undefined
-		readonly ttlMs: number | undefined
-		readonly scope: 'tenant' | 'global'
-		readonly fullRows: boolean
-	}
-
-	const tableConfigs = new Map<string, NormalizedTableConfig>()
-	if (options.tables) {
-		const rawTables = options.tables as Readonly<
-			Record<
-				string,
-				| ((req: RowRequest<unknown, Record<string, unknown>>) => unknown)
-				| TableLoaderConfig<string, Row, unknown, Record<string, unknown>>
-				| undefined
-			>
-		>
-		for (const [name, entry] of Object.entries(rawTables)) {
-			if (!entry) continue
-			if (typeof entry === 'function') {
-				tableConfigs.set(name, {
-					load: entry,
-					key: undefined,
-					rangeColumn: undefined,
-					ttlMs: undefined,
-					scope: 'tenant',
-					fullRows: false
-				})
-			} else {
-				tableConfigs.set(name, {
-					load: entry.load as (
-						req: RowRequest<unknown, Record<string, unknown>>
-					) => unknown,
-					key: entry.key as
-						| 'all'
-						| ((request: TableKeyRequest) => unknown)
-						| undefined,
-					rangeColumn: entry.rangeColumn,
-					ttlMs: entry.ttlMs,
-					scope: entry.scope ?? 'tenant',
-					fullRows: entry.key !== undefined || entry.rangeColumn !== undefined
-				})
-			}
+	const tableConfigs = new Map<
+		string,
+		TableLoaderConfig<string, Row, unknown> & {
+			readonly scope: 'tenant' | 'global'
+			readonly fullRows: boolean
 		}
+	>()
+	const rawTables: Readonly<
+		Record<string, TableEntry<string, Row, unknown> | undefined>
+	> = options.tables ?? {}
+	for (const [name, entry] of Object.entries(rawTables)) {
+		if (!entry) continue
+		const config: TableLoaderConfig<string, Row, unknown> =
+			typeof entry === 'function' ? { load: entry } : entry
+		tableConfigs.set(name, {
+			...config,
+			scope: config.scope ?? 'tenant',
+			fullRows: config.key !== undefined || config.rangeColumn !== undefined
+		})
 	}
 
 	const fallbackLoad = options.load as
@@ -1435,21 +1345,30 @@ export function rowSource(
 		internalCache.set(key, entry)
 	}
 
-	const readExternalCache = (
-		cache: ActionCacheLike,
-		extKey: string
+	/** A cross-request hit for `cacheKey`: from `cache` when there is one, else the TTL cache. */
+	const readTtl = (
+		cache: ActionCacheLike | undefined,
+		cacheKey: string,
+		ttl: number | undefined
 	):
-		| { hit: true; value: unknown; meta: ExternalKeyEntry | undefined }
-		| { hit: false } => {
+		| Pick<InternalCacheEntry, 'value' | 'resourceDeps' | 'loadedColumns'>
+		| undefined => {
+		if (!cache) {
+			return ttl !== undefined && ttl > 0
+				? readInternalCache(cacheKey)
+				: undefined
+		}
+		const extKey = `measurr:rows:${cacheKey}`
 		const raw = cache.get<unknown>(extKey)
 		if (raw === undefined) {
 			externalKeys.delete(extKey)
-			return { hit: false }
+			return undefined
 		}
+		const meta = externalKeys.get(extKey)
 		return {
-			hit: true,
 			value: raw === CACHED_UNDEFINED ? undefined : raw,
-			meta: externalKeys.get(extKey)
+			resourceDeps: meta?.resourceDeps ?? new Set(),
+			loadedColumns: meta?.loadedColumns ?? null
 		}
 	}
 
@@ -1508,9 +1427,6 @@ export function rowSource(
 		}
 	}
 
-	const effectiveTtl = (override: number | undefined): number | undefined =>
-		override !== undefined ? override : defaultTtlMs
-
 	const recordDeps = (
 		target: Set<string> | undefined,
 		sourceName: string | undefined,
@@ -1548,7 +1464,6 @@ export function rowSource(
 		const tKey =
 			config.scope === 'global' ? 'global' : tenantScopeKey(exec.tenant)
 		const cacheKey = `r:${tKey}:${name}${paramsKey}`
-		const extKey = `measurr:rows:${cacheKey}`
 		const batchState = getBatchState(exec.batch)
 
 		// 1. Per-batch cache (always consulted, even during a bypassCache refresh).
@@ -1573,7 +1488,7 @@ export function rowSource(
 			return fromBatch.value
 		}
 
-		const ttl = effectiveTtl(config.ttlMs)
+		const ttl = config.ttlMs ?? options.ttlMs
 		const getClient = memoClient(exec)
 
 		// 2. Cross-request TTL / external ActionCache (skipped when bypassCache is true).
@@ -1582,15 +1497,8 @@ export function rowSource(
 			: resolveExternalCache(undefined, exec.tenant)
 
 		if (!exec.bypassCache && ttl !== 0) {
-			if (extCache) {
-				const hit = readExternalCache(extCache, extKey)
-				if (hit.hit) {
-					return remember(hit.value, hit.meta?.resourceDeps ?? new Set())
-				}
-			} else if (ttl !== undefined && ttl > 0) {
-				const hit = readInternalCache(cacheKey)
-				if (hit) return remember(hit.value, hit.resourceDeps)
-			}
+			const hit = readTtl(extCache, cacheKey, ttl)
+			if (hit) return remember(hit.value, hit.resourceDeps)
 		}
 
 		// 3. In-flight deduplication (abort-safe across concurrent callers).
@@ -1744,35 +1652,23 @@ export function rowSource(
 		pendingRanges.clear()
 
 		for (const bucket of buckets) {
-			const activeCallers: PendingRangeCaller[] = []
-			for (let i = 0; i < bucket.callers.length; i++) {
-				const caller = bucket.callers[i]
-				if (!caller) continue
-				if (caller.signal?.aborted) {
-					caller.reject(caller.signal.reason)
-				} else {
-					activeCallers.push(caller)
-				}
-			}
-			if (activeCallers.length === 0) continue
-
-			activeCallers.sort((a, c) => {
-				if (a.interval.fromMs !== c.interval.fromMs) {
-					return a.interval.fromMs - c.interval.fromMs
-				}
-				return (
-					(a.interval.fromInclusive ? 0 : 1) -
-					(c.interval.fromInclusive ? 0 : 1)
-				)
+			const activeCallers = bucket.callers.filter((caller) => {
+				if (caller.signal?.aborted) caller.reject(caller.signal.reason)
+				return !caller.signal?.aborted
 			})
+			if (activeCallers.length === 0) continue
+			activeCallers.sort(
+				(a, c) =>
+					a.interval.fromMs - c.interval.fromMs ||
+					Number(!a.interval.fromInclusive) - Number(!c.interval.fromInclusive)
+			)
 
 			// Merge overlapping or touching intervals; keep disjoint ranges tight (e.g. YoY).
 			const groups: {
 				interval: RangeInterval
 				callers: PendingRangeCaller[]
 			}[] = []
-			for (let i = 0; i < activeCallers.length; i++) {
-				const caller = activeCallers[i] as PendingRangeCaller
+			for (const caller of activeCallers) {
 				const prev = groups[groups.length - 1]
 				if (prev && intervalsTouchOrOverlap(prev.interval, caller.interval)) {
 					prev.interval = widenInterval(prev.interval, caller.interval)
@@ -1783,13 +1679,9 @@ export function rowSource(
 			}
 
 			const batchState = getBatchState(bucket.batch)
-			const rangeBucketKey = `tr:${bucket.tenantKey}:${bucket.table}:${bucket.baseKey}`
+			const { rangeBucketKey } = bucket
 
-			for (let g = 0; g < groups.length; g++) {
-				const group = groups[g] as {
-					interval: RangeInterval
-					callers: PendingRangeCaller[]
-				}
+			for (const group of groups) {
 				const cached = findCoveringRange(
 					rangeBucketKey,
 					group.interval,
@@ -1797,9 +1689,7 @@ export function rowSource(
 					bucket.bypassCache
 				)
 				if (cached) {
-					for (let c = 0; c < group.callers.length; c++) {
-						group.callers[c]?.resolve(cached.rows)
-					}
+					for (const caller of group.callers) caller.resolve(cached.rows)
 					continue
 				}
 
@@ -1807,14 +1697,15 @@ export function rowSource(
 				const flightBucketKey = bucket.bypassCache
 					? `bypass:${bucket.batchId}:${rangeBucketKey}`
 					: rangeBucketKey
-				const activeFlights = inFlightRanges.get(flightBucketKey)
-				const coveringFlight = activeFlights?.find(
-					(entry) =>
-						inFlight.has(entry.key) && intervalCovers(entry, group.interval)
-				)
+				const coveringFlight = inFlightRanges
+					.get(flightBucketKey)
+					?.find(
+						(entry) =>
+							inFlight.has(entry.key) &&
+							intervalCovers(entry.interval, group.interval)
+					)
 				if (coveringFlight) {
-					for (let c = 0; c < group.callers.length; c++) {
-						const caller = group.callers[c] as PendingRangeCaller
+					for (const caller of group.callers) {
 						share(
 							inFlight,
 							coveringFlight.key,
@@ -1830,12 +1721,7 @@ export function rowSource(
 										name: bucket.table,
 										tenantKey: bucket.tenantKey,
 										resourceDeps: coveringFlight.resourceDeps,
-										fromMs: coveringFlight.fromMs,
-										fromInclusive: coveringFlight.fromInclusive,
-										fromValue: coveringFlight.fromValue,
-										toMs: coveringFlight.toMs,
-										toInclusive: coveringFlight.toInclusive,
-										toValue: coveringFlight.toValue,
+										...coveringFlight.interval,
 										rows: list,
 										expiresAt: Number.POSITIVE_INFINITY,
 										createdSeq: mutationSeq
@@ -1851,15 +1737,9 @@ export function rowSource(
 					continue
 				}
 
-				const columnSet = new Set<string>()
-				for (let c = 0; c < group.callers.length; c++) {
-					const cols = group.callers[c]?.columns
-					if (!cols) continue
-					for (let k = 0; k < cols.length; k++) {
-						const col = cols[k]
-						if (col !== undefined) columnSet.add(col)
-					}
-				}
+				const columnSet = new Set(
+					group.callers.flatMap((caller) => caller.columns)
+				)
 				const mergedFilters = buildRangeFilters(
 					bucket.otherFilters,
 					bucket.rangeColumn,
@@ -1890,7 +1770,7 @@ export function rowSource(
 						resource: makeResourceGetter(exec, sharedSignal, resourceDeps),
 						signal: sharedSignal
 					}
-					const rows = await bucket.loadRaw(req, resourceDeps)
+					const rows = unwrapTableRows(await bucket.load(req), bucket.table)
 					const meta: CacheMeta = {
 						kind: 'table',
 						name: bucket.table,
@@ -1930,7 +1810,7 @@ export function rowSource(
 				}
 
 				const flightEntry: InFlightRangeEntry = {
-					...group.interval,
+					interval: group.interval,
 					key: flightKey,
 					start,
 					resourceDeps
@@ -1951,8 +1831,7 @@ export function rowSource(
 						if (list.length === 0) inFlightRanges.delete(flightBucketKey)
 					})
 
-				for (let c = 0; c < group.callers.length; c++) {
-					const caller = group.callers[c] as PendingRangeCaller
+				for (const caller of group.callers) {
 					share(inFlight, flightKey, wrappedStart, caller.signal).then(
 						(rows) => caller.resolve(rows as readonly Row[]),
 						(err) => caller.reject(err)
@@ -1985,31 +1864,30 @@ export function rowSource(
 
 		const scope = config?.scope ?? 'tenant'
 		const tKey = scope === 'global' ? 'global' : tenantScopeKey(exec.tenant)
-		const ttl = effectiveTtl(config?.ttlMs)
+		const ttl = config?.ttlMs ?? options.ttlMs
 		const fullRows = config?.fullRows ?? false
 		const batchState = getBatchState(exec.batch)
+		/** The cache key of the filters: `config.key`'s, or of `filters` without one. */
+		const filterKeyOf = (filters: readonly RowFilter[]): string => {
+			if (config?.key === 'all') return 'all'
+			if (typeof config?.key !== 'function') return canonicalFiltersKey(filters)
+			return stableSerialize(
+				config.key({
+					table: raw.table,
+					columns: raw.columns,
+					filters: raw.filters,
+					filter: createFilterHelper(raw.filters),
+					tenant: exec.tenant
+				})
+			)
+		}
 
 		// Range-aware path when `rangeColumn` is configured on the table.
 		if (config?.rangeColumn) {
 			const extracted = extractRangeInterval(raw.filters, config.rangeColumn)
 			if (extracted?.empty) return []
 			if (extracted) {
-				let baseKey: string
-				if (config.key === 'all') {
-					baseKey = 'all'
-				} else if (typeof config.key === 'function') {
-					baseKey = stableSerialize(
-						config.key({
-							table: raw.table,
-							columns: raw.columns,
-							filters: raw.filters,
-							filter: createFilterHelper(raw.filters),
-							tenant: exec.tenant
-						})
-					)
-				} else {
-					baseKey = canonicalFiltersKey(extracted.otherFilters)
-				}
+				const baseKey = filterKeyOf(extracted.otherFilters)
 
 				const rangeBucketKey = `tr:${tKey}:${raw.table}:${baseKey}`
 				const cached = findCoveringRange(
@@ -2031,11 +1909,10 @@ export function rowSource(
 						tenantKey: tKey,
 						table: raw.table,
 						rangeColumn: config.rangeColumn,
-						baseKey,
+						rangeBucketKey,
 						otherFilters: extracted.otherFilters,
 						ttlMs: ttl,
-						loadRaw: async (req) =>
-							unwrapTableRows(await loaderFn(req), raw.table),
+						load: loaderFn,
 						callers: []
 					}
 					pendingRanges.set(pendingKey, bucket)
@@ -2065,29 +1942,11 @@ export function rowSource(
 			}
 		}
 
-		let filterKey: string
-		if (config?.key === 'all') {
-			filterKey = 'all'
-		} else if (typeof config?.key === 'function') {
-			filterKey = stableSerialize(
-				config.key({
-					table: raw.table,
-					columns: raw.columns,
-					filters: raw.filters,
-					filter: createFilterHelper(raw.filters),
-					tenant: exec.tenant
-				})
-			)
-		} else {
-			filterKey = canonicalFiltersKey(raw.filters)
-		}
-
-		const cacheKey = `t:${tKey}:${raw.table}:${filterKey}`
+		const cacheKey = `t:${tKey}:${raw.table}:${filterKeyOf(raw.filters)}`
 		const unfilteredKey =
 			config?.key === undefined && raw.filters.length > 0
 				? `t:${tKey}:${raw.table}:[]`
 				: null
-		const extKey = `measurr:rows:${cacheKey}`
 
 		// 1. Per-batch cache (exact key, then unfiltered superset if available).
 		const tryBatch = (key: string): readonly Row[] | undefined => {
@@ -2132,35 +1991,16 @@ export function rowSource(
 		}
 
 		if (!exec.bypassCache && ttl !== 0) {
-			const tryTtl = (
-				key: string,
-				eKey: string
-			): readonly Row[] | undefined => {
-				if (extCache) {
-					const hit = readExternalCache(extCache, eKey)
-					if (!hit.hit || !Array.isArray(hit.value)) return undefined
-					const rows = hit.value as readonly Row[]
-					const loadedCols = hit.meta ? hit.meta.loadedColumns : null
-					if (!rowsCoverColumns(rows, loadedCols, raw.columns)) return undefined
-					const deps = hit.meta?.resourceDeps ?? new Set<string>()
-					return remember(key, rows, deps, loadedCols)
+			const tryTtl = (key: string): readonly Row[] | undefined => {
+				const hit = readTtl(extCache, key, ttl)
+				if (!hit || !Array.isArray(hit.value)) return undefined
+				if (!rowsCoverColumns(hit.value, hit.loadedColumns, raw.columns)) {
+					return undefined
 				}
-				if (ttl !== undefined && ttl > 0) {
-					const hit = readInternalCache(key)
-					if (!hit) return undefined
-					const rows = hit.value as readonly Row[]
-					if (!rowsCoverColumns(rows, hit.loadedColumns, raw.columns)) {
-						return undefined
-					}
-					return remember(key, rows, hit.resourceDeps, hit.loadedColumns)
-				}
-				return undefined
+				return remember(key, hit.value, hit.resourceDeps, hit.loadedColumns)
 			}
 			const ttlHit =
-				tryTtl(cacheKey, extKey) ??
-				(unfilteredKey
-					? tryTtl(unfilteredKey, `measurr:rows:${unfilteredKey}`)
-					: undefined)
+				tryTtl(cacheKey) ?? (unfilteredKey ? tryTtl(unfilteredKey) : undefined)
 			if (ttlHit) return ttlHit
 		}
 
@@ -2261,7 +2101,7 @@ export function rowSource(
 			(target.resource === undefined &&
 				target.table === undefined &&
 				target.tenant === undefined)
-		const matches = createTargetMatcher(target)
+		const matches = isFullClear ? () => true : createTargetMatcher(target)
 
 		if (isFullClear) {
 			internalCache.clear()
@@ -2689,10 +2529,7 @@ function collectExistsNodes(
 /** The conditions that must all hold for `node` to: `a AND b` is `a` and `b`. */
 function conjuncts(node: ExprNode, out: ExprNode[] = []): ExprNode[] {
 	if (node.kind === 'logical' && node.op === 'and') {
-		for (let i = 0; i < node.items.length; i++) {
-			const item = node.items[i]
-			if (item) conjuncts(item, out)
-		}
+		for (const item of node.items) conjuncts(item, out)
 	} else {
 		out.push(node)
 	}
@@ -2704,9 +2541,10 @@ async function evaluate(
 	load: Load
 ): Promise<Row[]> {
 	const context: Context = { nowMs: statement.now.getTime(), exists: new Map() }
-	const nodes: ExprNode[] = []
-	for (const item of statement.select) nodes.push(item.node)
-	for (const node of statement.where) nodes.push(node)
+	const nodes = [
+		...statement.select.map((item) => item.node),
+		...statement.where
+	]
 	const columns = columnsRead(statement)
 	const rowsOf: RowsOf = (table, filters) =>
 		load({
@@ -2715,20 +2553,13 @@ async function evaluate(
 			filters
 		})
 
-	const conditions: ExprNode[] = []
-	for (const node of statement.where) conjuncts(node, conditions)
-	const rootFilters: RowFilter[] = []
-	for (const node of conditions) {
-		const filter = plainFilter(node, statement.from, context.nowMs)
-		if (filter) rootFilters.push(filter)
-	}
+	const rootFilters = statement.where
+		.flatMap((node) => conjuncts(node))
+		.flatMap((node) => plainFilter(node, statement.from, context.nowMs) ?? [])
 	const root = await rowsOf(statement.from, rootFilters)
 
 	const slots = new Map<TableRef, number>([[statement.from, 0]])
-	let scopes: Scope[] = new Array<Scope>(root.length)
-	for (let i = 0; i < root.length; i++) {
-		scopes[i] = [root[i] ?? null]
-	}
+	let scopes = root.map((row): Scope => [row])
 
 	const joins = collectJoins(
 		nodes,
@@ -2753,20 +2584,9 @@ async function evaluate(
 	const compiledWhere = statement.where.map((node) =>
 		compileExpr(node, slots, context)
 	)
-	const matching: Scope[] = []
-	for (let i = 0; i < scopes.length; i++) {
-		const scope = scopes[i]
-		if (!scope) continue
-		let ok = true
-		for (let w = 0; w < compiledWhere.length; w++) {
-			const cond = compiledWhere[w]
-			if (cond && !isTrue(cond(scope))) {
-				ok = false
-				break
-			}
-		}
-		if (ok) matching.push(scope)
-	}
+	const matching = scopes.filter((scope) =>
+		compiledWhere.every((cond) => isTrue(cond(scope)))
+	)
 
 	const compiledSelect = statement.select.map((item) => ({
 		alias: item.alias,
@@ -3123,21 +2943,14 @@ async function prepareExists(
 ): Promise<void> {
 	if (context.exists.has(exists)) return
 	const conditions = conjuncts(exists.where)
-	const filters: RowFilter[] = []
-	for (const inner of conditions) {
-		const filter = plainFilter(inner, exists.table, context.nowMs)
-		if (filter) filters.push(filter)
-	}
-	for (const filter of keyFilter(conditions, exists.table, outer, outerSlots)) {
-		filters.push(filter)
-	}
-
-	const rows = await rowsOf(exists.table, filters)
+	const rows = await rowsOf(exists.table, [
+		...conditions.flatMap(
+			(inner) => plainFilter(inner, exists.table, context.nowMs) ?? []
+		),
+		...keyFilter(conditions, exists.table, outer, outerSlots)
+	])
 	const innerSlots = new Map<TableRef, number>([[exists.table, 0]])
-	let innerScopes: Scope[] = new Array<Scope>(rows.length)
-	for (let i = 0; i < rows.length; i++) {
-		innerScopes[i] = [rows[i] ?? null]
-	}
+	let innerScopes = rows.map((row): Scope => [row])
 	const joins = collectJoins([exists.where], exists.table, [])
 	if (joins.length > 0) {
 		innerScopes = await applyJoinsInWaves(
@@ -3328,146 +3141,110 @@ function groupBy(scopes: readonly Scope[], keys: readonly Eval[]): Scope[][] {
 	return result
 }
 
-type CompiledAggregate = {
-	readonly fn: AggregateFn
-	readonly arg: Eval | null
-	readonly where: Eval | null
-	readonly percentile: number | undefined
-	/** Whether the argument is text, so min and max compare text. */
-	readonly textual: boolean
-}
-
 function compileAggregate(
 	node: Extract<ExprNode, { kind: 'aggregate' }>,
 	slots: ReadonlyMap<TableRef, number>,
 	context: Context
 ): GroupEval {
-	const arg = node.arg
-	const compiled: CompiledAggregate = {
-		fn: node.fn,
-		arg: arg ? compileExpr(arg, slots, context) : null,
-		where: node.where ? compileExpr(node.where, slots, context) : null,
-		percentile: node.percentile,
-		textual:
-			arg?.kind === 'toText' ||
-			(arg?.kind === 'coalesce' &&
-				arg.items.some((item) => item.kind === 'toText'))
-	}
-	return (group) => aggregate(compiled, group)
-}
+	const { fn, percentile } = node
+	const arg = node.arg ? compileExpr(node.arg, slots, context) : null
+	const where = node.where ? compileExpr(node.where, slots, context) : null
+	const counted = (group: readonly Scope[]) =>
+		where ? group.filter((scope) => isTrue(where(scope))) : group
+	if (fn === 'count' || !arg) return (group) => counted(group).length
 
-function aggregate(
-	node: CompiledAggregate,
-	group: readonly Scope[]
-): number | string | null {
-	const { fn, arg, where } = node
-
-	if (fn === 'count' || !arg) {
-		if (!where) return group.length
-		let count = 0
-		for (let i = 0; i < group.length; i++) {
-			if (isTrue(where(group[i] as Scope))) count++
-		}
-		return count
-	}
+	const valuesOf = (group: readonly Scope[]) =>
+		counted(group)
+			.map(arg)
+			.filter((value) => value !== null)
+	const numbersOf = (group: readonly Scope[]) =>
+		valuesOf(group)
+			.map(decodeNumber)
+			.filter((num) => num !== null)
 
 	if (fn === 'countDistinct' || fn === 'approxCountDistinct') {
-		const seen = new Set<unknown>()
-		let seenDates: Set<number> | null = null
-		for (let i = 0; i < group.length; i++) {
-			const scope = group[i] as Scope
-			if (where && !isTrue(where(scope))) continue
-			const value = arg(scope)
-			if (value === null) continue
-			if (value instanceof Date) {
-				seenDates ??= new Set()
-				seenDates.add(value.getTime())
-			} else if (typeof value === 'bigint') {
-				seen.add(Number(value))
-			} else if (typeof value === 'object') {
-				const num = decodeNumber(value)
-				if (num !== null) seen.add(num)
-			} else {
-				seen.add(value)
+		return (group) => {
+			const seen = new Set<unknown>()
+			let seenDates: Set<number> | null = null
+			for (const value of valuesOf(group)) {
+				if (value instanceof Date) {
+					seenDates ??= new Set()
+					seenDates.add(value.getTime())
+				} else if (typeof value === 'bigint') {
+					seen.add(Number(value))
+				} else if (typeof value === 'object') {
+					const num = decodeNumber(value)
+					if (num !== null) seen.add(num)
+				} else {
+					seen.add(value)
+				}
 			}
+			return seen.size + (seenDates ? seenDates.size : 0)
 		}
-		return seen.size + (seenDates ? seenDates.size : 0)
 	}
 
 	if (fn === 'sum' || fn === 'avg') {
-		let sum = 0
-		let count = 0
-		for (let i = 0; i < group.length; i++) {
-			const scope = group[i] as Scope
-			if (where && !isTrue(where(scope))) continue
-			const raw = arg(scope)
-			if (raw === null) continue
-			const num = decodeNumber(raw)
-			if (num === null) continue
-			sum += num
-			count++
+		return (group) => {
+			const numbers = numbersOf(group)
+			// An empty group is null, as in SQL.
+			if (numbers.length === 0) return null
+			const sum = numbers.reduce((total, num) => total + num, 0)
+			return fn === 'sum' ? sum : sum / numbers.length
 		}
-		// An empty group is null, as in SQL.
-		if (count === 0) return null
-		return fn === 'sum' ? sum : sum / count
 	}
 
 	if (fn === 'min' || fn === 'max') {
-		let bestNum: number | null = null
-		let bestStr: string | null = null
-		let isString = node.textual
-		for (let i = 0; i < group.length; i++) {
-			const scope = group[i] as Scope
-			if (where && !isTrue(where(scope))) continue
-			const raw = arg(scope)
-			if (raw === null) continue
-			if (isString) {
-				const str = String(raw)
-				if (bestStr === null || (fn === 'min' ? str < bestStr : str > bestStr))
-					bestStr = str
-				continue
-			}
-			const num = decodeNumber(raw)
-			if (num === null) {
-				if (typeof raw === 'string') {
-					isString = true
-					bestStr = bestNum !== null ? String(bestNum) : null
+		// Text arguments compare as text.
+		const textual =
+			node.arg?.kind === 'toText' ||
+			(node.arg?.kind === 'coalesce' &&
+				node.arg.items.some((item) => item.kind === 'toText'))
+		return (group) => {
+			let bestNum: number | null = null
+			let bestStr: string | null = null
+			let isString = textual
+			for (const raw of valuesOf(group)) {
+				if (isString) {
+					const str = String(raw)
 					if (
 						bestStr === null ||
-						(fn === 'min' ? raw < bestStr : raw > bestStr)
-					) {
-						bestStr = raw
-					}
+						(fn === 'min' ? str < bestStr : str > bestStr)
+					)
+						bestStr = str
+					continue
 				}
-				continue
+				const num = decodeNumber(raw)
+				if (num === null) {
+					if (typeof raw === 'string') {
+						isString = true
+						bestStr = bestNum !== null ? String(bestNum) : null
+						if (
+							bestStr === null ||
+							(fn === 'min' ? raw < bestStr : raw > bestStr)
+						) {
+							bestStr = raw
+						}
+					}
+					continue
+				}
+				if (bestNum === null || (fn === 'min' ? num < bestNum : num > bestNum))
+					bestNum = num
 			}
-			if (bestNum === null || (fn === 'min' ? num < bestNum : num > bestNum))
-				bestNum = num
+			return isString ? bestStr : bestNum
 		}
-		return isString ? bestStr : bestNum
 	}
 
-	// Median / percentile: collect numeric values once and sort only when needed.
-	const numbers: number[] = []
-	for (let i = 0; i < group.length; i++) {
-		const scope = group[i] as Scope
-		if (where && !isTrue(where(scope))) continue
-		const raw = arg(scope)
-		if (raw === null) continue
-		const num = decodeNumber(raw)
-		if (num !== null) numbers.push(num)
-	}
-	if (numbers.length === 0) return null
-	numbers.sort((a, b) => a - b)
 	// Linear interpolation matching Postgres `percentile_cont(p)` and ClickHouse `quantileExactInclusive(p)`.
 	const p =
-		fn === 'percentile' || fn === 'approxPercentile'
-			? (node.percentile ?? 0.5)
-			: 0.5
-	const pos = (numbers.length - 1) * p
-	const low = numbers[Math.floor(pos)] ?? 0
-	const high = numbers[Math.ceil(pos)] ?? 0
-	return low + (high - low) * (pos - Math.floor(pos))
+		fn === 'percentile' || fn === 'approxPercentile' ? (percentile ?? 0.5) : 0.5
+	return (group) => {
+		const numbers = numbersOf(group).sort((a, b) => a - b)
+		if (numbers.length === 0) return null
+		const pos = (numbers.length - 1) * p
+		const low = numbers[Math.floor(pos)] ?? 0
+		const high = numbers[Math.ceil(pos)] ?? 0
+		return low + (high - low) * (pos - Math.floor(pos))
+	}
 }
 
 function arithmetic(

@@ -19,7 +19,7 @@ import {
 	stableJson
 } from './analytics.js'
 import { type AnyDataset, MONEY_UNITS } from './dataset.js'
-import type { TimeBucketUnit } from './expr.js'
+import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
 import {
 	type IsoDate,
 	type PeriodInput,
@@ -497,15 +497,18 @@ type CheckMetrics<M extends readonly AnyMetric[]> = M extends readonly []
 		? { readonly duplicateMetricKey: DuplicateMetricKey<M> }
 		: unknown
 
+/** A request entry for any metric of `M`, its filters unchecked. */
+type AnyMetricItem<M extends readonly AnyMetric[]> = {
+	readonly key: M[number]['key']
+	readonly requestKey?: string | undefined
+	readonly filters?: unknown
+}
+
 type CheckedMetricItem<M extends readonly AnyMetric[], Item> = Item extends {
 	readonly key: infer K extends M[number]['key']
 }
 	? IsUnion<K> extends true
-		? {
-				readonly key: M[number]['key']
-				readonly requestKey?: string | undefined
-				readonly filters?: unknown
-			}
+		? AnyMetricItem<M>
 		: {
 				readonly key: K
 				readonly requestKey?: string | undefined
@@ -513,11 +516,7 @@ type CheckedMetricItem<M extends readonly AnyMetric[], Item> = Item extends {
 					| z.input<FilterSchemaOf<Extract<M[number], { key: K }>>>
 					| undefined
 			}
-	: {
-			readonly key: M[number]['key']
-			readonly requestKey?: string | undefined
-			readonly filters?: unknown
-		}
+	: AnyMetricItem<M>
 
 export type CheckedMetricsRequest<
 	M extends readonly AnyMetric[],
@@ -530,11 +529,7 @@ export type CheckedMetricsRequest<
 			? number extends Items['length']
 				? readonly CheckedMetricItem<M, Items[number]>[]
 				: { readonly [I in keyof Items]: CheckedMetricItem<M, Items[I]> }
-			: readonly {
-					readonly key: M[number]['key']
-					readonly requestKey?: string | undefined
-					readonly filters?: unknown
-				}[]
+			: readonly AnyMetricItem<M>[]
 	}
 
 type IsSnapshotMetric<Metric> = Metric extends {
@@ -575,17 +570,16 @@ type MetricComparedFor<Metric, Req> =
 					: boolean
 			: 'compare' extends keyof Req
 				? Req extends { readonly compare: undefined }
-					? 'compareToPrevious' extends keyof Req
-						? Req extends { readonly compareToPrevious: false | undefined }
-							? false
-							: boolean
-						: false
+					? ComparedByFlag<Req>
 					: boolean
-				: 'compareToPrevious' extends keyof Req
-					? Req extends { readonly compareToPrevious: false | undefined }
-						? false
-						: boolean
-					: false
+				: ComparedByFlag<Req>
+
+/** Whether a request without a definite `compare` compares, by its `compareToPrevious`. */
+type ComparedByFlag<Req> = 'compareToPrevious' extends keyof Req
+	? Req extends { readonly compareToPrevious: false | undefined }
+		? false
+		: boolean
+	: false
 
 type RequestedEntries<Req> = Req extends {
 	readonly metrics: infer Items extends readonly unknown[]
@@ -798,15 +792,6 @@ export type MetricRegistryOptions<
 		| undefined
 } & CheckMetrics<NoInfer<M>>
 
-const GRANULARITIES = [
-	'hour',
-	'day',
-	'week',
-	'month',
-	'quarter',
-	'year'
-] as const satisfies readonly TimeGranularity[]
-
 const NO_FILTERS = z.object({})
 
 export function createMetricRegistry<
@@ -859,7 +844,7 @@ export function createMetricRegistry<
 		).optional(),
 		from: z.date().optional(),
 		to: z.date().optional(),
-		granularity: z.enum(GRANULARITIES).optional(),
+		granularity: z.enum(TIME_BUCKET_UNITS).optional(),
 		compareToPrevious: z.boolean().default(false),
 		compare: z.enum(COMPARISON_MODES).optional()
 	})
@@ -1242,18 +1227,24 @@ export function createMetricRegistry<
 				// Joined before hashing, so every read of the run goes in one `getMany`.
 				const slot =
 					options.cache.getMany && !bypassCache ? planner.join() : undefined
-				const cacheKey = await resolveCacheKey(
-					metric,
-					metricRun,
-					tenant,
-					timezone,
-					target,
-					rowScopeCacheKey,
-					currencyCacheKey
-				).catch((error: unknown) => {
+				let cacheKey: string
+				try {
+					const text = stableJson({
+						metric: metric.key,
+						kind: metric.kind,
+						tenant: scopeKey(tenant),
+						timezone,
+						granularity: metricRun.granularity,
+						filters: metricRun.filters,
+						period: target ? [target.from, target.to] : null,
+						...(rowScopeCacheKey !== null && { rowScope: rowScopeCacheKey }),
+						...(currencyCacheKey !== null && { currency: currencyCacheKey })
+					})
+					cacheKey = `measurr:metric:${metric.key}:${await sha256(text)}`
+				} catch (error) {
 					slot?.done()
 					throw error
-				})
+				}
 				const entry: MetricCacheEntry<Ctx, Metric['key']> = {
 					metric: metric.key,
 					ctx: metricRun.ctx,
@@ -1410,29 +1401,6 @@ export function createMetricRegistry<
 	}
 }
 
-async function resolveCacheKey(
-	metric: AnyMetric,
-	metricRun: MetricRun<unknown, unknown>,
-	tenant: Tenant,
-	timezone: string,
-	period: ResolvedPeriod | null,
-	rowScopeKey: string | null,
-	currencyKey: string | null
-): Promise<string> {
-	const text = stableJson({
-		metric: metric.key,
-		kind: metric.kind,
-		tenant: scopeKey(tenant),
-		timezone,
-		granularity: metricRun.granularity,
-		filters: metricRun.filters,
-		period: period ? [period.from, period.to] : null,
-		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
-		...(currencyKey !== null && { currency: currencyKey })
-	})
-	return `measurr:metric:${metric.key}:${await sha256(text)}`
-}
-
 /** The caller's currency scope, as a `resolve` metric's cache key holds it. */
 function currencyKey(scope: unknown): string | null {
 	if (scope === null) return null
@@ -1459,10 +1427,9 @@ function describe(error: unknown): { code: MetricErrorCode; message: string } {
 }
 
 function bucketFor(granularity: TimeGranularity): MetricBucket {
-	if (granularity === 'hour') return 'hour'
-	if (granularity === 'day') return 'day'
-	if (granularity === 'week') return 'week'
-	return 'month'
+	return granularity === 'quarter' || granularity === 'year'
+		? 'month'
+		: granularity
 }
 
 function inferGranularity(days: number | null): TimeGranularity {
@@ -1535,7 +1502,7 @@ const kpiSchema = z.object({
 })
 const timeseriesSchema = z.object({
 	kind: z.literal('timeseries'),
-	granularity: z.enum(GRANULARITIES),
+	granularity: z.enum(TIME_BUCKET_UNITS),
 	series: z.array(
 		z.object({
 			key: z.string(),

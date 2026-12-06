@@ -1,4 +1,5 @@
 import {
+	type AggregateFn,
 	type ColumnMapping,
 	type Expr,
 	type ExprNode,
@@ -36,7 +37,7 @@ export type MinorUnits = number & { readonly [moneyBrand]: 'minor' }
 
 export const MONEY_UNITS = ['minor', 'major'] as const
 export type MoneyUnit = (typeof MONEY_UNITS)[number]
-export type AggregateFn = Extract<ExprNode, { kind: 'aggregate' }>['fn']
+export type { AggregateFn }
 
 /** Tracks at the type level whether a dataset declares `currencyColumn` without adding a positional generic parameter. */
 export type CurrencyMarker<HasCol extends boolean = boolean> = {
@@ -336,8 +337,7 @@ function numericAggregate<Fn extends AggregateFn>(
 }
 
 function percentileAggregate<Fn extends AggregateFn>(
-	fn: Fn,
-	name: string
+	fn: Fn
 ): PercentileAggregateBuilder<Fn> {
 	return ((
 		expr: Expr<'number'>,
@@ -346,7 +346,7 @@ function percentileAggregate<Fn extends AggregateFn>(
 	) => {
 		if (!Number.isFinite(p) || p <= 0 || p >= 1) {
 			throw new Error(
-				`${name} ${options.label}: p must be strictly between 0 and 1 (got ${p})`
+				`${fn} ${options.label}: p must be strictly between 0 and 1 (got ${p})`
 			)
 		}
 		return aggregate(
@@ -425,43 +425,29 @@ export type DerivedMeasureHelpers<Base extends string> = {
 	 * it, since the database limits the rows before the value exists.
 	 */
 	resolved: {
-		<Access extends string = never>(
+		<const U extends Base = never, Access extends string = never>(
 			options: Described<Access> & {
 				result: 'money'
 				unit: 'minor'
-				uses?: undefined
-			}
-		): ResolvedMeasure<'money', never, 'minor'> & Marked<NoInfer<Access>>
-		<Access extends string = never>(
-			options: Described<Access> & {
-				result: 'money'
-				unit: 'major'
-				uses?: undefined
-			}
-		): ResolvedMeasure<'money', never, 'major'> & Marked<NoInfer<Access>>
-		<const U extends Base, Access extends string = never>(
-			options: Described<Access> & {
-				result: 'money'
-				unit: 'minor'
-				uses: readonly U[]
+				uses?: readonly U[] | undefined
 			}
 		): ResolvedMeasure<'money', U, 'minor'> & Marked<NoInfer<Access>>
-		<const U extends Base, Access extends string = never>(
+		<const U extends Base = never, Access extends string = never>(
 			options: Described<Access> & {
 				result: 'money'
 				unit: 'major'
-				uses: readonly U[]
+				uses?: readonly U[] | undefined
 			}
 		): ResolvedMeasure<'money', U, 'major'> & Marked<NoInfer<Access>>
-		<R extends 'count' | 'number' | 'ratio', Access extends string = never>(
-			options: Described<Access> & { result: R; uses?: undefined }
-		): ResolvedMeasure<R, never, undefined> & Marked<NoInfer<Access>>
 		<
 			R extends 'count' | 'number' | 'ratio',
-			const U extends Base,
+			const U extends Base = never,
 			Access extends string = never
 		>(
-			options: Described<Access> & { result: R; uses: readonly U[] }
+			options: Described<Access> & {
+				result: R
+				uses?: readonly U[] | undefined
+			}
 		): ResolvedMeasure<R, U, undefined> & Marked<NoInfer<Access>>
 	}
 }
@@ -565,14 +551,14 @@ export const measure = {
 	median: numericAggregate('median'),
 
 	/** Interpolated percentile `p` strictly between 0 and 1 (e.g. `0.95` for p95). */
-	percentile: percentileAggregate('percentile', 'percentile'),
+	percentile: percentileAggregate('percentile'),
 
 	/**
 	 * Approximate percentile `p` strictly between 0 and 1: compiles to `quantileOrNull(p)` /
 	 * `quantileIfOrNull(p)` on ClickHouse, and falls back to `percentile_cont(p)` on Postgres
 	 * and exact linear interpolation on `measurr/rows`.
 	 */
-	approxPercentile: percentileAggregate('approxPercentile', 'approxPercentile'),
+	approxPercentile: percentileAggregate('approxPercentile'),
 
 	/**
 	 * The share of rows matching `numerator` among rows matching `denominator` (all rows when
@@ -1591,13 +1577,7 @@ export function defineDataset(
 		  >
 ): AnyDataset {
 	const isTimeless = definition.time === null
-	const timeEntries = isTimeless
-		? []
-		: Object.entries<{
-				column: Expr<'timestamp'>
-				label: string
-				partitionDate?: Expr<'string'> | undefined
-			}>(definition.time)
+	const timeEntries = isTimeless ? [] : Object.entries(definition.time)
 	const firstTime = timeEntries[0]
 	if (!isTimeless && !firstTime) {
 		throw new Error(
@@ -1621,7 +1601,7 @@ export function defineDataset(
 				...(field.partitionDate && { partitionDate: field.partitionDate.node })
 			}
 		])
-	) as Record<string, TimeField>
+	)
 
 	if (
 		definition.defaultTime !== undefined &&
@@ -1888,61 +1868,43 @@ function checkDerivedRefs(
 		)
 	if (entry?.kind === 'resolved')
 		fail(`${parentKind} measure ${parent} names ${key}, which is resolved`)
-	if (entry?.kind === 'ratio') {
-		checkDerivedRefs(measures, entry.numerator, [...path, key], fail)
-		checkDerivedRefs(measures, entry.denominator, [...path, key], fail)
-		return
-	}
-	if (entry?.kind === 'formula') {
-		for (const ref of entry.refs) {
-			checkDerivedRefs(measures, ref, [...path, key], fail)
-		}
-	}
+	const refs =
+		entry?.kind === 'ratio'
+			? [entry.numerator, entry.denominator]
+			: entry?.kind === 'formula'
+				? entry.refs
+				: []
+	for (const ref of refs) checkDerivedRefs(measures, ref, [...path, key], fail)
 }
 
-/** Checks that every column in `node` is reachable from `root` or one of `extraRoots`. */
+/**
+ * Checks that every column in `node` is reachable from `root` or one of `extraRoots`. An
+ * `exists` subquery brings its own table into scope for its condition, and a joined column's
+ * `ON` clause is checked too.
+ */
 export function validateExprColumns(
 	node: ExprNode,
 	root: TableRef,
 	where: string,
 	extraRoots: readonly TableRef[] = []
 ): void {
-	visitScoped(node, [root, ...extraRoots], (inner, roots) => {
-		if (inner.kind === 'column' && !roots.includes(rootOf(inner.table))) {
+	// An ON clause reads its own table, so visit each one once.
+	const seenJoins = new Set<TableRef>()
+	const visit = (inner: ExprNode, roots: readonly TableRef[]): void => {
+		if (inner.kind === 'exists') {
+			visit(inner.where, [...roots, inner.table])
+		} else if (inner.kind !== 'column') {
+			forEachChild(inner, (child) => visit(child, roots))
+		} else if (!roots.includes(rootOf(inner.table))) {
 			throw new Error(
 				`${where} reads ${inner.table.name}.${inner.column}, which is not joined to ${root.name}`
 			)
+		} else if (inner.table.join && !seenJoins.has(inner.table)) {
+			seenJoins.add(inner.table)
+			visit(inner.table.join.on, roots)
 		}
-	})
-}
-
-/**
- * Walks an expression while tracking which table roots are in scope: an `exists` subquery
- * brings its own table into scope for its condition, and a joined column's `ON` clause is
- * checked too.
- */
-function visitScoped(
-	node: ExprNode,
-	roots: readonly TableRef[],
-	visit: (node: ExprNode, roots: readonly TableRef[]) => void,
-	seenJoins = new Set<TableRef>()
-): void {
-	visit(node, roots)
-
-	if (node.kind === 'exists') {
-		visitScoped(node.where, [...roots, node.table], visit, seenJoins)
-		return
 	}
-	if (node.kind === 'column' && node.table.join && !seenJoins.has(node.table)) {
-		// An ON clause reads its own table, so visit each one once.
-		seenJoins.add(node.table)
-		visitScoped(node.table.join.on, roots, visit, seenJoins)
-		return
-	}
-
-	forEachChild(node, (child) => {
-		visitScoped(child, roots, visit, seenJoins)
-	})
+	visit(node, [root, ...extraRoots])
 }
 
 /** The plain string values a computed expression can produce. */

@@ -71,10 +71,9 @@ export type PrismaSourceOptions = {
 	maxWaitMs?: number | undefined
 }
 
-type PrismaTx = {
-	$queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>
-	$executeRawUnsafe(query: string, ...values: unknown[]): Promise<unknown>
-}
+type PrismaTx = Required<
+	Pick<PrismaClientLike, '$queryRawUnsafe' | '$executeRawUnsafe'>
+>
 
 /**
  * Builds a Postgres `AnalyticsSource` backed by any `PrismaClient` (or `$extends` client).
@@ -239,7 +238,6 @@ type NormalizedField = {
 	readonly kind: string
 	readonly type: string
 	readonly dbName: string
-	readonly isId: boolean
 	readonly isList: boolean
 	readonly relationName: string | undefined
 	readonly relationFromFields: readonly string[]
@@ -337,7 +335,6 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 				kind: rawField.kind,
 				type: rawField.type,
 				dbName: fieldDbName,
-				isId: Boolean(rawField.isId),
 				isList: Boolean(rawField.isList),
 				relationName: rawField.relationName ?? undefined,
 				relationFromFields: rawField.relationFromFields ?? [],
@@ -350,7 +347,7 @@ function normalizeSchema(input: PrismaMetadataInput): NormalizedPrismaSchema {
 				if (normalized.dbName !== normalized.name) {
 					columnMap[normalized.name] = normalized.dbName
 				}
-				if (normalized.isId && !idField) idField = normalized
+				if (rawField.isId && !idField) idField = normalized
 			}
 		}
 
@@ -510,8 +507,37 @@ export type PrismaTables<Models extends Record<string, object>> = {
 	): PrismaManyToManyLink<Models[TargetName]>
 }
 
-function columnExpr(ref: TableRef, dbColumn: string): ExprNode {
-	return { kind: 'column', table: ref, column: dbColumn }
+/** `left.leftColumn = right.rightColumn`, by database column names. */
+function columnsEqual(
+	left: TableRef,
+	leftColumn: string,
+	right: TableRef,
+	rightColumn: string
+): Expr<'boolean'> {
+	return new Expr({
+		kind: 'compare',
+		op: '=',
+		left: { kind: 'column', table: left, column: leftColumn },
+		right: { kind: 'column', table: right, column: rightColumn }
+	})
+}
+
+/** The database columns of `relation`'s foreign key: `[column of from, column of to]` pairs. */
+function foreignKeyColumns(
+	from: NormalizedModel,
+	to: NormalizedModel,
+	relation: NormalizedField
+): [string, string][] {
+	return relation.relationFromFields.flatMap((fromName, i) => {
+		const toName = relation.relationToFields[i]
+		if (!toName) return []
+		return [
+			[
+				from.fields.get(fromName)?.dbName ?? fromName,
+				to.fields.get(toName)?.dbName ?? toName
+			]
+		]
+	})
 }
 
 /**
@@ -598,18 +624,9 @@ export function prismaTables<Models extends Record<string, object>>(
 				`Prisma model "${model}" has no relation field "${relationField}"`
 		)
 		const targetModel = getModel(targetModelName)
-		const pairs: [string, string][] = []
+		let pairs = foreignKeyColumns(parentModel, targetModel, field)
 
-		if (field.relationFromFields.length > 0) {
-			for (let i = 0; i < field.relationFromFields.length; i++) {
-				const fromName = field.relationFromFields[i]
-				const toName = field.relationToFields[i]
-				if (!fromName || !toName) continue
-				const fromCol = parentModel.fields.get(fromName)?.dbName ?? fromName
-				const toCol = targetModel.fields.get(toName)?.dbName ?? toName
-				pairs.push([fromCol, toCol])
-			}
-		} else {
+		if (field.relationFromFields.length === 0) {
 			// Inverse side: locate the owning relation field on targetModel.
 			const backCandidates = [...targetModel.fields.values()].filter(
 				(candidate) =>
@@ -631,15 +648,9 @@ export function prismaTables<Models extends Record<string, object>>(
 								: 'no owning relation found on target model')
 				)
 			}
-			for (let i = 0; i < back.relationFromFields.length; i++) {
-				const targetFrom = back.relationFromFields[i]
-				const parentTo = back.relationToFields[i]
-				if (!targetFrom || !parentTo) continue
-				const parentCol = parentModel.fields.get(parentTo)?.dbName ?? parentTo
-				const targetCol =
-					targetModel.fields.get(targetFrom)?.dbName ?? targetFrom
-				pairs.push([parentCol, targetCol])
-			}
+			pairs = foreignKeyColumns(targetModel, parentModel, back).map(
+				([targetCol, parentCol]) => [parentCol, targetCol]
+			)
 		}
 
 		if (pairs.length === 0) {
@@ -650,14 +661,8 @@ export function prismaTables<Models extends Record<string, object>>(
 
 		const targetHandle = buildTable(targetModelName, options)
 		const buildOn = (joined: Table<Models[TargetName]>): Expr<'boolean'> => {
-			const comparisons = pairs.map(
-				([parentCol, targetCol]) =>
-					new Expr<'boolean'>({
-						kind: 'compare',
-						op: '=',
-						left: columnExpr(joined.ref, targetCol),
-						right: columnExpr(parent.ref, parentCol)
-					})
+			const comparisons = pairs.map(([parentCol, targetCol]) =>
+				columnsEqual(joined.ref, targetCol, parent.ref, parentCol)
 			)
 			if (comparisons.length === 1 && comparisons[0]) return comparisons[0]
 			return and(...comparisons)
@@ -718,24 +723,17 @@ export function prismaTables<Models extends Record<string, object>>(
 			const targetIdCol = targetModel.idField.dbName
 
 			const targetBase = buildTable(targetModelName)
-			const targetJoined = linkTable.leftJoin(
-				targetBase,
-				(t) =>
-					new Expr<'boolean'>({
-						kind: 'compare',
-						op: '=',
-						left: columnExpr(t.ref, targetIdCol),
-						right: columnExpr(linkTable.ref, targetJoinCol)
-					})
+			const targetJoined = linkTable.leftJoin(targetBase, (t) =>
+				columnsEqual(t.ref, targetIdCol, linkTable.ref, targetJoinCol)
 			)
 			tableModels.set(targetJoined.ref, targetModelName)
 
-			const on = new Expr<'boolean'>({
-				kind: 'compare',
-				op: '=',
-				left: columnExpr(linkTable.ref, parentJoinCol),
-				right: columnExpr(parent.ref, parentIdCol)
-			})
+			const on = columnsEqual(
+				linkTable.ref,
+				parentJoinCol,
+				parent.ref,
+				parentIdCol
+			)
 
 			return {
 				table: linkTable,

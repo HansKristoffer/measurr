@@ -756,9 +756,9 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 	const sortKeys =
 		nonEmpty([...sqlMeasureKeys, ...(groupKeys ?? [])]) ?? measureKeys
 
-	const notes = groupable
-		.filter(([, dim]) => dim.kind === 'manyToMany' && dim.note)
-		.map(([key, dim]) => `${key}: ${dim.kind === 'manyToMany' ? dim.note : ''}`)
+	const notes = groupable.flatMap(([key, dim]) =>
+		dim.kind === 'manyToMany' && dim.note ? [`${key}: ${dim.note}`] : []
+	)
 
 	const [firstFilter, ...otherFilters] = filterable.map(([key, dim]) =>
 		filterSchema(key, dim)
@@ -1046,13 +1046,13 @@ export function datasetResultSchema(dataset: AnyDataset): z.ZodType {
 	const measures = Object.fromEntries(
 		Object.entries(dataset.measures).map(([key, entry]) => [
 			key,
-			measureValue.optional().describe((entry as AnyMeasure).label)
+			measureValue.optional().describe(entry.label)
 		])
 	)
 	const dimensions = Object.fromEntries(
 		Object.entries(dataset.dimensions).map(([key, entry]) => [
 			key,
-			dimensionValue.optional().describe((entry as AnyDimension).label)
+			dimensionValue.optional().describe(entry.label)
 		])
 	)
 

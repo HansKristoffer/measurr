@@ -329,30 +329,21 @@ export class Expr<T extends SqlType, V = ValueOf<T> | null> {
 		this: Expr<'number', L>,
 		other: R
 	): Expr<'number', number | NullOf<L> | NullOf<ValuesOf<R>>> {
-		return arithmetic('+', this, other) as Expr<
-			'number',
-			number | NullOf<L> | NullOf<ValuesOf<R>>
-		>
+		return arithmetic('+', this, other)
 	}
 
 	sub<L extends number | null, R extends Operand<'number'>>(
 		this: Expr<'number', L>,
 		other: R
 	): Expr<'number', number | NullOf<L> | NullOf<ValuesOf<R>>> {
-		return arithmetic('-', this, other) as Expr<
-			'number',
-			number | NullOf<L> | NullOf<ValuesOf<R>>
-		>
+		return arithmetic('-', this, other)
 	}
 
 	mul<L extends number | null, R extends Operand<'number'>>(
 		this: Expr<'number', L>,
 		other: R
 	): Expr<'number', number | NullOf<L> | NullOf<ValuesOf<R>>> {
-		return arithmetic('*', this, other) as Expr<
-			'number',
-			number | NullOf<L> | NullOf<ValuesOf<R>>
-		>
+		return arithmetic('*', this, other)
 	}
 
 	/** Always a floating-point division, and `null` when dividing by zero. */
@@ -361,11 +352,11 @@ export class Expr<T extends SqlType, V = ValueOf<T> | null> {
 	}
 }
 
-function arithmetic(
+function arithmetic<V = number | null>(
 	op: '+' | '-' | '*' | '/',
 	left: Expr<'number'>,
 	right: Operand<'number'>
-): Expr<'number'> {
+): Expr<'number', V> {
 	return new Expr({
 		kind: 'arithmetic',
 		op,
@@ -657,16 +648,7 @@ function toNode(value: Expr<SqlType, unknown> | ParamValue): ExprNode {
 /** A literal value, always sent as a query parameter. */
 export function literal<V extends string | number | boolean | Date>(
 	value: V
-): Expr<
-	V extends number
-		? 'number'
-		: V extends boolean
-			? 'boolean'
-			: V extends Date
-				? 'timestamp'
-				: 'string',
-	V
-> {
+): Expr<CaseType<V>, V> {
 	return new Expr({ kind: 'param', value })
 }
 
@@ -1178,12 +1160,6 @@ function mapNode(node: ExprNode, fn: (node: ExprNode) => ExprNode): ExprNode {
 	let mapped: ExprNode
 	switch (node.kind) {
 		case 'compare':
-			mapped = {
-				...node,
-				left: mapNode(node.left, fn),
-				right: mapNode(node.right, fn)
-			}
-			break
 		case 'arithmetic':
 			mapped = {
 				...node,
