@@ -200,6 +200,7 @@ export {
 	type AnyRollup,
 	type Rollup,
 	type RollupDimensionMappingFor,
+	type RollupDistinctMapping,
 	type RollupEligibilityContext,
 	type RollupMeasureMappingFor,
 	type RollupSpec,

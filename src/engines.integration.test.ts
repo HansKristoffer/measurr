@@ -1224,8 +1224,7 @@ for (const engine of ENGINES) {
 							dataset: dataset === 'usageDaily' ? usageDaily : usageDates,
 							source,
 							tenant: 'A',
-							now: () => NOW,
-							period: { from: '2026-08-25', to: '2026-10-06' }
+							now: () => NOW
 						})
 					},
 					SLOW

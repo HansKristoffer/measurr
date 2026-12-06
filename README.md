@@ -354,6 +354,15 @@ presentTimeseries(result, {
 	keys: { orders: 'volume' } // without a series, the one line is named after the measure
 })
 
+presentTimeseries(result, {
+	bucket: 'day',
+	measures: [
+		{ measure: 'sprays', chartType: 'bar' },
+		{ measure: 'averageBattery', axis: 'right', chartType: 'line', label: 'Battery' }
+	]
+})
+// one series per measure, each on its own axis: a bar of sprays under a line of battery
+
 presentDistribution(result, { by: 'tag', measure: 'orders', chartType: 'donut', order: ['t2'] })
 // total is what the segments add up to, percent is 0-100; keys order omits go last.
 // `order` takes the wire keys, so `Object.keys(LABELS)` (a string[]) fails typecheck: use a
@@ -364,8 +373,20 @@ presentLeaderboard(result, { by: 'region', measure: 'orders', meta: (values) => 
 presentPivot(result, { rows: 'weekday', columns: 'hour', measure: 'orders', totals: true })
 // rows and columns by label; totals are sums of the cells, so leave them off for an average
 
+presentPivot(perUnit, {
+	rows: 'organization', columns: 'placement', measure: 'spraysPerUnitPerDay',
+	totals: 'groupingSets', // row, column and grand totals the database computed
+	rowKeys: 'all', columnKeys: 'all', // every value of a closed dimension, cells or not
+	cellTooltip: ({ values }) => `${values.unitsReporting} units`
+})
+// for a measure that does not add up (an average, a rate per unit): query with
+// `groupingSets: crossGroupingSets([['organization'], []], [['placement'], []])`
+
 presentTable(result, { columns: ['region', 'orders'], labels: { orders: 'Count' } })
 // a column per grouped dimension (its label; a bucket's date) and per measure, from `fields`
+
+presentTable(byType, { rowKeys: 'all' })
+// a result grouped by one closed dimension: a row for every value, counts 0 and the rest null
 ```
 
 `isKpi`, `isTimeSeries`, `isDistribution`, `isTable`, `isLeaderboard` and `isPivot` narrow a
@@ -788,6 +809,12 @@ export const ordersWithRollups = withRollups(orders, [dailyRollup])
 - Ranked by highest `priority` (default `0`), then coarsest grain (`month > week > day > hour`),
   then fewest mapped dimensions. `onQuery` and `explainBatch` report `rollup`, and `BatchPlanner`
   partitions rollup statements separately from base-table statements.
+- A `countDistinct` (or `approxCountDistinct`) measure maps to the rollup column holding its
+  key, for a rollup with a row per key in each of its groups: a per-unit daily table counts
+  `units: usageDaily.col('unitId')`. Its `where` must rewrite onto the rollup's columns, or the
+  base table answers.
+- A rollup over a day-grain time field cannot be hourly and must be bucketed in the field's
+  timezone; it then serves callers in any timezone.
 - Verify rollups against base tables with `assertRollupParity` (also run automatically by
   `assertDatasetContract` when rollups are attached).
 

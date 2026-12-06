@@ -21,6 +21,7 @@ import {
 } from './index.js'
 import { crossGroupingSets } from './query.js'
 import { memorySource } from './rows.js'
+import { presentPivot } from './shapes.js'
 
 type Ctx = { tenantId: string }
 const ctx: Ctx = { tenantId: 'A' }
@@ -512,6 +513,45 @@ describe('measure.perDay', () => {
 			{ tenantId: 'A', staff: true }
 		)
 		expect(typeof allowed.totals.spraysPerStaffPerDay).toBe('number')
+	})
+
+	test('a pivot of a per-unit rate takes its totals from grouping sets', async () => {
+		const { analytics } = usage()
+		const period = { from: '2026-08-25', to: '2026-09-30' } as const
+		const result = await analytics.query(
+			{
+				dataset: 'usageDaily',
+				measures: ['spraysPerUnitPerDay'],
+				groupBy: ['unit', 'month'],
+				groupingSets: crossGroupingSets([['unit'], []], [['month'], []]),
+				period
+			},
+			ctx
+		)
+		const pivot = presentPivot(result, {
+			rows: 'unit',
+			columns: 'month',
+			measure: 'spraysPerUnitPerDay',
+			totals: 'groupingSets'
+		})
+		const alone = await analytics.query(
+			{
+				dataset: 'usageDaily',
+				measures: ['spraysPerUnitPerDay'],
+				groupBy: ['month'],
+				period
+			},
+			ctx
+		)
+		expect(pivot.rows).toEqual(['u1', 'u2'])
+		expect(pivot.totals?.columnTotals).toEqual(
+			alone.rows.map((row) => row.spraysPerUnitPerDay ?? 0)
+		)
+		expect(pivot.totals?.grandTotal).toBe(alone.totals.spraysPerUnitPerDay ?? 0)
+		// Not the sum of the cells: a rate per unit does not add up.
+		expect(pivot.totals?.grandTotal).not.toBe(
+			pivot.values.flat().reduce((total, value) => total + value, 0)
+		)
 	})
 
 	test('a per-day measure of money is money, and reads a rollup when its parts can', async () => {

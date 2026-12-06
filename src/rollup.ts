@@ -80,7 +80,14 @@ export type RollupMeasureMappingFor<M> =
 			? Expr<'number'>
 			: [Fn] extends ['avg']
 				? { readonly sum: Expr<'number'>; readonly count: Expr<'number'> }
-				: never
+				: [Fn] extends ['countDistinct' | 'approxCountDistinct']
+					? /**
+						 * The rollup column holding the distinct key itself. The rollup must have a row
+						 * per key in each of its groups (its grain includes the key), so counting the
+						 * distinct values of the column counts the base table's.
+						 */
+						RollupDistinctMapping
+					: never
 		: M extends ShareMeasure
 			? {
 					readonly numerator: Expr<'number'>
@@ -169,8 +176,12 @@ export type RollupSpec<D extends AnyDataset> = {
 		| undefined
 }
 
+/** A distinct count's key column on a rollup table. */
+export type RollupDistinctMapping = Expr<'string' | 'number'>
+
 export type CompiledRollupMeasure =
 	| { readonly kind: 'column'; readonly node: ExprNode }
+	| { readonly kind: 'distinct'; readonly key: ExprNode }
 	| { readonly kind: 'avg'; readonly sum: ExprNode; readonly count: ExprNode }
 	| {
 			readonly kind: 'share'
@@ -359,6 +370,21 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 					sum: avg.sum.node,
 					count: avg.count.node
 				}
+			} else if (fn === 'countDistinct' || fn === 'approxCountDistinct') {
+				const key = baseMeasure.node.arg
+				if (!(mapping instanceof Expr) || mapping.node.kind !== 'column') {
+					throw new Error(
+						`Rollup ${spec.key} on ${dataset.key}: ${fn} measure "${mKey}" must map to the rollup column holding its key`
+					)
+				}
+				if (key?.kind !== 'column') {
+					throw new Error(
+						`Rollup ${spec.key} on ${dataset.key}: ${fn} measure "${mKey}" counts an expression, not a column, so no rollup column holds its key`
+					)
+				}
+				measures[mKey] = { kind: 'distinct', key: mapping.node }
+				// The key is a column of the rollup: filters and scopes on it rewrite onto it.
+				addMapping(dimMappings, key, mapping.node)
 			} else {
 				throw new Error(
 					`Rollup ${spec.key} on ${dataset.key}: measure "${mKey}" (${fn}) is not re-aggregatable on a rollup`
@@ -595,7 +621,16 @@ export async function selectRollup(
 	// Expand all leaf SQL measures needed by the query.
 	const groupedSortBy =
 		query.sort && query.sort.by in dataset.measures ? query.sort.by : undefined
-	const leafMeasures = sqlMeasures(dataset, query.measures, groupedSortBy, true)
+	// A sorted derived measure is computed from its leaves, which the rollup maps.
+	const leafMeasures = sqlMeasures(
+		dataset,
+		query.measures,
+		groupedSortBy,
+		true
+	).filter((mKey) => {
+		const kind = dataset.measures[mKey]?.kind
+		return kind === 'aggregate' || kind === 'share'
+	})
 	const needsMoneyCurrencyCol =
 		dataset.currencyColumn !== null &&
 		!singleCurrencyFromCtx &&
@@ -707,8 +742,18 @@ export async function selectRollup(
 		// currencyColumn dataset need their `where` rewritable onto rollup group-key
 		// dimensions so currency checks stay sound.
 		const measuresOk = leafMeasures.every((mKey) => {
-			if (!(mKey in rollup.measures)) return false
+			const mapped = rollup.measures[mKey]
+			if (!mapped) return false
 			const baseMeasure = dataset.measures[mKey]
+			// A distinct count re-applies its condition to the rollup's rows.
+			if (
+				mapped.kind === 'distinct' &&
+				baseMeasure?.kind === 'aggregate' &&
+				baseMeasure.node.where !== null &&
+				rewriteColumnNodes(baseMeasure.node.where, rollup.scopeColMap) === null
+			) {
+				return false
+			}
 			return !(
 				needsMoneyCurrencyCol &&
 				baseMeasure?.kind === 'aggregate' &&
@@ -792,7 +837,8 @@ const sumOf = (arg: ExprNode): ExprNode => ({
 /** A measure re-aggregated from a rollup's columns: counts sum (never null), averages divide. */
 function rollupNodeOf(
 	base: AnyMeasure,
-	mapped: CompiledRollupMeasure
+	mapped: CompiledRollupMeasure,
+	where?: ExprNode | null
 ): ExprNode {
 	switch (mapped.kind) {
 		case 'avg':
@@ -808,6 +854,13 @@ function rollupNodeOf(
 				op: '/',
 				left: sumOf(mapped.numerator),
 				right: sumOf(mapped.denominator)
+			}
+		case 'distinct':
+			return {
+				kind: 'aggregate',
+				fn: base.kind === 'aggregate' ? base.node.fn : 'countDistinct',
+				arg: mapped.key,
+				where: where ?? null
 			}
 		case 'column': {
 			const fn = base.kind === 'aggregate' ? base.node.fn : 'sum'
@@ -838,11 +891,16 @@ export function materializeRollupDataset(
 		} else if (base.kind === 'aggregate') {
 			const where =
 				base.node.where &&
-				rewriteColumnNodes(base.node.where, rollup.dimensionColMap)
+				rewriteColumnNodes(
+					base.node.where,
+					mapped.kind === 'distinct'
+						? rollup.scopeColMap
+						: rollup.dimensionColMap
+				)
 			measures[mKey] = {
 				...base,
 				node: { ...base.node, where },
-				rollupNode: rollupNodeOf(base, mapped)
+				rollupNode: rollupNodeOf(base, mapped, where)
 			}
 		} else {
 			measures[mKey] = { ...base, rollupNode: rollupNodeOf(base, mapped) }

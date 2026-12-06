@@ -3,7 +3,14 @@
  * timestamp at UTC midnight (`usage_daily`) and as a `DATE` (`usage_dates`). Both datasets
  * declare `grain: 'day', timezone: 'UTC'`, so a caller anywhere reads the rows of each date.
  */
-import { defineDataset, measure, rowColumn, table } from '../index.js'
+import {
+	defineDataset,
+	defineRollup,
+	measure,
+	rowColumn,
+	table,
+	withRollups
+} from '../index.js'
 import { NOW } from './orders.js'
 
 type UsageRow = {
@@ -15,11 +22,21 @@ type UsageRow = {
 }
 export type UsageDay = UsageRow & { day: Date }
 export type UsageDate = UsageRow & { day: string }
+/** The monthly rollup: one row per unit per UTC month. */
+export type UsageMonth = {
+	unitId: string
+	tenantId: string
+	month: Date
+	sprays: number
+	unitDays: number
+	employees: number
+}
 
 const days = table<UsageDay>('usage_daily')
 const dates = table<UsageDate>('usage_dates')
+const months = table<UsageMonth>('usage_monthly')
 
-export const usageDaily = defineDataset({
+const baseUsageDaily = defineDataset({
 	key: 'usageDaily',
 	label: 'Daily usage',
 	description: 'One row per unit per UTC day, with the day at UTC midnight.',
@@ -68,6 +85,34 @@ export const usageDaily = defineDataset({
 		defaultSort: [{ by: 'id', direction: 'asc' }]
 	}
 })
+
+/**
+ * Per unit and month, so the distinct units of any months are the distinct `unitId`s of their
+ * rows: `units` (a `countDistinct`) maps to the key column.
+ */
+export const monthlyUsage = defineRollup(baseUsageDaily, {
+	key: 'monthly_units',
+	from: months,
+	tenantColumn: months.col('tenantId'),
+	time: {
+		field: 'day',
+		grain: 'month',
+		column: months.col('month'),
+		timezone: 'UTC'
+	},
+	preScoped: true,
+	dimensions: {
+		unit: { key: months.col('unitId'), name: months.col('unitId') }
+	},
+	measures: {
+		sprays: months.col('sprays'),
+		rows: months.col('unitDays'),
+		units: months.col('unitId'),
+		employees: months.col('employees')
+	}
+})
+
+export const usageDaily = withRollups(baseUsageDaily, [monthlyUsage])
 
 export const usageDates = defineDataset({
 	key: 'usageDates',
@@ -165,9 +210,34 @@ if (usageRows.some((row) => row.day.getTime() >= NOW.getTime())) {
 	throw new Error('usage fixture: a seeded day is not before NOW')
 }
 
+/** Rolls the daily rows up per unit and UTC month, as the job filling the table would. */
+function monthlyRows(rows: readonly UsageDay[]): UsageMonth[] {
+	const byKey = new Map<string, UsageMonth>()
+	for (const row of rows) {
+		const month = new Date(
+			Date.UTC(row.day.getUTCFullYear(), row.day.getUTCMonth(), 1)
+		)
+		const key = `${row.tenantId}:${row.unitId}:${month.toISOString()}`
+		const entry = byKey.get(key) ?? {
+			unitId: row.unitId,
+			tenantId: row.tenantId,
+			month,
+			sprays: 0,
+			unitDays: 0,
+			employees: 0
+		}
+		entry.sprays += row.sprays
+		entry.unitDays += 1
+		entry.employees += row.employees
+		byKey.set(key, entry)
+	}
+	return [...byKey.values()]
+}
+
 export const usageTables = {
 	usage_daily: usageRows,
 	usage_dates: usageRows.map(
 		(row): UsageDate => ({ ...row, day: row.day.toISOString().slice(0, 10) })
-	)
+	),
+	usage_monthly: monthlyRows(usageRows)
 }

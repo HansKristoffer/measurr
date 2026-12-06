@@ -13,20 +13,31 @@ import {
 	monthlyRollup
 } from './fixtures/ledger.js'
 import {
+	type AnalyticsSource,
 	type AnyDataset,
 	allRows,
 	allTenants,
 	createAnalytics,
+	defineDataset,
 	defineRollup,
 	eq,
 	gte,
+	lower,
 	mapColumn,
+	measure,
 	minutesAgo,
 	mixedCurrency,
 	type RowScopeResult,
 	table,
 	withRollups
 } from './index.js'
+import { NOW as USAGE_NOW } from './fixtures/orders.js'
+import {
+	type UsageDay,
+	type UsageMonth,
+	usageDaily,
+	usageTables
+} from './fixtures/usage.js'
 import { memorySource } from './rows.js'
 import {
 	assertDatasetContract,
@@ -442,4 +453,186 @@ test('a rollup that is not pre-scoped applies the dataset scope', async () => {
 
 	expect(rollup).toBe(dailyRollup.key)
 	expect(result.totals.maxAmount).toBe(3000)
+})
+
+describe('a distinct count on a rollup', () => {
+	/** Memory over the usage tables, recording each statement. */
+	const recording = () => {
+		const statements: string[] = []
+		const base = memorySource(usageTables)
+		const source: AnalyticsSource = {
+			dialect: base.dialect,
+			execute: (statement, execution) => {
+				statements.push(statement.text)
+				return base.execute(statement, execution)
+			}
+		}
+		return { source, statements }
+	}
+	const options = (source: AnalyticsSource, timezone = 'UTC') => ({
+		sources: { main: source },
+		tenant: (ctx: { tenantId: string }) => ctx.tenantId,
+		timezone: () => timezone,
+		now: () => USAGE_NOW
+	})
+
+	test('counts the key column of a rollup whose grain includes the key', async () => {
+		const report = await assertRollupParity({
+			dataset: usageDaily,
+			source: memorySource(usageTables),
+			tenant: 'A',
+			now: () => USAGE_NOW
+		})
+		expect(report.checks.map((check) => check.name)).toContain(
+			'rollup monthly_units: totals (sprays, rows, units, employees)'
+		)
+
+		// A per-unit-per-day rate reads the rollup too, from a caller anywhere.
+		const { source, statements } = recording()
+		const analytics = createAnalytics({
+			datasets: [usageDaily],
+			...options(source, 'Pacific/Honolulu')
+		})
+		const query = {
+			dataset: 'usageDaily',
+			measures: ['spraysPerUnitPerDay', 'units'],
+			groupBy: ['month'],
+			period: { from: '2026-08-01', to: '2026-09-30' }
+		} as const
+		const routed = await analytics.query(query, { tenantId: 'A' })
+		expect(statements.at(-1)).toContain('usage_monthly')
+		const onBase = await analytics.query(
+			query,
+			{ tenantId: 'A' },
+			{ useRollups: false }
+		)
+		expect(statements.at(-1)).not.toContain('usage_monthly')
+		expect(routed.rows).toEqual(onBase.rows)
+		expect(routed.totals).toEqual(onBase.totals)
+		expect(routed.totals.units).toBe(2)
+
+		// Sorted by the rate, it still reads the rollup: the sort is computed from its leaves.
+		const sortedQuery = {
+			dataset: 'usageDaily',
+			measures: ['spraysPerUnitPerDay'],
+			groupBy: ['unit'],
+			period: query.period,
+			sort: { by: 'spraysPerUnitPerDay', direction: 'asc' }
+		} as const
+		const sorted = await analytics.query(sortedQuery, { tenantId: 'A' })
+		expect(statements.at(-1)).toContain('usage_monthly')
+		const sortedOnBase = await analytics.query(
+			sortedQuery,
+			{ tenantId: 'A' },
+			{ useRollups: false }
+		)
+		expect(sorted.rows).toEqual(sortedOnBase.rows)
+		expect(sorted.rows.map((row) => row.unit.key)).toEqual(['u2', 'u1'])
+	})
+
+	test('a condition the rollup cannot apply keeps the query on the base table', async () => {
+		const days = table<UsageDay>('usage_daily')
+		const months = table<UsageMonth>('usage_monthly')
+		const base = defineDataset({
+			key: 'busyUnits',
+			label: 'Busy units',
+			description: 'Units with many sprays.',
+			from: days,
+			tenantColumn: days.col('tenantId'),
+			time: {
+				day: {
+					column: days.col('day'),
+					label: 'Day',
+					grain: 'day',
+					timezone: 'UTC'
+				}
+			},
+			measures: {
+				busy: measure.countDistinct(days.col('unitId'), {
+					label: 'Busy units',
+					where: gte(days.col('sprays'), 1000)
+				}),
+				named: measure.countDistinct(days.col('unitId'), {
+					label: 'Unit u1',
+					where: eq(days.col('unitId'), 'u1')
+				})
+			},
+			dimensions: {}
+		})
+		const rollup = defineRollup(base, {
+			key: 'monthly',
+			from: months,
+			tenantColumn: months.col('tenantId'),
+			time: {
+				field: 'day',
+				grain: 'month',
+				column: months.col('month'),
+				timezone: 'UTC'
+			},
+			preScoped: true,
+			dimensions: {},
+			measures: { busy: months.col('unitId'), named: months.col('unitId') }
+		})
+		const { source, statements } = recording()
+		const analytics = createAnalytics({
+			datasets: [withRollups(base, [rollup])],
+			...options(source)
+		})
+		const period = { from: '2026-09-01', to: '2026-09-30' } as const
+		// Sprays per day are not on the rollup's rows: the base table answers.
+		await analytics.query(
+			{ dataset: 'busyUnits', measures: ['busy'], period },
+			{ tenantId: 'A' }
+		)
+		expect(statements.at(-1)).not.toContain('usage_monthly')
+		// The key itself is: the rollup answers, with the condition on its key column.
+		const named = await analytics.query(
+			{ dataset: 'busyUnits', measures: ['named'], period },
+			{ tenantId: 'A' }
+		)
+		expect(statements.at(-1)).toContain('usage_monthly')
+		expect(named.totals.named).toBe(1)
+	})
+
+	test('refuses a mapping that is not the key column', () => {
+		const days = table<UsageDay>('usage_daily')
+		const months = table<UsageMonth>('usage_monthly')
+		const base = defineDataset({
+			key: 'u',
+			label: 'U',
+			description: 'Usage.',
+			from: days,
+			tenantColumn: days.col('tenantId'),
+			time: {
+				day: {
+					column: days.col('day'),
+					label: 'Day',
+					grain: 'day',
+					timezone: 'UTC'
+				}
+			},
+			measures: {
+				pairs: measure.countDistinct(lower(days.col('unitId')), {
+					label: 'Pairs'
+				})
+			},
+			dimensions: {}
+		})
+		expect(() =>
+			defineRollup(base, {
+				key: 'm',
+				from: months,
+				tenantColumn: months.col('tenantId'),
+				time: {
+					field: 'day',
+					grain: 'month',
+					column: months.col('month'),
+					timezone: 'UTC'
+				},
+				preScoped: true,
+				dimensions: {},
+				measures: { pairs: months.col('unitId') }
+			})
+		).toThrow('counts an expression, not a column')
+	})
 })

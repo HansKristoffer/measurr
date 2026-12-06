@@ -28,6 +28,11 @@ type AnyResult = {
 	}
 	truncated: boolean
 	fields?: ResultFields
+	/** Each grouping set's rows, for a query with `groupingSets`. */
+	groupingSets?: readonly {
+		groupBy: readonly string[]
+		rows: readonly Record<string, unknown>[]
+	}[]
 }
 
 type RowOf<R extends AnyResult> = R['rows'][number]
@@ -475,23 +480,35 @@ export function toDistribution<R extends AnyResult, By extends DimensionOf<R>>(
  */
 export function toPivot<
 	R extends AnyResult,
-	Rows extends DimensionOf<R> = DimensionOf<R>
+	Rows extends DimensionOf<R> = DimensionOf<R>,
+	Cols extends OtherDimension<DimensionOf<R>, NoInfer<Rows>> = OtherDimension<
+		DimensionOf<R>,
+		NoInfer<Rows>
+	>
 >(
 	result: R,
 	options: {
 		rows: Rows
-		columns: OtherDimension<DimensionOf<R>, NoInfer<Rows>>
+		columns: Cols
 		measure: MeasureOf<R>
 		fill?: number | null
+		/** Rows to list even without cells (`'all'` for every value of a closed dimension), first. */
+		rowKeys?: IncludeKeysFor<DimensionKeyOf<R, Rows>> | undefined
+		/** Columns to list even without cells, first. */
+		columnKeys?: IncludeKeysFor<DimensionKeyOf<R, Cols>> | undefined
 	}
 ): PivotShape {
 	const fill = options.fill === undefined ? 0 : options.fill
-	const rowsOf = (dimension: string) =>
-		sortNumeric(
-			distinct(result.rows.map((row) => dimensionValue(row, dimension)))
+	const rowsOf = (dimension: string, include: IncludeKeys | undefined) => {
+		const found = distinct(
+			result.rows.map((row) => dimensionValue(row, dimension))
 		)
-	const rows = rowsOf(options.rows)
-	const columns = rowsOf(options.columns)
+		return include
+			? withKeys(result, dimension, found, include)
+			: sortNumeric(found)
+	}
+	const rows = rowsOf(options.rows, options.rowKeys)
+	const columns = rowsOf(options.columns, options.columnKeys)
 	const rowIndex = new Map(rows.map((entry, i) => [entry.key, i]))
 	const colIndex = new Map(columns.map((entry, i) => [entry.key, i]))
 	const values = rows.map(() => columns.map(() => fill))
@@ -522,19 +539,12 @@ export function toLeaderboard<R extends AnyResult>(
 	return {
 		kind: 'leaderboard',
 		items: result.rows.map((row, index) => {
-			// Every measure of the row: dimension values are `{ key, label }` objects.
-			const values: Measures = {}
-			for (const key in row) {
-				const raw = row[key]
-				if (typeof raw !== 'object' || raw === null) {
-					values[key] = typeof raw === 'number' ? raw : null
-				}
-			}
 			return {
 				...dimensionValue(row, options.by),
 				rank: index + 1,
 				value: measureValue(row, options.measure),
-				values
+				// Every measure of the row: dimension values are `{ key, label }` objects.
+				values: measureValues(row)
 			}
 		}),
 		truncated: result.truncated
@@ -1025,6 +1035,37 @@ export function presentKpi(
 	}
 }
 
+/** One series of a multi-measure time series: a measure, or a measure with how to draw it. */
+export type TimeseriesMeasure<M extends string = string> =
+	| M
+	| {
+			measure: M
+			/** The wire key; the measure's key by default. */
+			key?: string | undefined
+			/** The measure's label by default. */
+			label?: string | undefined
+			axis?: 'left' | 'right' | undefined
+			chartType?: 'line' | 'bar' | undefined
+	  }
+
+/**
+ * One series per measure, in order, each with its own axis and chart type: a bar of sprays
+ * with a line of battery on the right axis. Money measures scale by their own minor units, and
+ * the output's `money` is set when every measure shares one.
+ */
+export function presentTimeseries<
+	R extends AnyResult,
+	B extends TimeBucketOf<R> = TimeBucketOf<R>
+>(
+	result: R,
+	options: {
+		/** The time-bucket dimension the query grouped by, whatever it is called. */
+		bucket: B
+		measures: readonly TimeseriesMeasure<MeasureOf<R>>[]
+		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
+		scale?: MoneyUnit | undefined
+	}
+): TimeSeriesOutput
 export function presentTimeseries<
 	R extends AnyResult,
 	B extends TimeBucketOf<R> = TimeBucketOf<R>,
@@ -1059,18 +1100,26 @@ export function presentTimeseries<
 		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
 		scale?: MoneyUnit | undefined
 	}
+): TimeSeriesOutput
+export function presentTimeseries(
+	result: AnyResult,
+	options: {
+		bucket: string
+		measure?: string
+		measures?: readonly TimeseriesMeasure[]
+		series?: string | undefined
+		seriesKeys?: IncludeKeys | undefined
+		keys?: Readonly<Partial<Record<string, string>>> | undefined
+		labels?: Readonly<Partial<Record<string, string>>> | undefined
+		chartType?: 'line' | 'bar' | undefined
+		maxSeries?: number | undefined
+		otherLabel?: string | undefined
+		otherKey?: string | undefined
+		scale?: MoneyUnit | undefined
+	}
 ): TimeSeriesOutput {
-	const { divisor, meta } = moneyScaling(result, options.measure, options.scale)
 	// The previous period is drawn by its own call, as `shape` is in a metric.
 	const { previous: _, ...current } = result
-	const shape = toTimeseries(current as R, {
-		bucket: options.bucket,
-		measure: options.measure,
-		series: options.series,
-		seriesKeys: options.seriesKeys
-	})
-	const keys = options.keys as Renames | undefined
-	const labels = options.labels as Renames | undefined
 	// Each bucket date or hour parsed once across all series.
 	const bucketMs = new Map<string, number>()
 	const tsOf = (bucket: string) => {
@@ -1089,6 +1138,68 @@ export function presentTimeseries<
 		return new Date(ms)
 	}
 
+	if (options.measures) {
+		const drawn = options.measures.map((entry) => {
+			const spec = typeof entry === 'string' ? { measure: entry } : entry
+			const { divisor, meta } = moneyScaling(
+				result,
+				spec.measure,
+				options.scale
+			)
+			const [lane] = toTimeseries(
+				current as AnyResult,
+				{
+					bucket: options.bucket,
+					measure: spec.measure
+				} as never
+			).series
+			return {
+				meta,
+				unit: bucketUnit(result, options.bucket, undefined),
+				series: {
+					key: spec.key ?? spec.measure,
+					label: spec.label ?? fieldLabel(result, spec.measure),
+					points: (lane?.points ?? []).map((point) => ({
+						ts: tsOf(point.bucket),
+						bucket: point.bucket,
+						value: (point.value ?? 0) / divisor
+					})),
+					...(spec.chartType && { chartType: spec.chartType }),
+					...(spec.axis && { axis: spec.axis })
+				}
+			}
+		})
+		// One currency for the chart only when every measure is money in the same one.
+		const [first] = drawn
+		const shared =
+			first?.meta &&
+			drawn.every(
+				({ meta }) => JSON.stringify(meta) === JSON.stringify(first.meta)
+			)
+				? first.meta
+				: undefined
+		return {
+			kind: 'timeseries',
+			granularity: first?.unit ?? bucketUnit(result, options.bucket, undefined),
+			series: drawn.map((entry) => entry.series),
+			...(shared && { money: shared }),
+			...truncation(result)
+		}
+	}
+
+	const measure = options.measure ?? soleMeasure(result)
+	const { divisor, meta } = moneyScaling(result, measure, options.scale)
+	const shape = toTimeseries(
+		current as AnyResult,
+		{
+			bucket: options.bucket,
+			measure,
+			series: options.series,
+			seriesKeys: options.seriesKeys
+		} as never
+	)
+	const keys = options.keys as Renames | undefined
+	const labels = options.labels as Renames | undefined
 	let seriesList = shape.series.map((series) => {
 		const key = rename(keys, series.key)
 		return {
@@ -1312,21 +1423,45 @@ export function presentLeaderboard<R extends AnyResult>(
 	}
 }
 
+/** What a pivot cell's tooltip is made from. */
+export type PivotCell<R extends AnyResult = AnyResult> = {
+	row: DimensionValue
+	column: DimensionValue
+	/** The cell's value, scaled like the grid. */
+	value: number
+	/** Every measure of the cell's row, as the result holds them. */
+	values: MeasureValuesOf<R>
+}
+
 /**
  * A grid of `measure` by two grouped dimensions, rows and columns by label. Missing cells
- * are 0. `totals: true` adds row, column and grand totals: sums of the cells, so leave it off
- * for a measure that does not add up (an average, a share, a many-to-many split).
+ * are 0.
+ * - `totals: true` adds row, column and grand totals that are sums of the cells, so leave it
+ *   off for a measure that does not add up (an average, a share, a many-to-many split).
+ * - `totals: 'groupingSets'` reads them from the query's grouping sets instead, which holds for
+ *   any measure: group by both dimensions with `groupingSets` holding `[rows]`, `[columns]` and
+ *   `[]` besides `[rows, columns]` (`crossGroupingSets([[rows], []], [[columns], []])`).
+ * - `rowKeys` and `columnKeys` list rows and columns without cells (`'all'` for every value of
+ *   a closed dimension), first.
+ * - `cellTooltip` writes each cell's tooltip; cells without a row get `''`.
  */
 export function presentPivot<
 	R extends AnyResult,
-	Rows extends DimensionOf<R> = DimensionOf<R>
+	Rows extends DimensionOf<R> = DimensionOf<R>,
+	Cols extends OtherDimension<DimensionOf<R>, NoInfer<Rows>> = OtherDimension<
+		DimensionOf<R>,
+		NoInfer<Rows>
+	>
 >(
 	result: R,
 	options: {
 		rows: Rows
-		columns: OtherDimension<DimensionOf<R>, NoInfer<Rows>>
+		columns: Cols
 		measure: MeasureOf<R>
-		totals?: boolean | undefined
+		totals?: boolean | 'groupingSets' | undefined
+		rowKeys?: IncludeKeysFor<DimensionKeyOf<R, Rows>> | undefined
+		columnKeys?: IncludeKeysFor<DimensionKeyOf<R, Cols>> | undefined
+		cellTooltip?: ((cell: PivotCell<R>) => string | undefined) | undefined
 		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
 		scale?: MoneyUnit | undefined
 	}
@@ -1337,7 +1472,14 @@ export function presentPivot<
 		cells.map((cell) => (cell ?? 0) / divisor)
 	)
 	let totals: PivotOutput['totals']
-	if (options.totals) {
+	if (options.totals === 'groupingSets') {
+		totals = groupingSetTotals(result, options.rows, options.columns, {
+			measure: options.measure,
+			divisor,
+			rows: shape.rows,
+			columns: shape.columns
+		})
+	} else if (options.totals) {
 		const sum = (cells: number[]) => cells.reduce((a, b) => a + b, 0)
 		const rowTotals = values.map(sum)
 		totals = {
@@ -1346,6 +1488,30 @@ export function presentPivot<
 				sum(values.map((cells) => cells[c] ?? 0))
 			),
 			grandTotal: sum(rowTotals)
+		}
+	}
+
+	let cellTooltips: string[][] | undefined
+	if (options.cellTooltip) {
+		const tooltip = options.cellTooltip
+		const rowIndex = new Map(shape.rows.map((entry, i) => [entry.key, i]))
+		const colIndex = new Map(shape.columns.map((entry, i) => [entry.key, i]))
+		cellTooltips = shape.rows.map(() => shape.columns.map(() => ''))
+		for (const row of result.rows) {
+			const r = rowIndex.get(dimensionValue(row, options.rows).key)
+			const c = colIndex.get(dimensionValue(row, options.columns).key)
+			if (r === undefined || c === undefined) continue
+			const rowEntry = shape.rows[r]
+			const colEntry = shape.columns[c]
+			const cells = cellTooltips[r]
+			if (!rowEntry || !colEntry || !cells) continue
+			cells[c] =
+				tooltip({
+					row: rowEntry,
+					column: colEntry,
+					value: values[r]?.[c] ?? 0,
+					values: measureValues(row) as MeasureValuesOf<R>
+				}) ?? ''
 		}
 	}
 
@@ -1362,10 +1528,78 @@ export function presentPivot<
 		rows: shape.rows.map((row) => row.label),
 		columns: shape.columns.map((column) => column.label),
 		values,
+		...(cellTooltips && { cellTooltips }),
 		...(totals && { totals }),
 		...(meta && { money: meta }),
 		...truncation(result)
 	}
+}
+
+/**
+ * A pivot's totals from the result's grouping sets: each row's from the `[rows]` set, each
+ * column's from `[columns]`, the grand total from `[]` (or the result's totals).
+ */
+function groupingSetTotals(
+	result: AnyResult,
+	rowsKey: string,
+	columnsKey: string,
+	grid: {
+		measure: string
+		divisor: number
+		rows: readonly DimensionValue[]
+		columns: readonly DimensionValue[]
+	}
+): NonNullable<PivotOutput['totals']> {
+	const setOf = (dims: readonly string[]) =>
+		result.groupingSets?.find(
+			(set) =>
+				set.groupBy.length === dims.length &&
+				dims.every((dim) => set.groupBy.includes(dim))
+		)
+	const byRow = setOf([rowsKey])
+	const byColumn = setOf([columnsKey])
+	const grand = setOf([])
+	const missing = [
+		...(byRow ? [] : [`[${rowsKey}]`]),
+		...(byColumn ? [] : [`[${columnsKey}]`]),
+		...(grand || result.totals ? [] : ['[]'])
+	]
+	if (!byRow || !byColumn || missing.length > 0) {
+		throw new Error(
+			`totals: 'groupingSets' needs the grouping sets ${missing.join(', ')}; group with crossGroupingSets([['${rowsKey}'], []], [['${columnsKey}'], []])`
+		)
+	}
+	const value = (row: Record<string, unknown> | undefined) =>
+		(row ? (measureValue(row, grid.measure) ?? 0) : 0) / grid.divisor
+	const totalsBy = (
+		set: NonNullable<typeof byRow>,
+		dimension: string,
+		entries: readonly DimensionValue[]
+	) => {
+		const byKey = new Map(
+			set.rows.map((row) => [dimensionValue(row, dimension).key, row])
+		)
+		return entries.map((entry) => value(byKey.get(entry.key)))
+	}
+	return {
+		rowTotals: totalsBy(byRow, rowsKey, grid.rows),
+		columnTotals: totalsBy(byColumn, columnsKey, grid.columns),
+		grandTotal: grand
+			? value(grand.rows[0])
+			: (result.totals?.[grid.measure] ?? 0) / grid.divisor
+	}
+}
+
+/** The numbers of a row: its measures. */
+function measureValues(row: Record<string, unknown>): Measures {
+	const values: Measures = {}
+	for (const key in row) {
+		const raw = row[key]
+		if (typeof raw !== 'object' || raw === null) {
+			values[key] = typeof raw === 'number' ? raw : null
+		}
+	}
+	return values
 }
 
 /** The columns a table has: the ones named, or every dimension and measure. */
@@ -1391,6 +1625,11 @@ export function presentTable<
 		columns?: Cols
 		/** Column labels by key, where the dataset's are not the ones to show. */
 		labels?: Partial<Record<ColumnKeyOf<R, Cols>, string>> | undefined
+		/**
+		 * For a result grouped by one dimension: rows to list even without one (`'all'` for every
+		 * value of a closed dimension), first. Their counts are 0 and other measures null.
+		 */
+		rowKeys?: IncludeKeysFor<DimensionKeyOf<R, DimensionOf<R>>> | undefined
 		/** For `money` measures stored in minor units: `'major'` (default) divides by `10 ** minorUnits`; `'minor'` keeps raw minor units. */
 		scale?: MoneyUnit | undefined
 	} = {}
@@ -1444,7 +1683,7 @@ export function presentTable<
 	return {
 		kind: 'table',
 		columns,
-		rows: result.rows.map((row) => {
+		rows: withRowKeys(result, options.rowKeys).map((row) => {
 			const record: Record<string, string | number | null> = {}
 			for (let i = 0; i < columns.length; i++) {
 				const column = columns[i]
@@ -1463,4 +1702,42 @@ export function presentTable<
 		}),
 		...truncation(result)
 	} as TableOutput<TableRowOf<R, ColumnKeyOf<R, Cols>>, ColumnKeyOf<R, Cols>>
+}
+
+/**
+ * The rows of a result grouped by one dimension with a row for each of `include` first, in
+ * its order: counts 0 and other measures null where the result has no row.
+ */
+function withRowKeys(
+	result: AnyResult,
+	include: IncludeKeys | undefined
+): readonly Record<string, unknown>[] {
+	if (!include) return result.rows
+	const dimensions =
+		result.fields?.groupBy.map((field) => field.key) ??
+		Object.entries(result.rows[0] ?? {})
+			.filter(([, value]) => typeof value === 'object' && value !== null)
+			.map(([key]) => key)
+	const [dimension] = dimensions
+	if (dimensions.length !== 1 || dimension === undefined) {
+		throw new Error(
+			`rowKeys needs a result grouped by one dimension; it has ${dimensions.length > 0 ? dimensions.join(', ') : 'none'}`
+		)
+	}
+	const byKey = new Map(
+		result.rows.map((row) => [dimensionValue(row, dimension).key, row])
+	)
+	const found = result.rows.map((row) => dimensionValue(row, dimension))
+	const empty = (value: DimensionValue): Record<string, unknown> => ({
+		[dimension]: value,
+		...Object.fromEntries(
+			(result.fields?.measures ?? []).map((field) => [
+				field.key,
+				field.valueType === 'count' ? 0 : null
+			])
+		)
+	})
+	return withKeys(result, dimension, found, include).map(
+		(value) => byKey.get(value.key) ?? empty(value)
+	)
 }
