@@ -454,8 +454,9 @@ describe('prismaTables and assertPrismaSchema', () => {
 		expect(sql).toContain(
 			'LEFT JOIN "app"."venues" AS "venues" ON ("venues"."id" = "bookings"."venue_id")'
 		)
+		expect(sql).toContain('"venues"."country_id"')
 		expect(sql).toContain(
-			'LEFT JOIN "shared"."countries" AS "countries" ON ("countries"."id" = "venues"."country_id")'
+			'LEFT JOIN "shared"."countries" AS "countries" ON ("countries"."id" = "_pre"."__fk0")'
 		)
 		expect(sql).toContain(
 			'LEFT JOIN "app"."_BookingToLabel" AS "_BookingToLabel" ON ("_BookingToLabel"."A" = "bookings"."id")'

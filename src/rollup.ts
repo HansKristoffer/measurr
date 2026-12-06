@@ -874,14 +874,23 @@ function rollupNodeOf(
 	}
 }
 
+const materializedRollupCache = new WeakMap<
+	AnyDataset,
+	WeakMap<AnyRollup, AnyDataset>
+>()
+
 /**
  * Builds a synthetic `AnyDataset` view routed onto `rollup.from`, rewriting measures, dimensions,
  * time field, scope, and currency column so the existing SQL planner compiles unchanged.
+ * Memoized per `(dataset, rollup)` so downstream dataset WeakMap caches hit across queries.
  */
 export function materializeRollupDataset(
 	dataset: AnyDataset,
 	rollup: AnyRollup
 ): AnyDataset {
+	let byRollup = materializedRollupCache.get(dataset)
+	const cached = byRollup?.get(rollup)
+	if (cached) return cached
 	const measures: Record<string, AnyMeasure> = {}
 	for (const [mKey, base] of Object.entries(dataset.measures)) {
 		const mapped = rollup.measures[mKey]
@@ -925,7 +934,7 @@ export function materializeRollupDataset(
 		}
 	}
 
-	return {
+	const materialized: AnyDataset = {
 		...dataset,
 		from: rollup.from,
 		tenantColumn: rollup.tenantColumn,
@@ -949,6 +958,12 @@ export function materializeRollupDataset(
 		rows: null,
 		rollups: undefined
 	}
+	if (!byRollup) {
+		byRollup = new WeakMap()
+		materializedRollupCache.set(dataset, byRollup)
+	}
+	byRollup.set(rollup, materialized)
+	return materialized
 }
 
 /** A day-grain field's grain and timezone, which a rollup over it keeps. */

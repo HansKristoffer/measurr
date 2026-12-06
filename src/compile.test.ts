@@ -223,11 +223,13 @@ describe('planner rules', () => {
 	const analytics = analyticsFor(postgresDialect())
 
 	test('every statement filters by the tenant from the hook', async () => {
-		const statements = await analytics.explain(QUERIES.weeklyComputed, ctx)
+		const weekly = await analytics.explain(QUERIES.weeklyComputed, ctx)
+		const multi = await analytics.explain(QUERIES.byStatusAndRegion, ctx)
 
-		// The rows of each period, and one totals statement for both.
-		expect(statements).toHaveLength(3)
-		for (const statement of statements) {
+		// Adjacent grouped comparison collapses into one CTE statement; non-additive grouped queries stay 2 statements.
+		expect(weekly).toHaveLength(1)
+		expect(multi).toHaveLength(2)
+		for (const statement of [...weekly, ...multi]) {
 			const placeholder = /\("orders"\."tenantId" = \$(\d+)\)/.exec(
 				statement.text
 			)
@@ -916,7 +918,7 @@ describe('SQL engine compiler optimizations', () => {
 			ctx
 		)
 		expect(pruned?.text).not.toContain('JOIN "regions"')
-		expect(pruned?.text).toContain('"orders"."regionId" IN ($')
+		expect(pruned?.text).toContain('"orders"."regionId" = $')
 
 		// Grouping by region still needs regions.name, so the join stays while the filter stays pushed to orders.regionId
 		const [grouped] = await analytics.explain(
@@ -929,7 +931,7 @@ describe('SQL engine compiler optimizations', () => {
 			ctx
 		)
 		expect(grouped?.text).toContain('JOIN "regions"')
-		expect(grouped?.text).toContain('"orders"."regionId" IN ($')
+		expect(grouped?.text).toContain('"orders"."regionId" = $')
 	})
 
 	test('deduplicates repeated parameters while keeping cross-column string bindings separate for Postgres enum safety', async () => {
@@ -1009,5 +1011,296 @@ describe('SQL engine compiler optimizations', () => {
 		expect(sql).toContain('()')
 		// Postgres forbids positional ordinals in GROUPING SETS
 		expect(sql).not.toMatch(/GROUPING SETS \([^)]*\(\d+\)/)
+	})
+
+	test('compiles Postgres 2-stage hash count(DISTINCT) and keeps count(DISTINCT) on other dialects', async () => {
+		const forSprays = (dialect: Dialect) =>
+			createAnalytics({
+				datasets: [sprays],
+				sources: { main: { dialect, execute: async () => [] } },
+				tenant: (c: { tenantId: string }) => c.tenantId,
+				timezone: () => 'Europe/Copenhagen',
+				now: () => NOW,
+				resolvers: {
+					sprays: {
+						spraysPerDay: ({ rows, totals }) => ({
+							rows: rows.map((r) => r.values.sprays),
+							totals: totals.sprays
+						})
+					}
+				}
+			})
+		const pg = forSprays(postgresDialect())
+		const ch = forSprays(clickhouseDialect())
+		const query = {
+			dataset: 'sprays' as const,
+			measures: ['units', 'sprays', 'averageBattery'] as const,
+			groupBy: ['placement'] as const,
+			period: { last: { days: 30 } }
+		}
+
+		const [pgGrouped, pgTotals] = await pg.explain(query, ctx)
+		expect(pgGrouped?.text).not.toContain('count(DISTINCT')
+		expect(pgGrouped?.text).toContain('AS "__dk"')
+		expect(pgGrouped?.text).toContain(
+			'count(*) FILTER (WHERE "_cd"."__dk" IS NOT NULL)'
+		)
+		expect(pgTotals?.text).not.toContain('count(DISTINCT')
+		expect(pgTotals?.text).toContain('AS "__dk"')
+
+		const [chGrouped] = await ch.explain(query, ctx)
+		expect(chGrouped?.text).toContain('uniqExact(')
+	})
+
+	test('compiles Postgres compact inList: scalar =/<>, small IN, and = ANY($n) / <> ALL($n) for 6+ values', async () => {
+		const pg = analyticsFor(postgresDialect())
+
+		const [one] = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }]
+			},
+			ctx
+		)
+		expect(one?.text).toContain('"orders"."status" = $')
+		expect(one?.text).not.toContain(' IN (')
+
+		const [two] = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'status', op: 'in', values: ['PAID', 'OPEN'] }]
+			},
+			ctx
+		)
+		expect(two?.text).toContain('"orders"."status" IN ($')
+
+		const manyIds = [
+			'org-1',
+			'org-2',
+			'org-3',
+			'org-4',
+			'org-5',
+			'org "6", \\NULL\\'
+		]
+		const [many] = await pg.explain(
+			{ dataset: 'orders', measures: ['orders'] },
+			{ tenantId: manyIds }
+		)
+		expect(many?.text).toContain('"orders"."tenantId" = ANY($')
+		expect(many?.values[0]).toBe(
+			'{"org-1","org-2","org-3","org-4","org-5","org \\"6\\", \\\\NULL\\\\"}'
+		)
+
+		const [manyNotIn] = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [
+					{
+						dimension: 'region',
+						op: 'notIn',
+						values: ['r1', 'r2', 'r3', 'r4', 'r5', 'r6']
+					}
+				]
+			},
+			ctx
+		)
+		expect(manyNotIn?.text).toContain('<> ALL($')
+	})
+
+	test('defers Postgres to_char past native date grouping and skips redundant UTC conversions', async () => {
+		const utc = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			timezone: () => 'UTC',
+			now: () => NOW
+		})
+		const [stmt] = await utc.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['day'],
+				period: { last: { days: 7 } }
+			},
+			ctx
+		)
+		const sql = stmt?.text ?? ''
+		expect(sql).not.toContain("AT TIME ZONE 'UTC' AT TIME ZONE 'UTC'")
+		expect(sql).toContain('::date AS "g_day"')
+		expect(sql).toContain('to_char("_b"."g_day", \'YYYY-MM-DD\') AS "g_day"')
+	})
+
+	test('compiles Postgres parallel 2-stage GROUPING SETS, defers leaf LEFT JOINs, and skips bounded window caps', async () => {
+		const pg = analyticsFor(postgresDialect())
+
+		// Bounded grouping sets (status x size <= 9 rows < limit 20) skip row_number() window
+		const [boundedGs] = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['revenue'],
+				groupBy: ['status', 'size'],
+				groupingSets: hierarchySets(['status', 'size']),
+				limit: 20,
+				period: { last: { days: 7 } }
+			},
+			ctx
+		)
+		expect(boundedGs?.text).toContain('FROM (\nSELECT ')
+		expect(boundedGs?.text).toContain(') AS "_gs_in"')
+		expect(boundedGs?.text).toContain('GROUP BY GROUPING SETS (')
+		expect(boundedGs?.text).not.toContain('row_number()')
+
+		// Leaf to-one relation LEFT JOIN is deferred past inner aggregation
+		const [deferred] = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['region'],
+				period: { last: { days: 7 } },
+				totals: false
+			},
+			ctx
+		)
+		expect(deferred?.text).toContain(') AS "_pre" LEFT JOIN "regions"')
+		expect(deferred?.text).toContain('"orders"."regionId" AS "__fk0"')
+	})
+
+	test('compiles unbounded adjacent grouped comparisons as 1 CTE+UNION ALL and rolls up bounded avg/share totals in JS', async () => {
+		const pg = analyticsFor(postgresDialect())
+
+		// Unbounded adjacent grouped comparison: 1 CTE + UNION ALL statement covering both periods and totals
+		const cmpStmts = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'averageAmount', 'paidShare'],
+				groupBy: ['region'],
+				period: { last: { days: 7 } },
+				compareToPrevious: true
+			},
+			ctx
+		)
+		expect(cmpStmts).toHaveLength(1)
+		expect(cmpStmts[0]?.text).toContain('"_cmp" AS MATERIALIZED (')
+		expect(cmpStmts[0]?.text).toContain('SELECT 0 AS "__part"')
+		expect(cmpStmts[0]?.text).toContain('SELECT 1 AS "__part"')
+		expect(cmpStmts[0]?.text).toContain('SELECT 2 AS "__part"')
+		expect(cmpStmts[0]?.text).toContain('SELECT 3 AS "__part"')
+
+		// Bounded avg + share grouped query: 1 statement (rolls up totals via hidden sum/count helpers)
+		const boundedAvg = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['averageAmount', 'paidShare'],
+				groupBy: ['status'],
+				period: { last: { days: 7 } }
+			},
+			ctx
+		)
+		expect(boundedAvg).toHaveLength(1)
+		expect(boundedAvg[0]?.text).toContain('AS "__rs_')
+		expect(boundedAvg[0]?.text).toContain('AS "__rc_')
+	})
+
+	test('deduplicates identical currency min/max carrier aggregates across sibling money measures', async () => {
+		const row = table<{
+			id: string
+			tenantId: string
+			currency: string
+			gross: number
+			net: number
+			tax: number
+			createdAt: Date
+		}>('invoices')
+		const invoices = defineDataset({
+			key: 'invoices',
+			label: 'Invoices',
+			description: 'Invoices with several money measures.',
+			from: row,
+			tenantColumn: row.col('tenantId'),
+			currencyColumn: row.col('currency'),
+			time: { created: { column: row.col('createdAt'), label: 'Created' } },
+			measures: {
+				gross: measure.sum(row.col('gross'), {
+					label: 'Gross',
+					money: { unit: 'minor' }
+				}),
+				net: measure.sum(row.col('net'), {
+					label: 'Net',
+					money: { unit: 'minor' }
+				}),
+				tax: measure.sum(row.col('tax'), {
+					label: 'Tax',
+					money: { unit: 'minor' }
+				})
+			},
+			dimensions: {}
+		})
+		const pg = analyticsFor(postgresDialect(), [invoices])
+		const [stmt] = await pg.explain(
+			{ dataset: 'invoices', measures: ['gross', 'net', 'tax'] },
+			ctx
+		)
+		const minMatches = stmt?.text.match(/min\(coalesce\(/g) ?? []
+		const maxMatches = stmt?.text.match(/max\(coalesce\(/g) ?? []
+		expect(minMatches).toHaveLength(1)
+		expect(maxMatches).toHaveLength(1)
+	})
+
+	test('uses correlated EXISTS semi-join for open relation/M2M lookups, prunes lookup-resolved notIn FKs, and keeps time isEmpty SARGable', async () => {
+		const executed: string[] = []
+		const pg = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (stmt) => {
+						executed.push(stmt.text)
+						return [{ key: 'r1', label: 'North' }]
+					}
+				}
+			},
+			tenant: (c: { tenantId: string }) => c.tenantId,
+			now: () => NOW
+		})
+
+		await pg.listValues('orders', 'region', ctx)
+		expect(executed[0]).toContain('FROM "regions" AS "regions"')
+		expect(executed[0]).toContain('EXISTS (SELECT 1 FROM "orders"')
+
+		executed.length = 0
+		await pg.listValues('orders', 'tag', ctx)
+		expect(executed[0]).toContain('FROM "tags" AS "tags"')
+		expect(executed[0]).toContain('EXISTS (SELECT 1 FROM "orders"')
+
+		// Lookup-resolved notIn prunes the FK join on orders.regionId
+		executed.length = 0
+		await pg.query(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'region', op: 'notIn', values: ['North'] }]
+			},
+			ctx
+		)
+		const mainSql = executed.find((sql) => sql.includes('count(*)')) ?? ''
+		expect(mainSql).not.toContain('JOIN "regions"')
+		expect(mainSql).toContain('"orders"."regionId" <> $')
+
+		// SARGable isEmpty / isNotEmpty on time dimensions tests raw timestamp directly
+		const [timeEmpty] = await pg.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'day', op: 'isNotEmpty' }]
+			},
+			ctx
+		)
+		expect(timeEmpty?.text).toContain('"orders"."createdAt" IS NOT NULL')
+		expect(timeEmpty?.text).not.toContain('to_char(')
 	})
 })

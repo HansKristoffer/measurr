@@ -78,6 +78,9 @@ const TWO_DIGITS = Array.from({ length: 100 }, (_, n) =>
 
 const formatterCache = new Map<string, Intl.DateTimeFormat>()
 const offsetWindowCache = new Map<string, Map<number, number | null>>()
+const validTimezoneCache = new Set<string>(['UTC'])
+const localDayStartCache = new Map<string, Map<string, number>>()
+const MAX_LOCAL_DAY_CACHE = 4096
 
 function formatter(timezone: string): Intl.DateTimeFormat {
 	let cached = formatterCache.get(timezone)
@@ -100,11 +103,12 @@ function formatter(timezone: string): Intl.DateTimeFormat {
 
 /** True for an IANA name the runtime knows. Names are also inlined in SQL, so be strict. */
 export function isValidTimezone(timezone: string): boolean {
+	if (validTimezoneCache.has(timezone)) return true
 	if (!/^[A-Za-z][A-Za-z0-9_+\-/]*$/.test(timezone)) return false
-	if (timezone === 'UTC') return true
 
 	try {
 		formatter(timezone)
+		validTimezoneCache.add(timezone)
 		return true
 	} catch {
 		return false
@@ -200,11 +204,20 @@ export function localHour(instant: Date, timezone: string): number {
 
 /** The instant local midnight starts on `date` in `timezone` (handles DST changes). */
 export function startOfLocalDay(date: string, timezone: string): Date {
-	const wallClock = parseDate(date)
-	if (timezone === 'UTC') return new Date(wallClock)
+	if (timezone === 'UTC') return new Date(parseDate(date))
+	let byDate = localDayStartCache.get(timezone)
+	if (!byDate) {
+		byDate = new Map()
+		localDayStartCache.set(timezone, byDate)
+	}
+	const cached = byDate.get(date)
+	if (cached !== undefined) return new Date(cached)
 
+	const wallClock = parseDate(date)
 	const firstGuess = wallClock - offsetAt(new Date(wallClock), timezone)
 	const corrected = wallClock - offsetAt(new Date(firstGuess), timezone)
+	if (byDate.size >= MAX_LOCAL_DAY_CACHE) byDate.clear()
+	byDate.set(date, corrected)
 
 	return new Date(corrected)
 }

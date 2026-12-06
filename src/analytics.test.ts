@@ -30,6 +30,7 @@ import {
 	type Order,
 	type Refund,
 	maintenance,
+	orderTables,
 	orders,
 	sales
 } from './fixtures/orders.js'
@@ -1176,9 +1177,12 @@ describe('query options', () => {
 		groupBy: ['region']
 	} as const
 
-	test('totals: false skips the totals statement and leaves totals out', async () => {
+	test('totals: false skips the totals branches and leaves totals out', async () => {
 		const { analytics, statements } = recording({
-			rows: [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
+			rows: [
+				{ __part: 0, g_region: 'r1', g_region__label: 'North', m_orders: 2 },
+				{ __part: 1, g_region: 'r1', g_region__label: 'North', m_orders: 1 }
+			]
 		})
 
 		const result = await analytics.query(
@@ -1186,10 +1190,12 @@ describe('query options', () => {
 			ctx
 		)
 
-		expect(statements).toHaveLength(2)
+		expect(statements).toHaveLength(1)
+		expect(statements[0]).not.toContain('2 AS "__part"')
 		expect('totals' in result).toBe(false)
 		expect('totals' in result.previous).toBe(false)
 		expect(result.rows[0]?.orders).toBe(2)
+		expect(result.previous.rows[0]?.orders).toBe(1)
 		// @ts-expect-error a result without totals says so in its type
 		void result.totals
 	})
@@ -1208,9 +1214,14 @@ describe('query options', () => {
 		expect(result.previous.rows).toEqual([{ orders: 1 }])
 	})
 
-	test('a grouped comparison reads the totals of both periods in one statement', async () => {
+	test('an unbounded grouped comparison reads rows and totals of both periods in one CTE statement', async () => {
 		const { analytics, statements } = recording({
-			rows: [{ g_region: 'r1', g_region__label: 'North', m_orders: 2 }]
+			rows: [
+				{ __part: 0, g_region: 'r1', g_region__label: 'North', m_orders: 2 },
+				{ __part: 1, g_region: 'r1', g_region__label: 'North', m_orders: 1 },
+				{ __part: 2, g_region: null, g_region__label: null, m_orders: 3 },
+				{ __part: 3, g_region: null, g_region__label: null, m_orders: 1 }
+			]
 		})
 
 		const result = await analytics.query(
@@ -1218,7 +1229,7 @@ describe('query options', () => {
 			ctx
 		)
 
-		expect(statements).toHaveLength(3)
+		expect(statements).toHaveLength(1)
 		expect(result.totals).toEqual({ orders: 3 })
 		expect(result.previous.totals).toEqual({ orders: 1 })
 	})
@@ -1282,7 +1293,7 @@ describe('query options', () => {
 		await ordersWith('PAID')
 
 		expect(statements[0]).not.toContain('"status"')
-		expect(statements[1]).toContain('"orders"."status" IN')
+		expect(statements[1]).toContain('"orders"."status" =')
 		// A model is not offered the shortcut.
 		expect(
 			analytics.querySchema().safeParse({
@@ -1403,7 +1414,7 @@ describe('query options', () => {
 		})
 
 		await Promise.all(
-			[1, 2, 3].map((days) =>
+			[1, 2, 3, 4].map((days) =>
 				analytics.query(
 					{ ...byRegion, period: { last: { days } }, compareToPrevious: true },
 					ctx
@@ -1411,8 +1422,8 @@ describe('query options', () => {
 			)
 		)
 
-		// Per query: the rows of each period, and one totals statement for both.
-		expect(statements).toHaveLength(9)
+		// Each adjacent grouped comparison runs in one CTE statement.
+		expect(statements).toHaveLength(4)
 		expect(most).toBe(2)
 	})
 
@@ -2010,7 +2021,7 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		await analytics.listValues('items', 'location', { locations: ['l1'] })
 		expect(seenSql[0]).toContain('FROM "locations"')
 		expect(seenSql[0]).not.toContain('FROM "items"')
-		expect(seenSql[0]).toContain('"locations"."id" IN')
+		expect(seenSql[0]).toContain('"locations"."id" =')
 
 		// A rowScope on a column scopeColumns does not map, or with a subquery, reads the items
 		for (const ctx of [{ itemId: 'i1' }, { withLocation: true }]) {
@@ -2396,5 +2407,83 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		expect(chStmts).toHaveLength(1)
 		expect(chStmts[0]?.text).toContain('GROUP BY GROUPING SETS')
 		expect(chStmts[0]?.text).toContain('LIMIT 26 BY `__gid`')
+	})
+
+	test('fast query parser and cache validator stay strictly equivalent to Zod schemas', async () => {
+		const store = new Map<string, string>()
+		let execs = 0
+		const base = memorySource(orderTables)
+		const app = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: base.dialect,
+					execute: async (stmt, opts) => {
+						execs++
+						return base.execute(stmt, opts)
+					}
+				}
+			},
+			tenant: () => 'A',
+			now: () => new Date('2026-10-07T10:00:00Z'),
+			cache: {
+				get: async (key) => {
+					const raw = store.get(key)
+					return raw ? JSON.parse(raw) : undefined
+				},
+				set: async (key, value) => {
+					store.set(key, JSON.stringify(value))
+				}
+			}
+		})
+
+		// Valid query exercises fastParseQuery and populates cache, then hits fast isValidCachedResult
+		const q = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'averageAmount'] as const,
+			groupBy: ['status'] as const,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['PAID' as const]
+				}
+			],
+			period: { last: { days: 30 } },
+			sort: { by: 'orders' as const, direction: 'desc' as const },
+			limit: 10
+		}
+		const first = await app.query(q, {})
+		const second = await app.query(q, {})
+		expect(second).toEqual(first)
+		expect(execs).toBe(1)
+
+		// Corrupt cached entry (missing rows array) is rejected by isValidCachedResult and recomputed
+		for (const key of store.keys()) {
+			store.set(key, JSON.stringify({ dataset: 'orders', broken: true }))
+		}
+		const third = await app.query(q, {})
+		expect(third).toEqual(first)
+		expect(execs).toBe(2)
+
+		// Malformed queries fall back to Zod and reject cleanly with invalid_query
+		for (const bad of [
+			{ dataset: 'orders', measures: ['nonexistent'] },
+			{ dataset: 'orders', measures: ['orders'], limit: -5 },
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				period: { last: { days: 0 } }
+			},
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [{ dimension: 'status', op: 'bogus', values: ['PAID'] }]
+			}
+		]) {
+			await expect(app.query(bad as never, {})).rejects.toMatchObject({
+				code: 'invalid_query'
+			})
+		}
 	})
 })

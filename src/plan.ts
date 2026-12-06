@@ -19,7 +19,10 @@ import {
 	type TableRef,
 	type TimeBucketUnit,
 	buildColumnMap,
+	canonicalJson,
 	escapeLike,
+	hasExists,
+	replaceTableRef,
 	rewriteColumnNodes,
 	someNode
 } from './expr.js'
@@ -155,22 +158,7 @@ export const and = (items: readonly ExprNode[]): ExprNode =>
 		? items[0]
 		: { kind: 'logical', op: 'and', items: [...items] }
 
-/** Deterministic JSON with sorted keys, for comparing expressions (a joined table by name). */
-export function canonicalJson(value: unknown): string {
-	if (value === null) return 'null'
-	if (typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
-	if (value instanceof Date) return JSON.stringify(value.toISOString())
-	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
-	// A joined table's `join.on` refers back to the table.
-	if ('name' in value && 'alias' in value && 'join' in value) {
-		const ref = value as TableRef
-		return JSON.stringify([ref.schema ?? null, ref.name, ref.alias ?? null])
-	}
-	const entries = Object.entries(value)
-		.filter(([, item]) => item !== undefined)
-		.sort(([a], [b]) => (a < b ? -1 : 1))
-	return `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`
-}
+export { canonicalJson }
 
 export function measureOf(dataset: AnyDataset, key: string): AnyMeasure {
 	const entry: AnyMeasure | undefined = dataset.measures[key]
@@ -476,11 +464,18 @@ export function maxPossibleGroups(
 }
 
 /** True when a measure's grand total can be rolled up losslessly from disjoint group rows. */
-function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
+export function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
 	const entry = measureOf(dataset, key)
 	switch (entry.kind) {
 		case 'aggregate':
-			return AGGREGATES[entry.node.fn].additive
+			return (
+				AGGREGATES[entry.node.fn].additive ||
+				(entry.node.fn === 'avg' &&
+					!entry.rollupNode &&
+					entry.node.arg !== null)
+			)
+		case 'share':
+			return !entry.rollupNode
 		case 'ratio':
 			return (
 				isRollupAdditive(dataset, entry.numerator) &&
@@ -495,9 +490,27 @@ function isRollupAdditive(dataset: AnyDataset, key: string): boolean {
 			)
 		case 'resolved':
 			return entry.uses.every((used) => isRollupAdditive(dataset, used))
-		case 'share':
-			return false
 	}
+}
+
+/** True when rolling up `measures` in JS requires hidden sum/count helper columns (`avg`/`share`). */
+export function needsRollupHelpers(
+	dataset: AnyDataset,
+	measures: readonly string[]
+): boolean {
+	for (const key of sqlMeasures(dataset, measures, undefined, true)) {
+		const entry = measureOf(dataset, key)
+		if (
+			entry.kind === 'aggregate' &&
+			entry.node.fn === 'avg' &&
+			!entry.rollupNode &&
+			entry.node.arg !== null
+		) {
+			return true
+		}
+		if (entry.kind === 'share' && !entry.rollupNode) return true
+	}
+	return false
 }
 
 /**
@@ -529,10 +542,24 @@ export function rollupRawTotals(
 	dialect: Dialect
 ): Record<string, unknown> {
 	const totals: Record<string, unknown> = {}
-	for (const key of sqlMeasures(dataset, measures)) {
+	const carriers = currencyCarrierMap(dataset, measures)
+	const rolledCarriers = new Set<string>()
+	for (const key of sqlMeasures(dataset, measures, undefined, true)) {
 		const entry = measureOf(dataset, key)
-		if (entry.kind !== 'aggregate') continue
 		const alias = columnAlias.measure(key)
+		if (entry.kind === 'share' && !entry.rollupNode) {
+			const numAlias = columnAlias.rollupSum(key)
+			const denAlias = columnAlias.rollupCount(key)
+			let num = 0
+			let den = 0
+			for (let i = 0; i < rawRows.length; i++) {
+				num += dialect.decodeNumber(rawRows[i]?.[numAlias]) ?? 0
+				den += dialect.decodeNumber(rawRows[i]?.[denAlias]) ?? 0
+			}
+			totals[alias] = den > 0 ? num / den : null
+			continue
+		}
+		if (entry.kind !== 'aggregate') continue
 		const fn = entry.node.fn
 		if (fn === 'count') {
 			let sum = 0
@@ -551,6 +578,18 @@ export function rollupRawTotals(
 				}
 			}
 			totals[alias] = hasAny ? sum : null
+		} else if (fn === 'avg' && !entry.rollupNode) {
+			const sumAlias = columnAlias.rollupSum(key)
+			const cntAlias = columnAlias.rollupCount(key)
+			let sum = 0
+			let cnt = 0
+			for (let i = 0; i < rawRows.length; i++) {
+				const s = dialect.decodeNumber(rawRows[i]?.[sumAlias])
+				const c = dialect.decodeNumber(rawRows[i]?.[cntAlias]) ?? 0
+				if (s !== null) sum += s
+				cnt += c
+			}
+			totals[alias] = cnt > 0 ? sum / cnt : null
 		} else if (fn === 'min' || fn === 'max') {
 			let best: number | null = null
 			for (let i = 0; i < rawRows.length; i++) {
@@ -564,8 +603,11 @@ export function rollupRawTotals(
 			totals[alias] = best
 		}
 		if (dataset.currencyColumn && entry.result === 'money') {
-			const minAlias = columnAlias.currencyMin(key)
-			const maxAlias = columnAlias.currencyMax(key)
+			const carrier = carriers.get(key) ?? key
+			if (rolledCarriers.has(carrier)) continue
+			rolledCarriers.add(carrier)
+			const minAlias = columnAlias.currencyMin(carrier)
+			const maxAlias = columnAlias.currencyMax(carrier)
 			let minCur: string | null = null
 			let maxCur: string | null = null
 			for (let i = 0; i < rawRows.length; i++) {
@@ -734,60 +776,84 @@ export function withPartitionBounds(
 	)
 	if (partitioned.length === 0) return statement
 
-	const conjuncts: ExprNode[] = []
-	const flatten = (node: ExprNode) => {
-		if (node.kind === 'logical' && node.op === 'and')
-			node.items.forEach(flatten)
-		else conjuncts.push(node)
-	}
-	statement.where.forEach(flatten)
+	const deriveBounds = (nodes: readonly ExprNode[]): ExprNode[] => {
+		const conjuncts: ExprNode[] = []
+		const flatten = (node: ExprNode) => {
+			if (node.kind === 'logical' && node.op === 'and')
+				node.items.forEach(flatten)
+			else conjuncts.push(node)
+		}
+		nodes.forEach(flatten)
 
-	const added: ExprNode[] = []
-	for (const field of partitioned) {
-		// Each bound as a UTC day: a timestamp's, or a date column's own `YYYY-MM-DD`.
-		let start: string | null = null
-		let end: string | null = null
-		for (const node of conjuncts) {
-			if (
-				node.kind !== 'compare' ||
-				node.left !== field.column ||
-				node.right.kind !== 'param'
-			) {
-				continue
+		const added: ExprNode[] = []
+		for (const field of partitioned) {
+			// Each bound as a UTC day: a timestamp's, or a date column's own `YYYY-MM-DD`.
+			let start: string | null = null
+			let end: string | null = null
+			for (const node of conjuncts) {
+				if (
+					node.kind !== 'compare' ||
+					node.left !== field.column ||
+					node.right.kind !== 'param'
+				) {
+					continue
+				}
+				const { value } = node.right
+				const at =
+					value instanceof Date
+						? value.toISOString().slice(0, 10)
+						: field.columnType === 'date' && typeof value === 'string'
+							? value
+							: null
+				if (at === null) continue
+				if ((node.op === '>=' || node.op === '>') && (!start || at > start))
+					start = at
+				if ((node.op === '<' || node.op === '<=') && (!end || at < end))
+					end = at
 			}
-			const { value } = node.right
-			const at =
-				value instanceof Date
-					? value.toISOString().slice(0, 10)
-					: field.columnType === 'date' && typeof value === 'string'
-						? value
-						: null
-			if (at === null) continue
-			if ((node.op === '>=' || node.op === '>') && (!start || at > start))
-				start = at
-			if ((node.op === '<' || node.op === '<=') && (!end || at < end)) end = at
+			const day = field.partitionDate as ExprNode
+			if (start) {
+				added.push({
+					kind: 'compare',
+					op: '>=',
+					left: day,
+					right: param(addDays(start, -1))
+				})
+			}
+			if (end) {
+				added.push({
+					kind: 'compare',
+					op: '<=',
+					left: day,
+					right: param(addDays(end, 1))
+				})
+			}
 		}
-		const day = field.partitionDate as ExprNode
-		if (start) {
-			added.push({
-				kind: 'compare',
-				op: '>=',
-				left: day,
-				right: param(addDays(start, -1))
-			})
-		}
-		if (end) {
-			added.push({
-				kind: 'compare',
-				op: '<=',
-				left: day,
-				right: param(addDays(end, 1))
-			})
-		}
+		return added
 	}
 
-	return added.length > 0
-		? { ...statement, where: [...statement.where, ...added] }
+	// Also inject partition bounds into correlated EXISTS subqueries on `dataset.from` (e.g.
+	// semi-join `planLookup` queries bounded by `dataset.lookupPeriod`).
+	let changed = false
+	const rewrittenWhere = statement.where.map((node) => {
+		if (
+			node.kind === 'exists' &&
+			!node.negated &&
+			node.table === dataset.from
+		) {
+			const subBounds = deriveBounds([node.where])
+			if (subBounds.length > 0) {
+				changed = true
+				return { ...node, where: and([node.where, ...subBounds]) }
+			}
+		}
+		return node
+	})
+	const added = deriveBounds(rewrittenWhere)
+	if (added.length > 0) changed = true
+
+	return changed
+		? { ...statement, where: [...rewrittenWhere, ...added] }
 		: statement
 }
 
@@ -818,6 +884,26 @@ function prunableFkColumn(node: ExprNode): ExprNode | null {
 		return on.left
 	}
 	return null
+}
+
+const deferrableRelationsCache = new WeakMap<AnyDataset, TableRef[]>()
+
+/**
+ * To-one joined tables proven by a `dimension.relation` whose join ON is `eq(key, parentFk)`.
+ * Safe for late materialization (deferring leaf `LEFT JOIN`s until after inner aggregation).
+ */
+export function deferrableRelationTables(dataset: AnyDataset): TableRef[] {
+	const cached = deferrableRelationsCache.get(dataset)
+	if (cached) return cached
+	const seen = new Set<TableRef>()
+	for (const dim of Object.values(dataset.dimensions)) {
+		if (dim.kind !== 'relation') continue
+		if (dim.key.kind !== 'column' || !dim.key.table.join) continue
+		if (prunableFkColumn(dim.key)) seen.add(dim.key.table)
+	}
+	const list = [...seen]
+	deferrableRelationsCache.set(dataset, list)
+	return list
 }
 
 export function filterNode(
@@ -852,9 +938,16 @@ export function filterNode(
 			case 'notIn': {
 				const values =
 					context.resolvedValues.get(filter.dimension) ?? filter.values
+				// Prune the target-table join inside EXISTS onto the link table's FK when the
+				// target join is a pure `eq(key, linkFk)` (always safe for `in`, and for `notIn`
+				// when lookup-resolved values are guaranteed to exist in the target table).
+				const target =
+					filter.op === 'in' || context.resolvedValues.has(filter.dimension)
+						? (prunableFkColumn(key) ?? key)
+						: key
 				const matches: ExprNode = {
 					kind: 'in',
-					item: key,
+					item: target,
 					values: values.map(param),
 					negated: false
 				}
@@ -888,9 +981,15 @@ export function filterNode(
 
 	switch (filter.op) {
 		case 'isEmpty':
-			return { kind: 'isNull', item: key, negated: false }
-		case 'isNotEmpty':
-			return { kind: 'isNull', item: key, negated: true }
+		case 'isNotEmpty': {
+			// A time bucket or part is NULL iff its underlying time column is NULL: test the
+			// column directly so indexes stay usable and formatting work is avoided.
+			const item =
+				entry.kind === 'timeBucket' || entry.kind === 'timePart'
+					? timeFieldOf(dataset, entry.time).column
+					: key
+			return { kind: 'isNull', item, negated: filter.op === 'isNotEmpty' }
+		}
 		case 'between': {
 			const bounds: ExprNode[] = []
 			if (filter.from !== undefined) {
@@ -928,10 +1027,12 @@ export function filterNode(
 		case 'notIn': {
 			const values =
 				context.resolvedValues.get(filter.dimension) ?? filter.values
-			// For `in` on a to-one relation whose join is a pure `eq(key, fk)`, filter directly
+			// For `in` (or lookup-resolved `notIn`, whose values are guaranteed to exist in the
+			// target table) on a to-one relation whose join is a pure `eq(key, fk)`, filter directly
 			// on the fact table's FK column so unneeded LEFT JOINs are pruned away.
 			const target =
-				entry.kind === 'relation' && filter.op === 'in'
+				entry.kind === 'relation' &&
+				(filter.op === 'in' || context.resolvedValues.has(filter.dimension))
 					? (prunableFkColumn(key) ?? key)
 					: key
 			const list: ExprNode = {
@@ -974,7 +1075,11 @@ export const columnAlias = {
 	currencyMin: (key: string) => `__cur_min_${key}`,
 	currencyMax: (key: string) => `__cur_max_${key}`,
 	prevCurrencyMin: (key: string) => `__pcur_min_${key}`,
-	prevCurrencyMax: (key: string) => `__pcur_max_${key}`
+	prevCurrencyMax: (key: string) => `__pcur_max_${key}`,
+	rollupSum: (key: string) => `__rs_${key}`,
+	rollupCount: (key: string) => `__rc_${key}`,
+	prevRollupSum: (key: string) => `__prs_${key}`,
+	prevRollupCount: (key: string) => `__prc_${key}`
 }
 
 /** Leaf aggregate measures with `result === 'money'` referenced (directly or via ratio/formula/resolved) by `keys`. */
@@ -989,9 +1094,34 @@ export function moneyLeafMeasures(
 }
 
 /**
- * Hidden `min`/`max(coalesce(toText(currencyColumn), ''))` projections per leaf money measure
- * (respecting each measure's own `where` plus optional `extraWhere`). Catches mixed currencies
- * and NULL/empty currency rows in one pass without extra SQL statements.
+ * Maps each leaf money measure in `keys` to the first leaf money measure sharing the exact same
+ * `where` predicate, so currency `min`/`max` aggregates are computed once per distinct filter
+ * instead of once per money measure.
+ */
+export function currencyCarrierMap(
+	dataset: AnyDataset,
+	keys: readonly string[]
+): Map<string, string> {
+	const carrierByWhere = new Map<string, string>()
+	const map = new Map<string, string>()
+	for (const key of moneyLeafMeasures(dataset, keys)) {
+		const entry = measureOf(dataset, key)
+		if (entry.kind !== 'aggregate') continue
+		const whereKey = entry.node.where ? canonicalJson(entry.node.where) : ''
+		let carrier = carrierByWhere.get(whereKey)
+		if (!carrier) {
+			carrier = key
+			carrierByWhere.set(whereKey, carrier)
+		}
+		map.set(key, carrier)
+	}
+	return map
+}
+
+/**
+ * Hidden `min`/`max(coalesce(toText(currencyColumn), ''))` projections per distinct money-measure
+ * `where` predicate (plus optional `extraWhere`). Catches mixed currencies and NULL/empty currency
+ * rows in one pass without duplicate aggregates.
  */
 function currencySelectItems(
 	dataset: AnyDataset,
@@ -999,6 +1129,7 @@ function currencySelectItems(
 	options?: {
 		extraWhere?: ExprNode | null | undefined
 		previous?: boolean | undefined
+		dedupe?: boolean | undefined
 	}
 ): SelectItem[] {
 	if (!dataset.currencyColumn) return []
@@ -1008,8 +1139,12 @@ function currencySelectItems(
 	}
 	const extraWhere = options?.extraWhere ?? null
 	const previous = Boolean(options?.previous)
+	const dedupe = options?.dedupe ?? true
+	const leafList = dedupe
+		? [...new Set(currencyCarrierMap(dataset, keys).values())]
+		: moneyLeafMeasures(dataset, keys)
 	const items: SelectItem[] = []
-	for (const key of moneyLeafMeasures(dataset, keys)) {
+	for (const key of leafList) {
 		const entry = measureOf(dataset, key)
 		if (entry.kind !== 'aggregate') continue
 		const where =
@@ -1034,6 +1169,85 @@ function currencySelectItems(
 	return items
 }
 
+/**
+ * Hidden sum/count helper projections enabling lossless JS grand-total rollups for bounded
+ * grouped `avg` and `share` measures (eliminating a second totals SQL statement).
+ */
+function rollupHelperItems(
+	dataset: AnyDataset,
+	keys: readonly string[],
+	options?: {
+		extraWhere?: ExprNode | null | undefined
+		previous?: boolean | undefined
+	}
+): (SelectItem & { readonly rollup: 'sum' | 'count' })[] {
+	const extraWhere = options?.extraWhere ?? null
+	const previous = Boolean(options?.previous)
+	const combine = (a: ExprNode | null, b: ExprNode | null): ExprNode | null =>
+		a && b ? and([a, b]) : (a ?? b)
+	const items: (SelectItem & { readonly rollup: 'sum' | 'count' })[] = []
+	for (const key of sqlMeasures(dataset, keys, undefined, true)) {
+		const entry = measureOf(dataset, key)
+		const sumAlias = previous
+			? columnAlias.prevRollupSum(key)
+			: columnAlias.rollupSum(key)
+		const cntAlias = previous
+			? columnAlias.prevRollupCount(key)
+			: columnAlias.rollupCount(key)
+		if (
+			entry.kind === 'aggregate' &&
+			entry.node.fn === 'avg' &&
+			!entry.rollupNode &&
+			entry.node.arg
+		) {
+			const where = combine(entry.node.where, extraWhere)
+			const nonNullWhere = combine(where, {
+				kind: 'isNull',
+				item: entry.node.arg,
+				negated: true
+			})
+			items.push(
+				{
+					alias: sumAlias,
+					node: {
+						kind: 'aggregate',
+						fn: 'sum',
+						arg: entry.node.arg,
+						where
+					},
+					rollup: 'sum'
+				},
+				{
+					alias: cntAlias,
+					node: {
+						kind: 'aggregate',
+						fn: 'count',
+						arg: null,
+						where: nonNullWhere
+					},
+					rollup: 'count'
+				}
+			)
+		} else if (entry.kind === 'share' && !entry.rollupNode) {
+			const numWhere = combine(measureWhereNode(dataset, key), extraWhere)
+			const denWhere = combine(entry.denominator, extraWhere)
+			items.push(
+				{
+					alias: sumAlias,
+					node: { kind: 'aggregate', fn: 'count', arg: null, where: numWhere },
+					rollup: 'count'
+				},
+				{
+					alias: cntAlias,
+					node: { kind: 'aggregate', fn: 'count', arg: null, where: denWhere },
+					rollup: 'count'
+				}
+			)
+		}
+	}
+	return items
+}
+
 /** The previous period's measures of a row that holds both periods, under the usual aliases. */
 export function previousRow(
 	raw: Record<string, unknown>
@@ -1041,6 +1255,8 @@ export function previousRow(
 	const prefix = columnAlias.previousMeasure('')
 	const curMinPrefix = columnAlias.prevCurrencyMin('')
 	const curMaxPrefix = columnAlias.prevCurrencyMax('')
+	const rsPrefix = columnAlias.prevRollupSum('')
+	const rcPrefix = columnAlias.prevRollupCount('')
 	const row: Record<string, unknown> = {}
 	for (const [alias, value] of Object.entries(raw)) {
 		if (alias.startsWith(prefix)) {
@@ -1049,6 +1265,10 @@ export function previousRow(
 			row[columnAlias.currencyMin(alias.slice(curMinPrefix.length))] = value
 		} else if (alias.startsWith(curMaxPrefix)) {
 			row[columnAlias.currencyMax(alias.slice(curMaxPrefix.length))] = value
+		} else if (alias.startsWith(rsPrefix)) {
+			row[columnAlias.rollupSum(alias.slice(rsPrefix.length))] = value
+		} else if (alias.startsWith(rcPrefix)) {
+			row[columnAlias.rollupCount(alias.slice(rcPrefix.length))] = value
 		}
 	}
 	return row
@@ -1101,6 +1321,15 @@ type MeasureColumns = {
 		previous?: boolean,
 		usual?: boolean
 	) => Map<string, string>
+	/** Adds hidden `avg`/`share` rollup helpers for bounded JS totals rollup. */
+	rollupHelpers: (
+		keys: readonly string[],
+		where: ExprNode | null,
+		previous?: boolean,
+		usual?: boolean
+	) => Map<string, string>
+	/** Adds a deduplicated `count(*) FILTER (WHERE where)` column and returns its alias. */
+	countWhere: (where: ExprNode | null, preferredAlias?: string | null) => string
 }
 
 /**
@@ -1112,20 +1341,20 @@ export function measureColumns(
 	select: SelectItem[] = []
 ): MeasureColumns {
 	const columns = new Map<string, string>()
+	const usedAliases = new Set<string>(select.map((item) => item.alias))
 	let slices = 0
 	const column = (
 		prefix: string,
 		node: ExprNode,
-		alias: string | null
+		alias: string | null,
+		dedupePrefix = prefix
 	): string => {
-		const key = `${prefix}\u0000${canonicalJson(node)}`
+		const key = `${dedupePrefix}\u0000${canonicalJson(node)}`
 		let name = columns.get(key)
 		if (name) return name
-		name =
-			alias && !select.some((item) => item.alias === alias)
-				? alias
-				: `s${slices++}_${prefix}`
+		name = alias && !usedAliases.has(alias) ? alias : `s${slices++}_${prefix}`
 		columns.set(key, name)
+		usedAliases.add(name)
 		select.push({ alias: name, node })
 		return name
 	}
@@ -1147,16 +1376,38 @@ export function measureColumns(
 			const read = new Map<string, string>()
 			const items = currencySelectItems(dataset, keys, {
 				extraWhere: where,
+				previous,
+				dedupe: false
+			})
+			for (const item of items) {
+				// Share identical currency min/max aggregates across measures & slices.
+				read.set(
+					item.alias,
+					column(item.alias, item.node, usual ? item.alias : null, '__cur')
+				)
+			}
+			return read
+		},
+		rollupHelpers: (keys, where, previous = false, usual = true) => {
+			const read = new Map<string, string>()
+			const items = rollupHelperItems(dataset, keys, {
+				extraWhere: where,
 				previous
 			})
 			for (const item of items) {
 				read.set(
 					item.alias,
-					column(item.alias, item.node, usual ? item.alias : null)
+					column(item.alias, item.node, usual ? item.alias : null, '__rh')
 				)
 			}
 			return read
-		}
+		},
+		countWhere: (where, preferredAlias = null) =>
+			column(
+				'__cnt',
+				{ kind: 'aggregate', fn: 'count', arg: null, where },
+				preferredAlias
+			)
 	}
 }
 
@@ -1171,21 +1422,14 @@ export function addComparisonColumns(
 	field: TimeField,
 	start: Date,
 	timezone: string,
-	counts: boolean
+	counts: boolean,
+	includeRollupHelpers = false
 ): void {
 	const current = timeBound(field, '>=', start, timezone)
 	const before = timeBound(field, '<', start, timezone)
 	if (counts) {
-		columns.select.push(
-			{
-				alias: GROUPING_CURRENT_COUNT,
-				node: { kind: 'aggregate', fn: 'count', arg: null, where: current }
-			},
-			{
-				alias: GROUPING_PREVIOUS_COUNT,
-				node: { kind: 'aggregate', fn: 'count', arg: null, where: before }
-			}
-		)
+		columns.countWhere(current, GROUPING_CURRENT_COUNT)
+		columns.countWhere(before, GROUPING_PREVIOUS_COUNT)
 	}
 	for (const key of measures) {
 		columns.measures([key], current)
@@ -1193,6 +1437,10 @@ export function addComparisonColumns(
 	}
 	columns.currencies(measures, current)
 	columns.currencies(measures, before, true)
+	if (includeRollupHelpers) {
+		columns.rollupHelpers(measures, current)
+		columns.rollupHelpers(measures, before, true)
+	}
 }
 
 /**
@@ -1225,8 +1473,16 @@ export function planQuery(
 		})
 	}
 	select.push(...currencySelectItems(dataset, query.measures))
+	if (includeDerivedLeaves && query.totals) {
+		for (const item of rollupHelperItems(dataset, query.measures)) {
+			select.push({ alias: item.alias, node: item.node })
+		}
+	}
 	// Only resolved measures that use nothing: the statement still returns the groups.
 	if (select.length === 0) select.push(ROW_COUNT)
+	const deferrableJoins = isGrouped
+		? deferrableRelationTables(dataset)
+		: undefined
 
 	return {
 		from: dataset.from,
@@ -1236,7 +1492,8 @@ export function planQuery(
 		groupBy,
 		orderBy: isGrouped ? orderBy(dataset, query, select) : [],
 		limit: isGrouped ? query.limit + 1 : null,
-		now: context.now
+		now: context.now,
+		...(deferrableJoins && deferrableJoins.length > 0 && { deferrableJoins })
 	}
 }
 
@@ -1360,6 +1617,13 @@ export function planGroupingSets(
 		pushOrder(indexOf(columnAlias.groupKey(dimKey)), 'asc')
 	}
 
+	const needsPerSetLimit = requestedSets.some(
+		(set) =>
+			set.some((k) => dimensionOf(dataset, k).kind === 'manyToMany') ||
+			maxPossibleGroups(dataset, set, context.period, query.time) > query.limit
+	)
+	const deferrableJoins = deferrableRelationTables(dataset)
+
 	return {
 		statement: {
 			from: dataset.from,
@@ -1368,13 +1632,16 @@ export function planGroupingSets(
 			select,
 			groupBy: [],
 			groupingSets: sqlSets.sets,
-			perGroupingSetLimit: {
-				limit: query.limit + 1,
-				orderBy: perSetOrder
-			},
+			...(needsPerSetLimit && {
+				perGroupingSetLimit: {
+					limit: query.limit + 1,
+					orderBy: perSetOrder
+				}
+			}),
 			orderBy: [],
 			limit: null,
-			now: context.now
+			now: context.now,
+			...(deferrableJoins.length > 0 && { deferrableJoins })
 		},
 		setGids,
 		totalsGid
@@ -1601,15 +1868,25 @@ export function planComparison(
 ): SelectStatement {
 	const groups = groupColumns(dataset, query.groupBy, context.timezone)
 	const columns = measureColumns(dataset, [...groups.select])
+	const isGrouped = query.groupBy.length > 0
+	const includeRollupHelpers =
+		isGrouped &&
+		query.totals &&
+		canRollupTotals(dataset, query, context.period) &&
+		canRollupTotals(dataset, query, previous)
 	addComparisonColumns(
 		columns,
 		sqlMeasures(dataset, query.measures),
 		timeFieldOf(dataset, query.time),
 		context.period.start,
 		context.timezone,
-		query.groupBy.length > 0
+		isGrouped,
+		includeRollupHelpers
 	)
 	if (columns.select.length === 0) columns.select.push(ROW_COUNT)
+	const deferrableJoins = isGrouped
+		? deferrableRelationTables(dataset)
+		: undefined
 
 	return {
 		from: dataset.from,
@@ -1622,7 +1899,179 @@ export function planComparison(
 		groupBy: groups.select.map((_, index) => index),
 		orderBy: [],
 		limit: null,
-		now: context.now
+		now: context.now,
+		...(deferrableJoins && deferrableJoins.length > 0 && { deferrableJoins })
+	}
+}
+
+/**
+ * Single-scan CTE + `UNION ALL` statement for an unbounded adjacent grouped comparison: reads
+ * both periods in one materialized scan and returns top-N rows for current (`__part = 0`),
+ * top-N rows for previous (`__part = 1`), and optional additive grand totals (`__part = 2, 3`).
+ */
+export function planComparisonUnion(
+	dataset: AnyDataset,
+	query: NormalizedQuery,
+	context: PlanContext & { period: ResolvedPeriod },
+	previous: ResolvedPeriod,
+	includeTotals: boolean
+): SelectStatement {
+	const groups = groupColumns(dataset, query.groupBy, context.timezone)
+	const select: SelectItem[] = [...groups.select]
+	const groupIndexes = groups.select.map((_, index) => index)
+	const field = timeFieldOf(dataset, query.time)
+	const currentCond = timeBound(
+		field,
+		'>=',
+		context.period.start,
+		context.timezone
+	)
+	const prevCond = timeBound(field, '<', context.period.start, context.timezone)
+
+	const currentCountIndex = select.length
+	select.push({
+		alias: GROUPING_CURRENT_COUNT,
+		node: { kind: 'aggregate', fn: 'count', arg: null, where: currentCond }
+	})
+	const previousCountIndex = select.length
+	select.push({
+		alias: GROUPING_PREVIOUS_COUNT,
+		node: { kind: 'aggregate', fn: 'count', arg: null, where: prevCond }
+	})
+
+	const sort = resolvedSort(dataset, query)
+	const groupedSortBy = sort.by || undefined
+	const measurePairs: {
+		currentIndex: number
+		previousIndex: number
+		rollup: 'count' | 'sum' | 'min' | 'max' | 'null'
+	}[] = []
+
+	for (const key of sqlMeasures(
+		dataset,
+		query.measures,
+		groupedSortBy,
+		includeTotals
+	)) {
+		const entry = measureOf(dataset, key)
+		const node = measureNode(dataset, key)
+		const rollup: 'count' | 'sum' | 'min' | 'max' | 'null' =
+			entry.kind === 'aggregate' &&
+			(entry.node.fn === 'count' ||
+				entry.node.fn === 'sum' ||
+				entry.node.fn === 'min' ||
+				entry.node.fn === 'max')
+				? entry.node.fn
+				: 'null'
+		const currentIndex = select.length
+		select.push({
+			alias: columnAlias.measure(key),
+			node: onlyWhere(node, currentCond)
+		})
+		const previousIndex = select.length
+		select.push({
+			alias: columnAlias.previousMeasure(key),
+			node: onlyWhere(node, prevCond)
+		})
+		measurePairs.push({ currentIndex, previousIndex, rollup })
+	}
+
+	const currCur = currencySelectItems(dataset, query.measures, {
+		extraWhere: currentCond
+	})
+	const prevCur = currencySelectItems(dataset, query.measures, {
+		extraWhere: prevCond,
+		previous: true
+	})
+	for (let i = 0; i < currCur.length; i++) {
+		const cItem = currCur[i]
+		const pItem = prevCur[i]
+		if (!cItem || !pItem) continue
+		const currentIndex = select.length
+		select.push(cItem)
+		const previousIndex = select.length
+		select.push(pItem)
+		measurePairs.push({
+			currentIndex,
+			previousIndex,
+			rollup:
+				cItem.node.kind === 'aggregate' && cItem.node.fn === 'min'
+					? 'min'
+					: 'max'
+		})
+	}
+
+	if (includeTotals) {
+		const currHelpers = rollupHelperItems(dataset, query.measures, {
+			extraWhere: currentCond
+		})
+		const prevHelpers = rollupHelperItems(dataset, query.measures, {
+			extraWhere: prevCond,
+			previous: true
+		})
+		for (let i = 0; i < currHelpers.length; i++) {
+			const cItem = currHelpers[i]
+			const pItem = prevHelpers[i]
+			if (!cItem || !pItem) continue
+			const currentIndex = select.length
+			select.push({ alias: cItem.alias, node: cItem.node })
+			const previousIndex = select.length
+			select.push({ alias: pItem.alias, node: pItem.node })
+			measurePairs.push({
+				currentIndex,
+				previousIndex,
+				rollup: cItem.rollup
+			})
+		}
+	}
+
+	const indexOf = (alias: string) =>
+		select.findIndex((item) => item.alias === alias)
+	const buildOrder = (prev: boolean) => {
+		const order: { index: number; direction: 'asc' | 'desc' }[] = []
+		const sortIsMeasure = sort.by in dataset.measures
+		const sortIndex = sortIsMeasure
+			? indexOf(
+					prev
+						? columnAlias.previousMeasure(sort.by)
+						: columnAlias.measure(sort.by)
+				)
+			: indexOf(columnAlias.groupKey(sort.by))
+		if (sortIndex >= 0)
+			order.push({ index: sortIndex, direction: sort.direction })
+		for (const key of query.groupBy) {
+			const idx = indexOf(columnAlias.groupKey(key))
+			if (idx >= 0 && idx !== sortIndex) {
+				order.push({ index: idx, direction: 'asc' })
+			}
+		}
+		return order
+	}
+
+	const deferrableJoins = deferrableRelationTables(dataset)
+	return {
+		from: dataset.from,
+		virtualJoins: groups.virtualJoins,
+		where: queryWhere(dataset, query, context, {
+			start: previous.start,
+			end: context.period.end
+		}),
+		select,
+		groupBy: groupIndexes,
+		orderBy: [],
+		limit: null,
+		now: context.now,
+		...(deferrableJoins.length > 0 && { deferrableJoins }),
+		comparisonUnion: {
+			limit: query.limit + 1,
+			currentCountIndex,
+			previousCountIndex,
+			currentOrderBy: buildOrder(false),
+			previousOrderBy: buildOrder(true),
+			groupIndexes,
+			measurePairs,
+			includeTotals
+		}
 	}
 }
 
@@ -1695,21 +2144,6 @@ export function sortRawRows(
 		.map((key) => ({ key, alias: columnAlias.groupKey(key) }))
 		.filter((entry) => entry.alias !== sortAlias)
 
-	const readValue = (
-		row: Record<string, unknown>,
-		alias: string,
-		isMeasure: boolean,
-		keyName: string
-	): string | number | null => {
-		if (isMeasure) {
-			return evalMeasureValue(dataset, keyName, row, dialect, new Map())
-		}
-		const dim = dataset.dimensions[keyName]
-		return dim
-			? decodeKey(dim, row[alias], dialect)
-			: (row[alias] as string | number | null)
-	}
-
 	const compareVal = (
 		a: string | number | null,
 		b: string | number | null,
@@ -1730,25 +2164,46 @@ export function sortRawRows(
 		return asc ? diff : -diff
 	}
 
-	return [...rawRows].sort((a, b) => {
+	// Schwartzian transform: extract primary + tie-breaker keys once per row (O(N))
+	// instead of re-evaluating measure expressions and decoding keys on every comparison.
+	const primaryAsc = sort.direction === 'asc'
+	const memo = new Map<string, number | null>()
+	const keyed = rawRows.map((row) => {
+		let primary: string | number | null = null
 		if (sort.by) {
-			const primary = compareVal(
-				readValue(a, sortAlias, sortIsMeasure, sort.by),
-				readValue(b, sortAlias, sortIsMeasure, sort.by),
-				sort.direction === 'asc'
-			)
+			if (sortIsMeasure) {
+				memo.clear()
+				primary = evalMeasureValue(dataset, sort.by, row, dialect, memo)
+			} else {
+				const dim = dataset.dimensions[sort.by]
+				primary = dim
+					? decodeKey(dim, row[sortAlias], dialect)
+					: (row[sortAlias] as string | number | null)
+			}
+		}
+		const ties = new Array<string | number | null>(tieAliases.length)
+		for (let i = 0; i < tieAliases.length; i++) {
+			const tie = tieAliases[i] as { key: string; alias: string }
+			const dim = dataset.dimensions[tie.key]
+			ties[i] = dim
+				? decodeKey(dim, row[tie.alias], dialect)
+				: (row[tie.alias] as string | number | null)
+		}
+		return { row, primary, ties }
+	})
+
+	keyed.sort((a, b) => {
+		if (sort.by) {
+			const primary = compareVal(a.primary, b.primary, primaryAsc)
 			if (primary !== 0) return primary
 		}
-		for (const tie of tieAliases) {
-			const secondary = compareVal(
-				readValue(a, tie.alias, false, tie.key),
-				readValue(b, tie.alias, false, tie.key),
-				true
-			)
+		for (let i = 0; i < tieAliases.length; i++) {
+			const secondary = compareVal(a.ties[i] ?? null, b.ties[i] ?? null, true)
 			if (secondary !== 0) return secondary
 		}
 		return 0
 	})
+	return keyed.map((entry) => entry.row)
 }
 
 function orderBy(
@@ -1822,6 +2277,28 @@ type LookupOptions = {
 	rowScope?: ExprNode | null | undefined
 	/** The tenant's timezone, for the days of the dataset's `lookupPeriod`. */
 	timezone?: string | undefined
+	/** Use correlated `EXISTS` semi-join from the dimension table when no explicit `lookup` table is declared. */
+	semiJoin?: boolean | undefined
+}
+
+/** True when every column in `node` belongs to `target` (and no `exists` subquery is present). */
+function onlyOnTable(node: ExprNode, target: TableRef): boolean {
+	return !someNode(
+		node,
+		(inner) =>
+			inner.kind === 'exists' ||
+			(inner.kind === 'column' && inner.table !== target)
+	)
+}
+
+function detachedTableRef(ref: TableRef): TableRef {
+	return {
+		name: ref.name,
+		...(ref.schema !== undefined && { schema: ref.schema }),
+		alias: ref.alias,
+		...(ref.final && { final: true }),
+		join: undefined
+	}
 }
 
 /**
@@ -1836,6 +2313,7 @@ export function planLookup(
 	now: Date,
 	options?: LookupOptions
 ): SelectStatement {
+	const dimension = dimensionOf(dataset, dimensionKey)
 	const nodes = dimensionNodes(dataset, dimensionKey, 'UTC')
 	const label = nodes.label ?? nodes.key
 	const rowScope = options?.rowScope ?? null
@@ -1855,6 +2333,147 @@ export function planLookup(
 					)
 				}
 			: null
+
+	const buildPredicates = (
+		keyNode: ExprNode,
+		labelNode: ExprNode
+	): ExprNode[] => {
+		const out: ExprNode[] = [{ kind: 'isNull', item: keyNode, negated: true }]
+		if (values) {
+			out.push({
+				kind: 'logical',
+				op: 'or',
+				items: [
+					{
+						kind: 'in',
+						item: { kind: 'toText', item: keyNode },
+						values: values.map(param),
+						negated: false
+					},
+					{
+						kind: 'in',
+						item: { kind: 'lower', item: labelNode },
+						values: values.map((value) => param(value.toLowerCase())),
+						negated: false
+					}
+				]
+			})
+		}
+		if (options?.search !== undefined && options.search !== '') {
+			const pattern = `%${escapeLike(options.search)}%`
+			out.push({
+				kind: 'logical',
+				op: 'or',
+				items: [
+					{ kind: 'like', item: labelNode, pattern, caseInsensitive: true },
+					{
+						kind: 'like',
+						item: { kind: 'toText', item: keyNode },
+						pattern,
+						caseInsensitive: true
+					}
+				]
+			})
+		}
+		return out
+	}
+
+	// Semi-join optimization (Postgres): drive from the compact dimension table and probe the
+	// fact table via `EXISTS (SELECT 1 ...)` so Postgres stops on the first matching fact row
+	// per dimension value instead of scanning & grouping the entire fact table.
+	const dimJoin = nodes.key.kind === 'column' ? nodes.key.table.join : undefined
+	if (
+		!useLookup &&
+		options?.semiJoin &&
+		nodes.key.kind === 'column' &&
+		dimJoin &&
+		onlyOnTable(label, nodes.key.table)
+	) {
+		const dimTable = nodes.key.table
+		const factBaseWhere = baseWhere(dataset, tenant, window, rowScope)
+
+		if (dimension.kind === 'relation') {
+			const dimRoot = detachedTableRef(dimTable)
+			const keyNode = replaceTableRef(nodes.key, dimTable, dimRoot)
+			const labelNode = replaceTableRef(label, dimTable, dimRoot)
+			const joinOn = replaceTableRef(dimJoin.on, dimTable, dimRoot)
+			const outerLifted: ExprNode[] = []
+			const innerConds: ExprNode[] = [joinOn]
+			for (const cond of factBaseWhere) {
+				if (onlyOnTable(cond, dimTable) && !hasExists(cond)) {
+					outerLifted.push(replaceTableRef(cond, dimTable, dimRoot))
+				} else {
+					innerConds.push(replaceTableRef(cond, dimTable, dimRoot))
+				}
+			}
+			return {
+				from: dimRoot,
+				virtualJoins: [],
+				where: [
+					...outerLifted,
+					...buildPredicates(keyNode, labelNode),
+					{
+						kind: 'exists',
+						table: dataset.from,
+						where: and(innerConds),
+						negated: false
+					}
+				],
+				select: [
+					{ alias: 'key', node: keyNode },
+					{ alias: 'label', node: labelNode }
+				],
+				groupBy: [0, 1],
+				orderBy: [{ index: 1, direction: 'asc' }],
+				limit: options?.limit ?? (values ? 500 : 50),
+				now
+			}
+		}
+
+		if (dimension.kind === 'manyToMany' && dimJoin.parent === dimension.table) {
+			const dimRoot = detachedTableRef(dimTable)
+			const keyNode = replaceTableRef(nodes.key, dimTable, dimRoot)
+			const labelNode = replaceTableRef(label, dimTable, dimRoot)
+			const linkJoined = detachedTableRef(dimension.table)
+			const linkOn = replaceTableRef(dimension.on, dimension.table, linkJoined)
+			;(linkJoined as { join: TableRef['join'] }).join = {
+				parent: dataset.from,
+				type: 'inner',
+				on: linkOn
+			}
+			const dimOn = replaceTableRef(
+				replaceTableRef(dimJoin.on, dimTable, dimRoot),
+				dimension.table,
+				linkJoined
+			)
+			const innerConds: ExprNode[] = [
+				dimOn,
+				...factBaseWhere.map((c) => replaceTableRef(c, dimTable, dimRoot))
+			]
+			return {
+				from: dimRoot,
+				virtualJoins: [],
+				where: [
+					...buildPredicates(keyNode, labelNode),
+					{
+						kind: 'exists',
+						table: dataset.from,
+						where: and(innerConds),
+						negated: false
+					}
+				],
+				select: [
+					{ alias: 'key', node: keyNode },
+					{ alias: 'label', node: labelNode }
+				],
+				groupBy: [0, 1],
+				orderBy: [{ index: 1, direction: 'asc' }],
+				limit: options?.limit ?? (values ? 500 : 50),
+				now
+			}
+		}
+	}
+
 	const where =
 		useLookup && lookup
 			? [
@@ -1862,44 +2481,7 @@ export function planLookup(
 					...(rewrittenLookupScope ? [rewrittenLookupScope] : [])
 				]
 			: baseWhere(dataset, tenant, window, rowScope)
-
-	where.push({ kind: 'isNull', item: nodes.key, negated: true })
-	if (values) {
-		where.push({
-			kind: 'logical',
-			op: 'or',
-			items: [
-				{
-					kind: 'in',
-					item: { kind: 'toText', item: nodes.key },
-					values: values.map(param),
-					negated: false
-				},
-				{
-					kind: 'in',
-					item: { kind: 'lower', item: label },
-					values: values.map((value) => param(value.toLowerCase())),
-					negated: false
-				}
-			]
-		})
-	}
-	if (options?.search !== undefined && options.search !== '') {
-		const pattern = `%${escapeLike(options.search)}%`
-		where.push({
-			kind: 'logical',
-			op: 'or',
-			items: [
-				{ kind: 'like', item: label, pattern, caseInsensitive: true },
-				{
-					kind: 'like',
-					item: { kind: 'toText', item: nodes.key },
-					pattern,
-					caseInsensitive: true
-				}
-			]
-		})
-	}
+	where.push(...buildPredicates(nodes.key, label))
 
 	return {
 		from: useLookup && lookup ? lookup.table : dataset.from,

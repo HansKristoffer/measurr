@@ -1268,6 +1268,19 @@ export function rewriteColumnNodes(
 	return failed ? null : rewritten
 }
 
+/** Rewrites every column reference on `from` in `node` to reference `to`. */
+export function replaceTableRef(
+	node: ExprNode,
+	from: TableRef,
+	to: TableRef
+): ExprNode {
+	return mapNode(node, (inner) =>
+		inner.kind === 'column' && inner.table === from
+			? { ...inner, table: to }
+			: inner
+	)
+}
+
 /** True when any node in the tree matches `predicate`, stopping at the first match. */
 export function someNode(
 	node: ExprNode,
@@ -1287,4 +1300,31 @@ export function someNode(
  */
 export function hasExists(node: ExprNode | null | undefined): boolean {
 	return node ? someNode(node, (inner) => inner.kind === 'exists') : false
+}
+
+const canonicalExprCache = new WeakMap<object, string>()
+
+/** Deterministic JSON with sorted keys, for comparing expressions (a joined table by name). */
+export function canonicalJson(value: unknown): string {
+	if (value === null) return 'null'
+	if (typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
+	if (value instanceof Date) return JSON.stringify(value.toISOString())
+	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+	// A joined table's `join.on` refers back to the table.
+	if ('name' in value && 'alias' in value && 'join' in value) {
+		const ref = value as TableRef
+		return JSON.stringify([ref.schema ?? null, ref.name, ref.alias ?? null])
+	}
+	// Immutable ExprNode AST objects are hashed repeatedly by the planner/compiler.
+	const isExprNode = 'kind' in value
+	if (isExprNode) {
+		const cached = canonicalExprCache.get(value)
+		if (cached !== undefined) return cached
+	}
+	const entries = Object.entries(value)
+		.filter(([, item]) => item !== undefined)
+		.sort(([a], [b]) => (a < b ? -1 : 1))
+	const out = `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`
+	if (isExprNode) canonicalExprCache.set(value, out)
+	return out
 }

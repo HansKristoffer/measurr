@@ -1,5 +1,6 @@
 import { z } from 'zod'
 import {
+	COMPARISON_PART_ALIAS,
 	type CompiledStatement,
 	type Dialect,
 	GROUPING_MASK_ALIAS,
@@ -24,8 +25,10 @@ import {
 } from './dataset.js'
 import { Expr, type ExprNode, type SqlType } from './expr.js'
 import {
+	COMPARISON_MODES,
 	type IsoDate,
 	MAX_PERIOD_DAYS,
+	PERIOD_PRESETS,
 	type PeriodInput,
 	PeriodError,
 	type ResolvedPeriod,
@@ -48,16 +51,20 @@ import {
 	allTenants,
 	canRollupTotals,
 	columnAlias,
+	currencyCarrierMap,
 	decodeKey,
 	dimensionOf,
 	filterNode,
 	isOnePass,
+	isRollupAdditive,
 	isUnsatisfiable,
 	maxPossibleGroups,
 	measureOf,
 	moneyLeafMeasures,
+	needsRollupHelpers,
 	normalizeQuery,
 	planComparison,
+	planComparisonUnion,
 	planGroupingSets,
 	lookupHasWindow,
 	planLookup,
@@ -1822,6 +1829,10 @@ export function createAnalytics<
 	}
 
 	const periodOf = async (input: PeriodInput, ctx: Ctx) => {
+		const fast = fastParsePeriod(input, true, maxPeriodDays)
+		if (fast !== null) {
+			return resolveIn(fast, await timezoneOf(ctx), now())
+		}
 		const parsed = parsePeriodSchema.safeParse(input)
 		if (!parsed.success) {
 			throw new AnalyticsError(
@@ -1946,16 +1957,26 @@ export function createAnalytics<
 		batch?: BatchPlanner,
 		useRollups = true
 	): Promise<Prepared> => {
-		const parsed = parseSchema.safeParse(input)
-		if (!parsed.success) {
-			throw new AnalyticsError(
-				'invalid_query',
-				`Invalid analytics query: ${z.prettifyError(parsed.error)}${unknownDatasetHint(datasetKeyIn(input))}`,
-				parsed.error.issues
-			)
+		let parsedQuery = fastParseQuery(
+			input,
+			byKey,
+			maxLimit,
+			maxMeasures,
+			maxGroupBy,
+			maxPeriodDays
+		)
+		if (!parsedQuery) {
+			const parsed = parseSchema.safeParse(input)
+			if (!parsed.success) {
+				throw new AnalyticsError(
+					'invalid_query',
+					`Invalid analytics query: ${z.prettifyError(parsed.error)}${unknownDatasetHint(datasetKeyIn(input))}`,
+					parsed.error.issues
+				)
+			}
+			parsedQuery = parsed.data as ParsedQuery
 		}
 
-		const parsedQuery = parsed.data as ParsedQuery
 		const dataset = datasetOf(parsedQuery.dataset)
 		// Sorting names only asked measures and grouped dimensions, so these cover it.
 		const dimensionsUsed = [
@@ -2291,7 +2312,36 @@ export function createAnalytics<
 		let totalsRow: Row | undefined
 		let previousTotalsRow: Row | undefined
 		if (grouped) {
-			if (comparisonRows) {
+			if (comparisonRows && slots.comparisonUnion) {
+				const curr: Row[] = []
+				const prev: Row[] = []
+				let currTot: Row | undefined
+				let prevTot: Row | undefined
+				for (const row of comparisonRows) {
+					const part = dialect.decodeNumber(row[COMPARISON_PART_ALIAS])
+					if (part === 0) curr.push(row)
+					else if (part === 1) prev.push(row)
+					else if (part === 2) currTot = row
+					else if (part === 3) prevTot = row
+				}
+				currentRows = empty.current ? [] : curr
+				previousRows = empty.previous ? [] : prev
+				if (slots.comparisonUnionTotals) {
+					totalsRow =
+						!empty.current && currTot
+							? rollupRawTotals(dataset, query.measures, [currTot], dialect)
+							: {}
+					previousTotalsRow =
+						!empty.previous && prevTot
+							? rollupRawTotals(dataset, query.measures, [prevTot], dialect)
+							: {}
+				} else {
+					totalsRow = totalsCurrentRes?.[0]
+					previousTotalsRow = slots.combinedComparison
+						? totalsRow && previousRow(totalsRow)
+						: totalsPreviousRes?.[0]
+				}
+			} else if (comparisonRows) {
 				const split = splitGroupedComparisonRows(
 					dataset,
 					query,
@@ -2300,18 +2350,26 @@ export function createAnalytics<
 				)
 				currentRows = empty.current ? [] : split.currentRows
 				previousRows = empty.previous ? [] : split.previousRows
+				totalsRow = slots.rollupTotals
+					? rollupRawTotals(dataset, query.measures, currentRows, dialect)
+					: totalsCurrentRes?.[0]
+				previousTotalsRow = slots.rollupTotals
+					? rollupRawTotals(dataset, query.measures, previousRows, dialect)
+					: slots.combinedComparison
+						? totalsRow && previousRow(totalsRow)
+						: totalsPreviousRes?.[0]
 			} else {
 				currentRows = rowsCurrentRes ?? []
 				previousRows = rowsPreviousRes ?? []
+				totalsRow = slots.rollupTotals
+					? rollupRawTotals(dataset, query.measures, currentRows, dialect)
+					: totalsCurrentRes?.[0]
+				previousTotalsRow = slots.rollupTotals
+					? rollupRawTotals(dataset, query.measures, previousRows, dialect)
+					: slots.combinedComparison
+						? totalsRow && previousRow(totalsRow)
+						: totalsPreviousRes?.[0]
 			}
-			totalsRow = slots.rollupTotals
-				? rollupRawTotals(dataset, query.measures, currentRows, dialect)
-				: totalsCurrentRes?.[0]
-			previousTotalsRow = slots.rollupTotals
-				? rollupRawTotals(dataset, query.measures, previousRows, dialect)
-				: slots.combinedComparison
-					? totalsRow && previousRow(totalsRow)
-					: totalsPreviousRes?.[0]
 		} else {
 			// Adjacent ungrouped comparisons read both periods in one statement; YoY reads two.
 			const read = totalsCurrentRes ?? []
@@ -2393,6 +2451,10 @@ export function createAnalytics<
 				value = await options.cache?.get(key, entry)
 			}
 			if (value === null || value === undefined) return null
+			const ds = byKey.get(entry.dataset)
+			if (ds && isValidCachedResult(ds, value)) {
+				return value as ShapedResult
+			}
 			const parsed = resultSchemaFor(entry.dataset).safeParse(value)
 			return parsed.success ? (parsed.data as ShapedResult) : null
 		} catch {
@@ -2680,7 +2742,8 @@ export function createAnalytics<
 				search: listOptions.search,
 				limit,
 				rowScope: scope.where?.node ?? null,
-				timezone: await timezoneOf(ctx)
+				timezone: await timezoneOf(ctx),
+				semiJoin: dialect.capabilities?.semiJoinLookup
 			})
 			const rows = await execute(dataset, statement, signal, tenant, {})
 			return rows.map((row) => ({
@@ -3146,7 +3209,8 @@ async function cacheKey(
 	fingerprint: string
 ): Promise<string> {
 	const text = stableJson({ definition: fingerprint, ...identity(prepared) })
-	return `measurr:${prepared.dataset.key}:${await sha256(text)}`
+	const digest = sha256Sync(text) ?? (await sha256(text))
+	return `measurr:${prepared.dataset.key}:${digest}`
 }
 
 /** The key that lets identical queries in flight share one run: no hashing, no definition. */
@@ -3208,8 +3272,25 @@ const textEncoder = new TextEncoder()
 const HEX = Array.from({ length: 256 }, (_, byte) =>
 	byte.toString(16).padStart(2, '0')
 )
+type BunCryptoHasherCtor = new (
+	algorithm: string
+) => { update(data: string): { digest(encoding: 'hex'): string } }
+const BunCryptoHasher: BunCryptoHasherCtor | undefined = (
+	globalThis as { Bun?: { CryptoHasher?: BunCryptoHasherCtor } }
+).Bun?.CryptoHasher
+const nativeSubtleDigest = crypto.subtle.digest
+
+function sha256Sync(text: string): string | null {
+	// Keep `crypto.subtle.digest` reachable when mocked/spied on in tests.
+	if (!BunCryptoHasher || crypto.subtle.digest !== nativeSubtleDigest) {
+		return null
+	}
+	return new BunCryptoHasher('sha256').update(text).digest('hex')
+}
 
 export async function sha256(text: string): Promise<string> {
+	const fast = sha256Sync(text)
+	if (fast !== null) return fast
 	const digest = await crypto.subtle.digest('SHA-256', textEncoder.encode(text))
 	const bytes = new Uint8Array(digest)
 	let hex = ''
@@ -3217,6 +3298,527 @@ export async function sha256(text: string): Promise<string> {
 		hex += HEX[bytes[i] as number]
 	}
 	return hex
+}
+
+// ---------------------------------------------------------------------------------------------
+// Fast-path structural validators (fall back to Zod on any unexpected or invalid input so
+// error messages, issue paths and extra-key stripping stay byte-for-byte identical).
+
+const ISO_DATE_RE = /^\d{4}-\d{2}-\d{2}$/
+const PERIOD_PRESET_SET = new Set<string>(PERIOD_PRESETS)
+const COMPARISON_MODE_SET = new Set<string>(COMPARISON_MODES)
+const DIMENSION_KIND_SET = new Set<string>([
+	'enum',
+	'computed',
+	'relation',
+	'manyToMany',
+	'number',
+	'timeBucket',
+	'timePart'
+])
+const TIME_BUCKET_UNIT_SET = new Set<string>([
+	'hour',
+	'day',
+	'week',
+	'month',
+	'quarter',
+	'year'
+])
+const MEASURE_RESULT_SET = new Set<string>([
+	'count',
+	'number',
+	'ratio',
+	'money'
+])
+const MONEY_UNIT_SET = new Set<string>(['major', 'minor'])
+const ALLOWED_QUERY_KEYS = new Set<string>([
+	'dataset',
+	'measures',
+	'groupBy',
+	'filters',
+	'period',
+	'time',
+	'compareToPrevious',
+	'compare',
+	'sort',
+	'limit',
+	'totals'
+])
+const ALLOWED_RESULT_KEYS = new Set<string>([
+	'period',
+	'rows',
+	'totals',
+	'groupingSets',
+	'previous',
+	'notes',
+	'truncated',
+	'fields'
+])
+
+function isPlainObject(v: unknown): v is Record<string, unknown> {
+	return typeof v === 'object' && v !== null && !Array.isArray(v)
+}
+
+function isValidCalendarDate(s: unknown): s is IsoDate {
+	if (typeof s !== 'string' || !ISO_DATE_RE.test(s)) return false
+	const y = Number(s.slice(0, 4))
+	const m = Number(s.slice(5, 7))
+	const d = Number(s.slice(8, 10))
+	if (m < 1 || m > 12 || d < 1 || d > 31) return false
+	const dt = new Date(Date.UTC(y, m - 1, d))
+	return (
+		dt.getUTCFullYear() === y &&
+		dt.getUTCMonth() === m - 1 &&
+		dt.getUTCDate() === d
+	)
+}
+
+function fastParsePeriod(
+	input: unknown,
+	hasTime: boolean,
+	maxPeriodDays: number
+): PeriodInput | null {
+	if (!isPlainObject(input)) return null
+	const keys = Object.keys(input)
+	if (keys.length === 1) {
+		const only = keys[0]
+		if (only === 'all' && input.all === true) return { all: true }
+		if (!hasTime) return null
+		if (only === 'preset' && typeof input.preset === 'string') {
+			return PERIOD_PRESET_SET.has(input.preset) ? (input as PeriodInput) : null
+		}
+		if (only === 'last' && isPlainObject(input.last)) {
+			const lk = Object.keys(input.last)
+			const days = input.last.days
+			if (
+				lk.length === 1 &&
+				lk[0] === 'days' &&
+				typeof days === 'number' &&
+				Number.isInteger(days) &&
+				days >= 1 &&
+				days <= maxPeriodDays
+			) {
+				return input as PeriodInput
+			}
+		}
+		return null
+	}
+	if (
+		hasTime &&
+		keys.length === 2 &&
+		'from' in input &&
+		'to' in input &&
+		isValidCalendarDate(input.from) &&
+		isValidCalendarDate(input.to)
+	) {
+		const fromMs = Date.UTC(
+			Number(input.from.slice(0, 4)),
+			Number(input.from.slice(5, 7)) - 1,
+			Number(input.from.slice(8, 10))
+		)
+		const toMs = Date.UTC(
+			Number(input.to.slice(0, 4)),
+			Number(input.to.slice(5, 7)) - 1,
+			Number(input.to.slice(8, 10))
+		)
+		const days = Math.round((toMs - fromMs) / 86_400_000) + 1
+		if (days >= 1 && days <= maxPeriodDays) return input as PeriodInput
+	}
+	return null
+}
+
+function fastParseQuery(
+	input: unknown,
+	byKey: ReadonlyMap<string, AnyDataset>,
+	maxLimit: number,
+	maxMeasures: number,
+	maxGroupBy: number,
+	maxPeriodDays: number
+): ParsedQuery | null {
+	if (!isPlainObject(input)) return null
+	for (const k of Object.keys(input)) {
+		if (!ALLOWED_QUERY_KEYS.has(k)) return null
+	}
+	if (typeof input.dataset !== 'string') return null
+	const dataset = byKey.get(input.dataset)
+	if (!dataset) return null
+
+	if (!Array.isArray(input.measures)) return null
+	if (input.measures.length < 1 || input.measures.length > maxMeasures) {
+		return null
+	}
+	for (let i = 0; i < input.measures.length; i++) {
+		const m = input.measures[i]
+		if (typeof m !== 'string' || !(m in dataset.measures)) return null
+	}
+
+	let groupBy: string[] | undefined
+	if (input.groupBy !== undefined) {
+		if (!Array.isArray(input.groupBy) || input.groupBy.length > maxGroupBy) {
+			return null
+		}
+		for (let i = 0; i < input.groupBy.length; i++) {
+			const g = input.groupBy[i]
+			if (typeof g !== 'string') return null
+			const dim = dataset.dimensions[g]
+			if (!dim?.groupable) return null
+		}
+		groupBy = input.groupBy as string[]
+	}
+
+	const hasTime = Object.keys(dataset.time).length > 0
+	if (input.time !== undefined) {
+		if (
+			!hasTime ||
+			typeof input.time !== 'string' ||
+			!(input.time in dataset.time)
+		) {
+			return null
+		}
+	}
+
+	let period: PeriodInput | undefined
+	if (input.period !== undefined && input.period !== null) {
+		const p = fastParsePeriod(input.period, hasTime, maxPeriodDays)
+		if (!p) return null
+		period = p
+	}
+
+	if (
+		input.compareToPrevious !== undefined &&
+		typeof input.compareToPrevious !== 'boolean'
+	) {
+		return null
+	}
+	if (
+		input.compare !== undefined &&
+		(typeof input.compare !== 'string' ||
+			!COMPARISON_MODE_SET.has(input.compare))
+	) {
+		return null
+	}
+	if (
+		(input.compare || input.compareToPrevious) &&
+		'all' in (period ?? dataset.defaultPeriod)
+	) {
+		return null
+	}
+
+	if (input.limit !== undefined) {
+		if (
+			typeof input.limit !== 'number' ||
+			!Number.isInteger(input.limit) ||
+			input.limit < 1 ||
+			input.limit > maxLimit
+		) {
+			return null
+		}
+	}
+	if (input.totals !== undefined && typeof input.totals !== 'boolean') {
+		return null
+	}
+
+	if (input.sort !== undefined) {
+		if (!isPlainObject(input.sort)) return null
+		const sk = Object.keys(input.sort)
+		for (const k of sk) {
+			if (k !== 'by' && k !== 'direction') return null
+		}
+		const by = input.sort.by
+		if (typeof by !== 'string') return null
+		if (
+			input.sort.direction !== undefined &&
+			input.sort.direction !== 'asc' &&
+			input.sort.direction !== 'desc'
+		) {
+			return null
+		}
+		const inMeasures = (input.measures as string[]).includes(by)
+		const inGroup = groupBy ? groupBy.includes(by) : false
+		if (!inMeasures && !inGroup) return null
+		const mEntry = dataset.measures[by]
+		if (mEntry && (mEntry.kind === 'resolved' || mEntry.kind === 'perDay')) {
+			return null
+		}
+	}
+
+	let cleanFilters: NormalizedFilter[] | undefined
+	if (input.filters !== undefined) {
+		if (!Array.isArray(input.filters)) return null
+		cleanFilters = []
+		for (let i = 0; i < input.filters.length; i++) {
+			const raw = input.filters[i]
+			if (!raw) continue // Matches z.preprocess falsy filter stripping.
+			if (!isPlainObject(raw) || typeof raw.dimension !== 'string') return null
+			const dim = dataset.dimensions[raw.dimension]
+			if (!dim?.filterable) return null
+			const op = raw.op
+			const fk = Object.keys(raw)
+			if (op === 'isEmpty' || op === 'isNotEmpty') {
+				if (fk.length !== 2) return null
+				cleanFilters.push(raw as unknown as NormalizedFilter)
+			} else if (op === 'in' || op === 'notIn') {
+				if (
+					fk.length !== 3 ||
+					!Array.isArray(raw.values) ||
+					raw.values.length < 1
+				) {
+					return null
+				}
+				if (dim.category === 'closed') {
+					const vals =
+						dim.kind === 'enum' || dim.kind === 'computed' ? dim.values : null
+					if (!vals) return null
+					for (let j = 0; j < raw.values.length; j++) {
+						const v = raw.values[j]
+						if (typeof v !== 'string' || !(v in vals)) return null
+					}
+				} else if (dim.category === 'open') {
+					for (let j = 0; j < raw.values.length; j++) {
+						const v = raw.values[j]
+						if (typeof v !== 'string' && typeof v !== 'number') return null
+					}
+				} else {
+					return null
+				}
+				cleanFilters.push(raw as unknown as NormalizedFilter)
+			} else {
+				// Delegate numeric/time range filters to Zod for full refinement parity.
+				return null
+			}
+		}
+	}
+
+	return {
+		dataset: input.dataset,
+		measures: input.measures as string[],
+		...(groupBy !== undefined && { groupBy }),
+		...(cleanFilters !== undefined && { filters: cleanFilters }),
+		...(period !== undefined && { period }),
+		...(input.time !== undefined && { time: input.time as string }),
+		...(input.compareToPrevious !== undefined && {
+			compareToPrevious: input.compareToPrevious as boolean
+		}),
+		...(input.compare !== undefined && {
+			compare: input.compare as ParsedQuery['compare']
+		}),
+		...(input.sort !== undefined && {
+			sort: input.sort as ParsedQuery['sort']
+		}),
+		...(input.limit !== undefined && { limit: input.limit as number }),
+		...(input.totals !== undefined && { totals: input.totals as boolean })
+	}
+}
+
+function isValidCachedMeasureValue(v: unknown): boolean {
+	return v === null || (typeof v === 'number' && Number.isFinite(v))
+}
+
+function isValidCachedPeriod(v: unknown, allowAll: boolean): boolean {
+	if (!isPlainObject(v)) return false
+	const keys = Object.keys(v)
+	if (typeof v.timezone !== 'string') return false
+	if (allowAll && keys.length === 2 && v.all === true) return true
+	return (
+		keys.length === 3 &&
+		typeof v.from === 'string' &&
+		ISO_DATE_RE.test(v.from) &&
+		typeof v.to === 'string' &&
+		ISO_DATE_RE.test(v.to)
+	)
+}
+
+function isValidCachedTotals(dataset: AnyDataset, v: unknown): boolean {
+	if (!isPlainObject(v)) return false
+	for (const key of Object.keys(v)) {
+		if (!(key in dataset.measures)) return false
+		if (!isValidCachedMeasureValue(v[key])) return false
+	}
+	return true
+}
+
+function isValidCachedRows(dataset: AnyDataset, v: unknown): boolean {
+	if (!Array.isArray(v)) return false
+	for (let i = 0; i < v.length; i++) {
+		const row = v[i]
+		if (!isPlainObject(row)) return false
+		for (const key of Object.keys(row)) {
+			const val = row[key]
+			if (key in dataset.measures) {
+				if (!isValidCachedMeasureValue(val)) return false
+			} else if (key in dataset.dimensions) {
+				if (!isPlainObject(val)) return false
+				const dk = Object.keys(val)
+				if (dk.length !== 2 || typeof val.label !== 'string') return false
+				if (
+					val.key !== null &&
+					typeof val.key !== 'string' &&
+					typeof val.key !== 'number'
+				) {
+					return false
+				}
+			} else {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+function isValidCachedGroupingSets(dataset: AnyDataset, v: unknown): boolean {
+	if (!Array.isArray(v)) return false
+	for (let i = 0; i < v.length; i++) {
+		const gs = v[i]
+		if (!isPlainObject(gs)) return false
+		if (Object.keys(gs).length !== 2) return false
+		if (!Array.isArray(gs.groupBy)) return false
+		for (let j = 0; j < gs.groupBy.length; j++) {
+			if (typeof gs.groupBy[j] !== 'string') return false
+		}
+		if (!isValidCachedRows(dataset, gs.rows)) return false
+	}
+	return true
+}
+
+function isValidCachedFields(v: unknown): boolean {
+	if (!isPlainObject(v)) return false
+	if (Object.keys(v).length !== 2) return false
+	if (!Array.isArray(v.groupBy) || !Array.isArray(v.measures)) return false
+	for (let i = 0; i < v.groupBy.length; i++) {
+		const g = v.groupBy[i]
+		if (!isPlainObject(g)) return false
+		if (
+			typeof g.key !== 'string' ||
+			typeof g.label !== 'string' ||
+			typeof g.kind !== 'string' ||
+			!DIMENSION_KIND_SET.has(g.kind)
+		) {
+			return false
+		}
+		for (const k of Object.keys(g)) {
+			if (
+				k !== 'key' &&
+				k !== 'label' &&
+				k !== 'kind' &&
+				k !== 'unit' &&
+				k !== 'values'
+			) {
+				return false
+			}
+		}
+		if (
+			g.unit !== undefined &&
+			(typeof g.unit !== 'string' || !TIME_BUCKET_UNIT_SET.has(g.unit))
+		) {
+			return false
+		}
+		if (g.values !== undefined) {
+			if (!Array.isArray(g.values)) return false
+			for (let j = 0; j < g.values.length; j++) {
+				const item = g.values[j]
+				if (
+					!isPlainObject(item) ||
+					Object.keys(item).length !== 2 ||
+					typeof item.key !== 'string' ||
+					typeof item.label !== 'string'
+				) {
+					return false
+				}
+			}
+		}
+	}
+	for (let i = 0; i < v.measures.length; i++) {
+		const m = v.measures[i]
+		if (!isPlainObject(m)) return false
+		if (
+			typeof m.key !== 'string' ||
+			typeof m.label !== 'string' ||
+			typeof m.valueType !== 'string' ||
+			!MEASURE_RESULT_SET.has(m.valueType)
+		) {
+			return false
+		}
+		for (const k of Object.keys(m)) {
+			if (k !== 'key' && k !== 'label' && k !== 'valueType' && k !== 'money') {
+				return false
+			}
+		}
+		if (m.money !== undefined) {
+			if (!isPlainObject(m.money) || Object.keys(m.money).length !== 3) {
+				return false
+			}
+			if (
+				typeof m.money.unit !== 'string' ||
+				!MONEY_UNIT_SET.has(m.money.unit) ||
+				(m.money.currency !== null && typeof m.money.currency !== 'string') ||
+				(m.money.minorUnits !== null &&
+					(typeof m.money.minorUnits !== 'number' ||
+						!Number.isInteger(m.money.minorUnits) ||
+						m.money.minorUnits < 0))
+			) {
+				return false
+			}
+		}
+	}
+	return true
+}
+
+function isValidCachedResult(dataset: AnyDataset, value: unknown): boolean {
+	if (!isPlainObject(value)) return false
+	for (const key of Object.keys(value)) {
+		if (!ALLOWED_RESULT_KEYS.has(key)) return false
+	}
+	if (!isValidCachedPeriod(value.period, true)) return false
+	if (!isValidCachedRows(dataset, value.rows)) return false
+	if (typeof value.truncated !== 'boolean') return false
+	if (!Array.isArray(value.notes)) return false
+	for (let i = 0; i < value.notes.length; i++) {
+		if (typeof value.notes[i] !== 'string') return false
+	}
+	if (
+		value.totals !== undefined &&
+		!isValidCachedTotals(dataset, value.totals)
+	) {
+		return false
+	}
+	if (
+		value.groupingSets !== undefined &&
+		!isValidCachedGroupingSets(dataset, value.groupingSets)
+	) {
+		return false
+	}
+	if (value.previous !== undefined) {
+		const prev = value.previous
+		if (!isPlainObject(prev)) return false
+		for (const k of Object.keys(prev)) {
+			if (
+				k !== 'period' &&
+				k !== 'rows' &&
+				k !== 'totals' &&
+				k !== 'groupingSets'
+			) {
+				return false
+			}
+		}
+		if (!isValidCachedPeriod(prev.period, false)) return false
+		if (!isValidCachedRows(dataset, prev.rows)) return false
+		if (
+			prev.totals !== undefined &&
+			!isValidCachedTotals(dataset, prev.totals)
+		) {
+			return false
+		}
+		if (
+			prev.groupingSets !== undefined &&
+			!isValidCachedGroupingSets(dataset, prev.groupingSets)
+		) {
+			return false
+		}
+	}
+	if (value.fields !== undefined && !isValidCachedFields(value.fields)) {
+		return false
+	}
+	return true
 }
 
 /** `value`, or a startup error unless it is an integer of at least `min`. */
@@ -3370,6 +3972,10 @@ type PlannedStatements = Record<SlotName, PlannedSlot | null> & {
 	combinedComparison: boolean
 	/** True when every period's grouped totals are rolled up from its grouped rows in JS (no totals SQL). */
 	rollupTotals: boolean
+	/** True when `rowsComparison` is a CTE + `UNION ALL` statement tagged by `__part`. */
+	comparisonUnion: boolean
+	/** True when `comparisonUnion` also carries grand totals in `__part = 2, 3`. */
+	comparisonUnionTotals: boolean
 }
 
 /** Per-set query slice for an explicit `groupingSets` query: keeps `sort` when applicable to `dims`. */
@@ -3558,7 +4164,8 @@ function planPrepared(
 		context,
 		dialect,
 		metric,
-		commentTags
+		commentTags,
+		empty
 	)
 	// A slot reading both periods (a comparison) is skipped only when both are empty.
 	const both = empty.current && empty.previous
@@ -3613,7 +4220,8 @@ function queryStatements(
 	context: PlanContext,
 	dialect: Dialect,
 	metric: string | undefined,
-	commentTags: boolean
+	commentTags: boolean,
+	empty: { current: boolean; previous: boolean }
 ): PlannedStatements {
 	const {
 		effectiveDataset: dataset,
@@ -3660,11 +4268,16 @@ function queryStatements(
 	)
 	const ungroupedLeafMeasures = sqlMeasures(dataset, query.measures)
 
+	const rollupHelpers =
+		rollupTotals && needsRollupHelpers(dataset, query.measures)
+
 	const makeSlot = (spec: {
 		grouped: boolean
 		period: ResolvedPeriod | null
 		previous: ResolvedPeriod | null
 		measures: readonly string[]
+		rollupHelpers?: boolean | undefined
+		comparisonUnion?: boolean | undefined
 		alone: () => SelectStatement
 	}): PlannedSlot => ({
 		grouped: spec.grouped,
@@ -3690,6 +4303,8 @@ function queryStatements(
 			previous: spec.previous,
 			grouped: spec.grouped,
 			measures: spec.measures,
+			...(spec.rollupHelpers && { rollupHelpers: true }),
+			...(spec.comparisonUnion && { comparisonUnion: true }),
 			metric,
 			commentTags,
 			signal,
@@ -3703,6 +4318,7 @@ function queryStatements(
 			period: target,
 			previous: null,
 			measures: groupedLeafMeasures,
+			rollupHelpers,
 			alone: () =>
 				planQuery(
 					dataset,
@@ -3744,11 +4360,36 @@ function queryStatements(
 			ungroupedLeafMeasures.every((m) => isOnePass(dataset, m, dialect))
 	)
 
+	// Single-scan CTE + UNION ALL for unbounded adjacent grouped comparisons (top-N leaderboards)
+	// on dialects that support materialized CTE union (Postgres), also folding in additive grand
+	// totals when needed so a 3-scan leaderboard + totals comparison collapses to 1 scan.
+	const comparisonUnion = Boolean(
+		grouped &&
+			!singleScanGroupedComparison &&
+			adjacent &&
+			period &&
+			previous &&
+			!empty.current &&
+			!empty.previous &&
+			dialect.capabilities?.comparisonUnion &&
+			allTimeBucketsOnQueryTime &&
+			!query.groupBy.some(
+				(key) => dimensionOf(dataset, key).kind === 'manyToMany'
+			) &&
+			groupedLeafMeasures.every((m) => isOnePass(dataset, m, dialect))
+	)
+	const comparisonUnionTotals = Boolean(
+		comparisonUnion &&
+			needsTotals &&
+			!rollupTotals &&
+			query.measures.every((key) => isRollupAdditive(dataset, key))
+	)
+
 	let totalsCurrent: PlannedSlot | null = null
 	let totalsPrevious: PlannedSlot | null = null
 	let combinedComparison = false
 
-	if (needsTotals && !rollupTotals) {
+	if (needsTotals && !rollupTotals && !comparisonUnionTotals) {
 		if (adjacent && period && previous) {
 			combinedComparison = true
 			totalsCurrent = makeSlot({
@@ -3777,10 +4418,27 @@ function queryStatements(
 					period,
 					previous,
 					measures: ungroupedLeafMeasures,
+					rollupHelpers,
 					alone: () =>
 						planComparison(dataset, query, { ...context, period }, previous)
 				})
-			: null
+			: comparisonUnion && period && previous
+				? makeSlot({
+						grouped: true,
+						period,
+						previous,
+						measures: groupedLeafMeasures,
+						comparisonUnion: true,
+						alone: () =>
+							planComparisonUnion(
+								dataset,
+								{ ...query, sort },
+								{ ...context, period },
+								previous,
+								comparisonUnionTotals
+							)
+					})
+				: null
 
 	return {
 		rowsComparison,
@@ -3790,7 +4448,9 @@ function queryStatements(
 		totalsCurrent,
 		totalsPrevious,
 		combinedComparison,
-		rollupTotals
+		rollupTotals,
+		comparisonUnion,
+		comparisonUnionTotals
 	}
 }
 
@@ -4000,7 +4660,8 @@ async function resolveOpenValues(
 		}
 		const statement = planLookup(dataset, dimensionKey, tenant, wanted, now, {
 			rowScope,
-			timezone
+			timezone,
+			semiJoin: dialect.capabilities?.semiJoinLookup
 		})
 		const rows = batch
 			? await batch.lookup(
@@ -4279,14 +4940,18 @@ function verifyMoneyAndBuildFields(input: {
 
 	const expectedSingle =
 		currencyScope?.kind === 'single' ? currencyScope.code : null
+	const carriers = currencyCarrierMap(dataset, query.measures)
 
 	for (const m of moneyLeaves) {
 		if (!dataset.currencyColumn) {
 			leafCurrency.set(m, expectedSingle)
 			continue
 		}
-		const minAlias = columnAlias.currencyMin(m)
-		const maxAlias = columnAlias.currencyMax(m)
+		const carrier = carriers.get(m) ?? m
+		const ownMinAlias = columnAlias.currencyMin(m)
+		const ownMaxAlias = columnAlias.currencyMax(m)
+		const minAlias = columnAlias.currencyMin(carrier)
+		const maxAlias = columnAlias.currencyMax(carrier)
 		const currSet = new Set<string>()
 		const prevSet = new Set<string>()
 		const totalsSet = new Set<string>()
@@ -4297,8 +4962,8 @@ function verifyMoneyAndBuildFields(input: {
 		 * it mixes for the caller to refuse or note. A missing or unexpected one throws.
 		 */
 		const currencyOf = (row: Row): string | [string, string] | null => {
-			const min = readCur(row, minAlias)
-			const max = readCur(row, maxAlias)
+			const min = readCur(row, ownMinAlias) ?? readCur(row, minAlias)
+			const max = readCur(row, ownMaxAlias) ?? readCur(row, maxAlias)
 			if (min === null && max === null) return null
 			if (!min || !max) {
 				const found = [min, max].filter((c): c is string => Boolean(c))

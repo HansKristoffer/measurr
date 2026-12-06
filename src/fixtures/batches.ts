@@ -205,7 +205,7 @@ export const BATCHES: Batch[] = [
 		statements: each(1)
 	},
 	{
-		name: 'different default sorts stay apart; different limits share the larger one',
+		name: 'bounded groupings share across sorts; different limits share the larger one',
 		queries: {
 			byStatusOrders: orders(['orders'], {
 				groupBy: ['status'],
@@ -218,7 +218,7 @@ export const BATCHES: Batch[] = [
 			top2: orders(['orders'], { groupBy: ['day'], limit: 2, totals: false }),
 			top10: orders(['revenue'], { groupBy: ['day'], limit: 10, totals: false })
 		},
-		statements: each(3),
+		statements: each(2),
 		check: (texts) => {
 			const byDay = texts.find((text) => text.includes('"g_day"'))
 			if (!byDay?.includes('LIMIT 11'))
@@ -256,7 +256,10 @@ export const BATCHES: Batch[] = [
 			const main = texts.find((text) => !text.includes('AS "label"'))
 			if (
 				main?.includes('JOIN "regions"') ||
-				!main?.includes('"orders"."regionId" IN')
+				!(
+					main?.includes('"orders"."regionId" IN') ||
+					main?.includes('"orders"."regionId" =')
+				)
 			)
 				throw new Error('a region filter by key still joins regions')
 		}

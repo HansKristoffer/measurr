@@ -7,7 +7,14 @@ import {
 	type AnalyticsCache,
 	type AnalyticsSource,
 	allRows,
-	createAnalytics
+	caseWhen,
+	createAnalytics,
+	defineDataset,
+	dimension,
+	eq,
+	exists,
+	measure,
+	table
 } from './index.js'
 import {
 	createMetricRegistry,
@@ -792,5 +799,223 @@ describe('the planner', () => {
 			rowScope: 3,
 			authorizeField: 3
 		})
+	})
+
+	test('coalesces multi-pass queries sharing a single count(DISTINCT) key into one statement', async () => {
+		const { analytics, statements } = counting()
+		const batch = analytics.batch()
+		const [a, b, c] = await Promise.all([
+			analytics.query({ dataset: 'orders', measures: ['customers'] }, ctx, {
+				batch
+			}),
+			analytics.query(
+				{ dataset: 'orders', measures: ['customers', 'orders'] },
+				ctx,
+				{ batch }
+			),
+			analytics.query(
+				{ dataset: 'orders', measures: ['customers', 'revenue'] },
+				ctx,
+				{ batch }
+			)
+		])
+		expect(statements).toHaveLength(1)
+		const soloA = await analytics.query(
+			{ dataset: 'orders', measures: ['customers'] },
+			ctx
+		)
+		const soloB = await analytics.query(
+			{ dataset: 'orders', measures: ['customers', 'orders'] },
+			ctx
+		)
+		const soloC = await analytics.query(
+			{ dataset: 'orders', measures: ['customers', 'revenue'] },
+			ctx
+		)
+		expect(a.totals).toEqual(soloA.totals)
+		expect(b.totals).toEqual(soloB.totals)
+		expect(c.totals).toEqual(soloC.totals)
+	})
+
+	test('coalesces bounded grouped queries with different sorts and sorts each caller independently', async () => {
+		const { analytics, statements } = counting()
+		const batch = analytics.batch()
+		const [asc, desc] = await Promise.all([
+			analytics.query(
+				{
+					dataset: 'orders',
+					measures: ['orders', 'revenue'],
+					groupBy: ['status'],
+					sort: { by: 'orders', direction: 'asc' },
+					totals: false
+				},
+				ctx,
+				{ batch }
+			),
+			analytics.query(
+				{
+					dataset: 'orders',
+					measures: ['orders', 'revenue'],
+					groupBy: ['status'],
+					sort: { by: 'revenue', direction: 'desc' },
+					totals: false
+				},
+				ctx,
+				{ batch }
+			)
+		])
+		expect(statements).toHaveLength(1)
+		const soloAsc = await analytics.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status'],
+				sort: { by: 'orders', direction: 'asc' },
+				totals: false
+			},
+			ctx
+		)
+		const soloDesc = await analytics.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				groupBy: ['status'],
+				sort: { by: 'revenue', direction: 'desc' },
+				totals: false
+			},
+			ctx
+		)
+		expect(asc.rows).toEqual(soloAsc.rows)
+		expect(desc.rows).toEqual(soloDesc.rows)
+	})
+
+	test('pivots sibling EXISTS-filtered ungrouped KPIs into one GROUP BY statement', async () => {
+		const orderRow = table<{
+			id: string
+			tenantId: string
+			amount: number
+			createdAt: Date
+		}>('orders')
+		const refundRow = table<{ id: string; orderId: string }>('refunds')
+		const ds = defineDataset({
+			key: 'ordersWithRefundDim',
+			label: 'Orders',
+			description: 'Orders with an EXISTS-backed computed dimension.',
+			from: orderRow,
+			tenantColumn: orderRow.col('tenantId'),
+			time: {
+				created: { column: orderRow.col('createdAt'), label: 'Created' }
+			},
+			measures: {
+				orders: measure.count({ label: 'Orders' }),
+				revenue: measure.sum(orderRow.col('amount'), { label: 'Revenue' })
+			},
+			dimensions: {
+				hasRefund: dimension.computed({
+					label: 'Has refund',
+					expr: caseWhen(
+						[
+							[
+								exists(
+									refundRow,
+									eq(refundRow.col('orderId'), orderRow.col('id'))
+								),
+								'yes'
+							]
+						],
+						'no'
+					),
+					values: { yes: 'Yes', no: 'No' }
+				})
+			}
+		})
+		const statements: string[] = []
+		const base = memorySource(orderTables)
+		const analytics = createAnalytics({
+			datasets: [ds],
+			sources: {
+				main: {
+					dialect: base.dialect,
+					execute: async (stmt, opts) => {
+						statements.push(stmt.text)
+						return base.execute(stmt, opts)
+					}
+				}
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			now: () => NOW
+		})
+		const batch = analytics.batch()
+		const qYes = {
+			dataset: 'ordersWithRefundDim' as const,
+			measures: ['orders', 'revenue'] as const,
+			filters: [
+				{
+					dimension: 'hasRefund' as const,
+					op: 'in' as const,
+					values: ['yes' as const]
+				}
+			]
+		}
+		const qNo = {
+			dataset: 'ordersWithRefundDim' as const,
+			measures: ['orders', 'revenue'] as const,
+			filters: [
+				{
+					dimension: 'hasRefund' as const,
+					op: 'in' as const,
+					values: ['no' as const]
+				}
+			]
+		}
+		const [yes, no] = await Promise.all([
+			analytics.query(qYes, ctx, { batch }),
+			analytics.query(qNo, ctx, { batch })
+		])
+		expect(statements).toHaveLength(1)
+		expect(statements[0]).toContain('GROUP BY 1')
+		expect(statements[0]).toContain('EXISTS')
+		expect(yes.totals).toEqual((await analytics.query(qYes, ctx)).totals)
+		expect(no.totals).toEqual((await analytics.query(qNo, ctx)).totals)
+	})
+
+	test('coalesces single grouped query with same-span filtered bounded grouped query and KPI via GROUPING SETS', async () => {
+		const { analytics, statements } = counting()
+		const batch = analytics.batch()
+		const qStatus = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			groupBy: ['status'] as const
+		}
+		const qPaidBySize = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			groupBy: ['size'] as const,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['PAID' as const]
+				}
+			]
+		}
+		const qKpi = {
+			dataset: 'orders' as const,
+			measures: ['revenue'] as const
+		}
+		const [rStatus, rPaidBySize, rKpi] = await Promise.all([
+			analytics.query(qStatus, ctx, { batch }),
+			analytics.query(qPaidBySize, ctx, { batch }),
+			analytics.query(qKpi, ctx, { batch })
+		])
+		expect(statements).toHaveLength(1)
+		expect(rStatus.rows).toEqual((await analytics.query(qStatus, ctx)).rows)
+		expect(rPaidBySize.rows).toEqual(
+			(await analytics.query(qPaidBySize, ctx)).rows
+		)
+		expect(rPaidBySize.totals).toEqual(
+			(await analytics.query(qPaidBySize, ctx)).totals
+		)
+		expect(rKpi.totals).toEqual((await analytics.query(qKpi, ctx)).totals)
 	})
 })
