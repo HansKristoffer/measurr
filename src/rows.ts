@@ -2811,142 +2811,71 @@ async function evaluate(
 		node: compileExpr(item.node, slots, context.nowMs)
 	}))
 
+	const groupingSets = statement.groupingSets?.length
+		? statement.groupingSets
+		: undefined
 	let rows: Row[]
-	if (statement.groupingSets && statement.groupingSets.length > 0) {
-		const allGroupIndexes: number[] = []
-		const seen = new Set<number>()
-		for (const set of statement.groupingSets) {
-			for (const index of set) {
-				if (!compiledSelect[index]) {
-					throw new Error(
-						`GROUPING SETS refers to missing select item ${index}`
-					)
-				}
-				if (!seen.has(index)) {
-					seen.add(index)
-					allGroupIndexes.push(index)
-				}
+	if (
+		!groupingSets &&
+		statement.groupBy.length === 0 &&
+		!statement.select.some((item) =>
+			someNode(item.node, (n) => n.kind === 'aggregate')
+		)
+	) {
+		rows = matching.map((scope) => {
+			const row: Row = {}
+			for (const item of compiledSelect) {
+				row[item.alias] = evalNode(item.node, scope, context)
+			}
+			return row
+		})
+	} else {
+		// A plain GROUP BY is one grouping set, without the mask that tells sets apart.
+		const sets = groupingSets ?? [statement.groupBy]
+		const grouped = [...new Set(sets.flat())]
+		for (const index of grouped) {
+			if (!compiledSelect[index]) {
+				throw new Error(
+					`${groupingSets ? 'GROUPING SETS' : 'GROUP BY'} refers to missing select item ${index}`
+				)
 			}
 		}
-		const allGroupSet = new Set(allGroupIndexes)
+		const groupedSet = new Set(grouped)
 		rows = []
-		for (const set of statement.groupingSets) {
+		for (const set of sets) {
 			const inSet = new Set(set)
 			let gid = 0
-			for (let pos = 0; pos < allGroupIndexes.length; pos++) {
-				const idx = allGroupIndexes[pos] as number
-				if (!inSet.has(idx)) {
-					gid |= 1 << (allGroupIndexes.length - 1 - pos)
+			for (let pos = 0; pos < grouped.length; pos++) {
+				if (!inSet.has(grouped[pos] as number)) {
+					gid |= 1 << (grouped.length - 1 - pos)
 				}
 			}
 			const keys = set.map(
 				(index) => (compiledSelect[index] as { node: EvalNode }).node
 			)
-			const groups =
-				keys.length > 0 ? groupBy(matching, keys, context) : [matching]
-			const setRows: Row[] = []
-			for (let g = 0; g < groups.length; g++) {
-				const group = groups[g] as Scope[]
-				const row: Row = {}
-				if (allGroupIndexes.length > 0) row[GROUPING_MASK_ALIAS] = gid
-				for (let s = 0; s < compiledSelect.length; s++) {
-					const item = compiledSelect[s]
-					if (!item) continue
-					if (allGroupSet.has(s) && !inSet.has(s)) {
-						row[item.alias] = null
-					} else {
-						row[item.alias] = groupValue(item.node, group, context)
-					}
-				}
-				setRows.push(row)
-			}
-			if (statement.perGroupingSetLimit) {
-				const { limit, orderBy: setOrder } = statement.perGroupingSetLimit
-				if (setOrder.length > 0) {
-					setRows.sort((a, b) => {
-						for (const { index, direction } of setOrder) {
-							const alias = compiledSelect[index]?.alias
-							if (!alias) continue
-							const diff = compareForOrder(a[alias], b[alias])
-							if (diff !== 0) return direction === 'asc' ? diff : -diff
-						}
-						return 0
-					})
-				}
-				const cap = Math.trunc(limit)
-				for (let r = 0; r < setRows.length && r < cap; r++) {
-					rows.push(setRows[r] as Row)
-				}
-			} else {
-				for (let r = 0; r < setRows.length; r++) rows.push(setRows[r] as Row)
-			}
-		}
-	} else {
-		const groupKeys = statement.groupBy.map((index) => {
-			const item = compiledSelect[index]
-			if (!item)
-				throw new Error(`GROUP BY refers to missing select item ${index}`)
-			return item.node
-		})
-
-		const hasAggregates = statement.select.some((item) =>
-			someNode(item.node, (n) => n.kind === 'aggregate')
-		)
-		if (groupKeys.length === 0 && !hasAggregates) {
-			rows = new Array<Row>(matching.length)
-			for (let i = 0; i < matching.length; i++) {
-				const scope = matching[i] as Scope
-				const row: Row = {}
-				for (let s = 0; s < compiledSelect.length; s++) {
-					const item = compiledSelect[s]
-					if (item) row[item.alias] = evalNode(item.node, scope, context)
-				}
-				rows[i] = row
-			}
-		} else {
 			// Without GROUP BY the aggregates are over every row, also when there are none.
 			const groups =
-				groupKeys.length > 0
-					? groupBy(matching, groupKeys, context)
-					: [matching]
-			rows = new Array<Row>(groups.length)
-			for (let g = 0; g < groups.length; g++) {
-				const group = groups[g] as Scope[]
+				keys.length > 0 ? groupBy(matching, keys, context) : [matching]
+			const setRows = groups.map((group) => {
 				const row: Row = {}
+				if (groupingSets && grouped.length > 0) row[GROUPING_MASK_ALIAS] = gid
 				for (let s = 0; s < compiledSelect.length; s++) {
-					const item = compiledSelect[s]
-					if (item) row[item.alias] = groupValue(item.node, group, context)
+					const item = compiledSelect[s] as (typeof compiledSelect)[number]
+					row[item.alias] =
+						groupedSet.has(s) && !inSet.has(s)
+							? null
+							: groupValue(item.node, group, context)
 				}
-				rows[g] = row
-			}
+				return row
+			})
+			const perSet = groupingSets && statement.perGroupingSetLimit
+			if (perSet) sortRows(setRows, statement.select, perSet.orderBy)
+			const cap = perSet ? Math.max(0, Math.trunc(perSet.limit)) : Infinity
+			for (const row of setRows.slice(0, cap)) rows.push(row)
 		}
 	}
 
-	if (statement.orderBy.length > 0 && rows.length > 1) {
-		const order = statement.orderBy.map(({ index, direction, nulls }) => ({
-			alias: statement.select[index]?.alias ?? '',
-			asc: direction === 'asc',
-			nulls
-		}))
-		rows.sort((a, b) => {
-			for (let i = 0; i < order.length; i++) {
-				const entry = order[i]
-				if (!entry) continue
-				const av = a[entry.alias]
-				const bv = b[entry.alias]
-				if (entry.nulls !== undefined) {
-					const aNull = av === null || av === undefined
-					const bNull = bv === null || bv === undefined
-					if (aNull && bNull) continue
-					if (aNull) return entry.nulls === 'first' ? -1 : 1
-					if (bNull) return entry.nulls === 'first' ? 1 : -1
-				}
-				const sorted = compareForOrder(av, bv)
-				if (sorted !== 0) return entry.asc ? sorted : -sorted
-			}
-			return 0
-		})
-	}
+	sortRows(rows, statement.select, statement.orderBy)
 
 	const offset =
 		statement.offset !== undefined &&
@@ -2956,6 +2885,40 @@ async function evaluate(
 			: 0
 	if (statement.limit === null) return offset > 0 ? rows.slice(offset) : rows
 	return rows.slice(offset, offset + Math.trunc(statement.limit))
+}
+
+/** Sorts rows by select items as ORDER BY does: nulls last unless `nulls` says otherwise. */
+function sortRows(
+	rows: Row[],
+	select: SelectStatement['select'],
+	orderBy: readonly {
+		index: number
+		direction: 'asc' | 'desc'
+		nulls?: 'first' | 'last' | undefined
+	}[]
+): void {
+	if (orderBy.length === 0 || rows.length < 2) return
+	const order = orderBy.map(({ index, direction, nulls }) => ({
+		alias: select[index]?.alias ?? '',
+		asc: direction === 'asc',
+		nulls
+	}))
+	rows.sort((a, b) => {
+		for (const { alias, asc, nulls } of order) {
+			const av = a[alias]
+			const bv = b[alias]
+			if (nulls !== undefined) {
+				const aNull = av === null || av === undefined
+				const bNull = bv === null || bv === undefined
+				if (aNull && bNull) continue
+				if (aNull) return nulls === 'first' ? -1 : 1
+				if (bNull) return nulls === 'first' ? 1 : -1
+			}
+			const sorted = compareForOrder(av, bv)
+			if (sorted !== 0) return asc ? sorted : -sorted
+		}
+		return 0
+	})
 }
 
 /** The columns a statement reads from each table, join conditions included. */

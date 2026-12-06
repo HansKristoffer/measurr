@@ -31,6 +31,7 @@ import {
 	endsWith,
 	eq,
 	exists,
+	hierarchySets,
 	ilike,
 	measure,
 	startsWith,
@@ -423,6 +424,35 @@ describe('a source over rows in memory', () => {
 			['n2', 1],
 			['n3', 1]
 		])
+	})
+
+	test('each grouping set keeps its own top rows', async () => {
+		const from = new Date('2026-09-01T00:00:00Z')
+		const revenueBy = (key: (order: Omit<Order, 'metadata'>) => string) => {
+			const sums = new Map<string, number>()
+			for (const order of ordersOfA(from)) {
+				sums.set(key(order), (sums.get(key(order)) ?? 0) + order.amount)
+			}
+			return [...sums.values()].sort((a, b) => b - a)
+		}
+		const result = await analyticsOn(memorySource(tables)).query(
+			{
+				dataset: 'orders',
+				measures: ['revenue'],
+				groupBy: ['status', 'region'],
+				groupingSets: hierarchySets(['status', 'region']),
+				period: { from: '2026-09-01', to: '2026-10-07' },
+				limit: 2
+			},
+			tenantA
+		)
+		const [byBoth, byStatus] = result.groupingSets
+		expect(byStatus?.rows.map((row) => row.revenue)).toEqual(
+			revenueBy((order) => order.status).slice(0, 2)
+		)
+		expect(byBoth?.rows.map((row) => row.revenue)).toEqual(
+			revenueBy((order) => `${order.status}:${order.regionId}`).slice(0, 2)
+		)
 	})
 
 	test('the dataset contract holds without a database', async () => {
