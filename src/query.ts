@@ -659,6 +659,30 @@ function filterSchema(key: string, dim: AnyDimension) {
 		dimension,
 		op: z.enum(['isEmpty', 'isNotEmpty'])
 	})
+	const set = (values: z.ZodType) =>
+		z
+			.discriminatedUnion('op', [
+				z.object({ dimension, op: z.enum(['in', 'notIn']), values }),
+				emptiness
+			])
+			.describe(description)
+	const range = (bound: z.ZodType, what: string) =>
+		z
+			.discriminatedUnion('op', [
+				z.object({
+					dimension,
+					op: z.literal('between'),
+					from: bound.optional(),
+					to: bound.optional()
+				}),
+				z.object({
+					dimension,
+					op: z.enum(['gt', 'gte', 'lt', 'lte']),
+					value: bound
+				}),
+				emptiness
+			])
+			.describe(`${description} (${what})`)
 
 	switch (dim.category) {
 		case 'closed': {
@@ -667,68 +691,27 @@ function filterSchema(key: string, dim: AnyDimension) {
 			).map(([value, label]) => [value, { label }])
 			const keys = nonEmpty(labels.map(([value]) => value))
 			if (!keys) throw new Error(`Dimension ${key} lists no values`)
-
-			const values = z.array(z.enum(keys)).min(1).describe(describeList(labels))
-			return z
-				.discriminatedUnion('op', [
-					z.object({ dimension, op: z.enum(['in', 'notIn']), values }),
-					emptiness
-				])
-				.describe(description)
+			return set(z.array(z.enum(keys)).min(1).describe(describeList(labels)))
 		}
 		case 'open':
-			return z
-				.discriminatedUnion('op', [
-					z.object({
-						dimension,
-						op: z.enum(['in', 'notIn']),
-						values: z
-							.array(z.union([z.string(), z.number()]))
-							.min(1)
-							.describe('Keys or names; names match case-insensitively.')
-					}),
-					emptiness
-				])
-				.describe(description)
+			return set(
+				z
+					.array(z.union([z.string(), z.number()]))
+					.min(1)
+					.describe('Keys or names; names match case-insensitively.')
+			)
 		case 'numeric':
-			return z
-				.discriminatedUnion('op', [
-					z.object({
-						dimension,
-						op: z.literal('between'),
-						from: z.number().optional(),
-						to: z.number().optional()
-					}),
-					z.object({
-						dimension,
-						op: z.enum(['gt', 'gte', 'lt', 'lte']),
-						value: z.number()
-					}),
-					emptiness
-				])
-				.describe(`${description} (inclusive range or gt/gte/lt/lte)`)
-		case 'time': {
-			const hourly = dim.kind === 'timeBucket' && dim.unit === 'hour'
-			const bound = hourly ? isoHour : isoDate
-			return z
-				.discriminatedUnion('op', [
-					z.object({
-						dimension,
-						op: z.literal('between'),
-						from: bound.optional(),
-						to: bound.optional()
-					}),
-					z.object({
-						dimension,
-						op: z.enum(['gt', 'gte', 'lt', 'lte']),
-						value: bound
-					}),
-					emptiness
-				])
-				.describe(
-					`${description} (${hourly ? 'bucket start hours' : 'bucket start dates'}, inclusive between or gt/gte/lt/lte)`
-				)
-		}
+			return range(z.number(), 'inclusive range or gt/gte/lt/lte')
+		case 'time':
+			return dim.kind === 'timeBucket' && dim.unit === 'hour'
+				? range(
+						isoHour,
+						'bucket start hours, inclusive between or gt/gte/lt/lte'
+					)
+				: range(
+						isoDate,
+						'bucket start dates, inclusive between or gt/gte/lt/lte'
+					)
 	}
 }
 
@@ -870,112 +853,91 @@ function datasetQueryBranch(dataset: AnyDataset, options: QuerySchemaOptions) {
 			...(options.parse && { totals: z.boolean().optional() })
 		})
 		.superRefine((query, context) => {
+			const issue = (path: (string | number)[], message: string) =>
+				context.addIssue({ code: 'custom', path, message })
+			// These are spread in conditionally above, which hides their types here.
+			const {
+				groupBy = [],
+				filters,
+				groupingSets
+			} = query as {
+				groupBy?: string[] | undefined
+				filters?: { op: string; from?: unknown; to?: unknown }[] | undefined
+				groupingSets?: string[][] | undefined
+			}
+
 			// Sorting by something the query does not return would be silently ignored.
 			const by = query.sort?.by
 			if (by !== undefined) {
-				// groupBy is spread in conditionally above, which hides its type here.
-				const { groupBy } = query as { groupBy?: string[] | undefined }
-				const returned: string[] = [...query.measures, ...(groupBy ?? [])]
+				const returned: string[] = [...query.measures, ...groupBy]
 				if (!returned.includes(by)) {
-					context.addIssue({
-						code: 'custom',
-						path: ['sort', 'by'],
-						message: `Sort by one of the asked measures or grouped dimensions: ${returned.join(', ')}`
-					})
+					issue(
+						['sort', 'by'],
+						`Sort by one of the asked measures or grouped dimensions: ${returned.join(', ')}`
+					)
 				}
-				const sortMeasure = dataset.measures[by]
-				if (sortMeasure?.kind === 'resolved') {
-					context.addIssue({
-						code: 'custom',
-						path: ['sort', 'by'],
-						message: `${by} is computed after the query runs and cannot be sorted by`
-					})
+				if (dataset.measures[by]?.kind === 'resolved') {
+					issue(
+						['sort', 'by'],
+						`${by} is computed after the query runs and cannot be sorted by`
+					)
 				}
 			}
 
 			if ('all' in (query.period ?? dataset.defaultPeriod)) {
 				for (const key of ['compare', 'compareToPrevious'] as const) {
 					if (query[key]) {
-						context.addIssue({
-							code: 'custom',
-							path: [key],
-							message:
-								'An all-time period has no previous period to compare with'
-						})
+						issue(
+							[key],
+							'An all-time period has no previous period to compare with'
+						)
 					}
 				}
 			}
 
-			const queryFilters = (
-				query as {
-					filters?:
-						| {
-								op: string
-								from?: unknown
-								to?: unknown
-						  }[]
-						| undefined
-				}
-			).filters
-			if (queryFilters) {
-				for (let index = 0; index < queryFilters.length; index++) {
-					const filter = queryFilters[index]
-					if (
-						filter?.op === 'between' &&
-						filter.from === undefined &&
-						filter.to === undefined
-					) {
-						context.addIssue({
-							code: 'custom',
-							path: ['filters', index],
-							message: 'between filter requires at least one of from or to'
-						})
-					}
+			for (const [index, filter] of (filters ?? []).entries()) {
+				if (
+					filter.op === 'between' &&
+					filter.from === undefined &&
+					filter.to === undefined
+				) {
+					issue(
+						['filters', index],
+						'between filter requires at least one of from or to'
+					)
 				}
 			}
 
-			const queryGroupingSets = (
-				query as { groupingSets?: string[][] | undefined }
-			).groupingSets
-			if (queryGroupingSets) {
-				const { groupBy } = query as { groupBy?: string[] | undefined }
-				const allowedDims = new Set(groupBy ?? [])
+			if (groupingSets) {
 				const usedDims = new Set<string>()
-				for (let s = 0; s < queryGroupingSets.length; s++) {
-					const set = queryGroupingSets[s]
-					if (!set) continue
-					for (let i = 0; i < set.length; i++) {
-						const dimKey = set[i]
-						if (dimKey === undefined) continue
-						if (!allowedDims.has(dimKey)) {
-							context.addIssue({
-								code: 'custom',
-								path: ['groupingSets', s, i],
-								message: `Grouping set dimension ${dimKey} must also be listed in groupBy`
-							})
+				for (const [s, set] of groupingSets.entries()) {
+					for (const [i, dimKey] of set.entries()) {
+						if (!groupBy.includes(dimKey)) {
+							issue(
+								['groupingSets', s, i],
+								`Grouping set dimension ${dimKey} must also be listed in groupBy`
+							)
 						}
-						const dim = dataset.dimensions[dimKey]
-						if (dim?.kind === 'manyToMany') {
-							context.addIssue({
-								code: 'custom',
-								path: ['groupingSets', s, i],
-								message: `Many-to-many dimension ${dimKey} cannot be used in groupingSets`
-							})
+						if (dataset.dimensions[dimKey]?.kind === 'manyToMany') {
+							issue(
+								['groupingSets', s, i],
+								`Many-to-many dimension ${dimKey} cannot be used in groupingSets`
+							)
 						}
 						usedDims.add(dimKey)
 					}
 				}
+				// A relation groups by its key and its name.
 				let distinctCols = 0
 				for (const dimKey of usedDims) {
-					const dim = dataset.dimensions[dimKey]
-					distinctCols += dim?.kind === 'relation' ? 2 : 1
+					distinctCols +=
+						dataset.dimensions[dimKey]?.kind === 'relation' ? 2 : 1
 				}
 				if (distinctCols > MAX_GROUPING_SET_COLUMNS) {
-					context.addIssue({
-						code: 'custom',
-						path: ['groupingSets'],
-						message: `groupingSets references ${distinctCols} SQL columns, exceeding the maximum of ${MAX_GROUPING_SET_COLUMNS}`
-					})
+					issue(
+						['groupingSets'],
+						`groupingSets references ${distinctCols} SQL columns, exceeding the maximum of ${MAX_GROUPING_SET_COLUMNS}`
+					)
 				}
 			}
 		})
