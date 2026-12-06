@@ -6,8 +6,20 @@ import {
 	orderMetrics,
 	type Role
 } from './fixtures/metrics.js'
-import { type Order, orderBook, orders } from './fixtures/orders.js'
-import { type Analytics, createAnalytics, eq, table } from './index.js'
+import {
+	type Order,
+	type RegionId,
+	orderBook,
+	orders
+} from './fixtures/orders.js'
+import {
+	type Analytics,
+	type AnalyticsSource,
+	type CompiledStatement,
+	createAnalytics,
+	eq,
+	table
+} from './index.js'
 import {
 	createMetricRegistry,
 	type MetricChunk,
@@ -23,7 +35,7 @@ import {
 } from './metrics.js'
 import { presentKpi, presentTimeseries } from './shapes.js'
 import { assertMetricContract, checkMetricContract } from './testing.js'
-import { localDate } from './period.js'
+import { rowSource } from './rows.js'
 import type {
 	KpiOutput,
 	LeaderboardOutput,
@@ -36,85 +48,72 @@ type OrdersAnalytics<Ctx = unknown> = Analytics<readonly [typeof orders], Ctx>
 const DAY_MS = 86_400_000
 const TIMEZONE = 'Pacific/Auckland'
 
+/** An order of tenant t1 at `createdAt`; the rest of its columns are null. */
+function order(createdAt: string, fields: Partial<Order> = {}): Partial<Order> {
+	return {
+		id: createdAt,
+		tenantId: 't1',
+		isTest: false,
+		status: 'PAID',
+		createdAt: new Date(createdAt),
+		...fields
+	}
+}
+
 /**
- * Answers every statement: the current period has 2 orders a bucket and the previous one 1,
- * each on the period's first local day. Records what ran.
+ * A source over seed rows that records each statement it runs. A table named in `fail` throws
+ * like a dropped connection; `onExecute` runs before each statement.
+ */
+function seededSource(
+	tables: Readonly<Record<string, readonly object[]>>,
+	options: {
+		fail?: string
+		onExecute?: (
+			statement: CompiledStatement,
+			signal: AbortSignal | undefined
+		) => unknown
+	} = {}
+) {
+	const statements: CompiledStatement[] = []
+	const rows = rowSource({
+		load: ({ table: name }) => {
+			if (name === options.fail) throw new Error('connection reset')
+			return (tables[name] ?? []) as readonly Record<string, unknown>[]
+		}
+	})
+	const source: AnalyticsSource = {
+		dialect: rows.dialect,
+		execute: async (statement, execution) => {
+			statements.push(statement)
+			await options.onExecute?.(statement, execution?.signal)
+			return rows.execute(statement, execution)
+		}
+	}
+	return { source, statements }
+}
+
+/**
+ * The order metrics over 2 orders on 1 October in Auckland (the first day of `week`), one of
+ * them paid, and 1 paid order on 24 September (the first day of the week before). Records
+ * what ran.
  */
 function registryWith(options: { failRegions?: boolean } = {}) {
-	const statements: { text: string; values: readonly unknown[] }[] = []
+	const north = { regionId: 'north' as RegionId }
+	const { source, statements } = seededSource(
+		{
+			orders: [
+				// 01:30 and 02:00 on 1 October in Auckland (NZDT), 00:30 on 24 September (NZST).
+				order('2026-09-30T12:30:00Z', { ...north, amount: 60 }),
+				order('2026-09-30T13:00:00Z', { ...north, amount: 40, status: 'OPEN' }),
+				order('2026-09-23T12:30:00Z', { ...north, amount: 10 })
+			],
+			regions: [{ id: 'north', tenantId: 't1', name: 'North' }]
+		},
+		options.failRegions ? { fail: 'regions' } : {}
+	)
 	const analytics = createAnalytics({
 		datasets: [orders, orderBook],
-		sources: {
-			main: {
-				dialect: postgresDialect(),
-				execute: async ({ text, values }) => {
-					statements.push({ text, values })
-					if (options.failRegions && text.includes('"g_region"'))
-						throw new Error('connection reset')
-					const grouped = (statement: { text: string }) =>
-						statement.text.includes('"g_')
-					// A single-scan grouped comparison binds boundary first ($1), then tenant ($2), scope ($3), prevStart ($4), end ($5).
-					const singleScanComp =
-						grouped({ text }) && text.includes('"__c_curr"')
-					if (singleScanComp && text.includes('"g_day"')) {
-						const boundary = String(values[0])
-						const prevStart = String(values[3])
-						return [
-							{
-								g_day: localDate(new Date(boundary), TIMEZONE),
-								__c_curr: 1,
-								__c_prev: 0,
-								m_orders: 2,
-								p_orders: 0,
-								m_paidShare: 0.25,
-								p_paidShare: null,
-								m_revenue: 100,
-								p_revenue: null
-							},
-							{
-								g_day: localDate(new Date(prevStart), TIMEZONE),
-								__c_curr: 0,
-								__c_prev: 1,
-								m_orders: 0,
-								p_orders: 1,
-								m_paidShare: null,
-								p_paidShare: 0.25,
-								m_revenue: null,
-								p_revenue: 100
-							}
-						]
-					}
-					// A grouped statement binds the tenant, the scope, then the period's start.
-					const start = grouped({ text }) ? values[2] : undefined
-					const timed = typeof start === 'string'
-					const previous =
-						timed &&
-						statements.some((s) => grouped(s) && String(s.values[2]) > start)
-					const value = previous ? 1 : 2
-					const day = timed ? localDate(new Date(start), TIMEZONE) : null
-					const row = {
-						m_orders: value,
-						m_paidShare: 0.25,
-						m_revenue: 100,
-						// Read only from a statement that counts both periods at once.
-						p_orders: 1,
-						p_paidShare: 0.25,
-						p_revenue: 100
-					}
-					if (text.includes('"g_region"'))
-						return [{ ...row, g_region: 'north', g_region__label: 'North' }]
-					if (text.includes('"g_status"'))
-						return [
-							{ ...row, g_status: 'PAID' },
-							{ ...row, g_status: 'OPEN', m_orders: 1 }
-						]
-					if (text.includes('"g_day"')) return [{ ...row, g_day: day }]
-					if (text.includes('"g_month"'))
-						return [{ ...row, g_month: `${day?.slice(0, 8)}01` }]
-					return [row]
-				}
-			}
-		},
+		sources: { main: source },
 		tenant: () => 't1',
 		timezone: (ctx: Ctx) => ctx.timezone
 	})
@@ -156,7 +155,7 @@ async function run(
 
 describe('createMetricRegistry', () => {
 	test('runs every metric and marks the last chunk done', async () => {
-		const { registry } = registryWith()
+		const { registry, statements } = registryWith()
 		const chunks = await run(registry, {
 			metrics: registry.keys.map((key) => ({ key })),
 			...week,
@@ -177,6 +176,8 @@ describe('createMetricRegistry', () => {
 			false,
 			true
 		])
+		// The KPIs and the series share one scan; the leaderboard reads each period apart.
+		expect(statements).toHaveLength(4)
 	})
 
 	test('counts the local days the instants fall on, in the timezone of ctx', async () => {
@@ -203,15 +204,18 @@ describe('createMetricRegistry', () => {
 	})
 
 	test('groups a series by the bucket nearest the granularity', async () => {
-		const { registry, statements } = registryWith()
+		const { registry } = registryWith()
 		const [chunk] = await run(registry, {
 			metrics: [{ key: 'orders.trend' }],
 			...week,
 			granularity: 'quarter'
 		})
 
-		expect(statements[0]?.text).toContain('"g_month"')
-		expect(trendOf(chunk).current.granularity).toBe('month')
+		const { current } = trendOf(chunk)
+		expect(current.granularity).toBe('month')
+		expect(current.series[0]?.points).toEqual([
+			{ ts: new Date('2026-10-01'), bucket: '2026-10-01', value: 2 }
+		])
 	})
 
 	test('puts the previous period on the current buckets', async () => {
@@ -230,14 +234,14 @@ describe('createMetricRegistry', () => {
 	})
 
 	test('a snapshot counts all time and has no previous period', async () => {
-		const { registry, statements } = registryWith()
+		const { registry } = registryWith()
 		const [chunk] = await run(registry, {
 			metrics: [{ key: 'orders.byStatus' }],
 			...week,
 			compareToPrevious: true
 		})
 
-		expect(statements.map((s) => s.text).join()).not.toContain('"createdAt"')
+		// The order of 24 September counts too.
 		expect(chunk?.result).toEqual({
 			current: {
 				kind: 'distribution',
@@ -254,19 +258,18 @@ describe('createMetricRegistry', () => {
 	})
 
 	test('a metric over a time range counts all time without one', async () => {
-		const { registry, statements } = registryWith()
+		const { registry } = registryWith()
 		const [chunk] = await run(registry, { metrics: [{ key: 'orders.count' }] })
 
-		expect(statements.map((s) => s.text).join()).not.toContain('"createdAt"')
 		expect(chunk?.result?.current).toEqual({
 			kind: 'kpi',
-			value: 2,
+			value: 3,
 			label: 'Orders'
 		})
 	})
 
 	test('access, filters and shapes fail one metric, not the request', async () => {
-		const { registry, statements, failures } = registryWith()
+		const { registry, failures } = registryWith()
 		const chunks = await run(
 			registry,
 			{
@@ -295,12 +298,11 @@ describe('createMetricRegistry', () => {
 		expect(chunks[1]?.error).toStartWith('Invalid filters:')
 		expect(chunks.find((chunk) => chunk.requestKey === 'paid')?.result).toEqual(
 			{
-				current: { kind: 'kpi', value: 2, label: 'Orders' },
+				current: { kind: 'kpi', value: 1, label: 'Orders' },
 				supportsTimeRange: true,
 				period: { from: '2026-10-01', to: '2026-10-07', timezone: TIMEZONE }
 			}
 		)
-		expect(statements.some((s) => s.values.includes('PAID'))).toBe(true)
 		expect(chunks.find((chunk) => chunk.key === 'orders.topRegions')).toEqual({
 			key: 'orders.topRegions',
 			requestKey: 'orders.topRegions',
@@ -594,26 +596,28 @@ describe('periods, resolve metrics and errors', () => {
 			})
 	})
 
-	function setup(rows: Record<string, unknown>[] = [], groupedMs = 0) {
-		const statements: { text: string; values: readonly unknown[] }[] = []
+	function setup(seed: Partial<Order>[] = [], statementMs = 0) {
 		const signals: AbortSignal[] = []
 		const failures: [unknown, string, string][] = []
+		const { source, statements } = seededSource(
+			{
+				// The region `orders.mine` filters by has a label to find.
+				orders: [
+					...seed,
+					order('2026-01-01T10:00:00Z', { regionId: 'u1' as RegionId })
+				],
+				regions: [{ id: 'u1', tenantId: 't1', name: 'u1' }]
+			},
+			{
+				onExecute: async (_, signal) => {
+					if (signal) signals.push(signal)
+					if (statementMs) await Bun.sleep(statementMs)
+				}
+			}
+		)
 		const analytics = createAnalytics({
 			datasets: [orders],
-			sources: {
-				main: {
-					dialect: postgresDialect(),
-					execute: async ({ text, values }, options) => {
-						statements.push({ text, values })
-						if (text.includes('"label"')) return [{ key: 'u1', label: 'u1' }]
-						if (!text.includes('"g_')) return [{ m_orders: 4 }]
-						// Grouped statements are the ones still running when a consumer stops.
-						if (options?.signal) signals.push(options.signal)
-						if (groupedMs) await Bun.sleep(groupedMs)
-						return rows
-					}
-				}
-			},
+			sources: { main: source },
 			tenant: (ctx: Viewer) => ctx.tenantId,
 			timezone: () => 'Europe/Copenhagen',
 			now: () => NOW
@@ -734,11 +738,9 @@ describe('periods, resolve metrics and errors', () => {
 	})
 
 	test('a time series cut at its limit fails instead of drawing zeros', async () => {
-		const { registry } = setup([
-			{ g_day: '2026-11-08', m_orders: 1 },
-			{ g_day: '2026-11-09', m_orders: 1 },
-			{ g_day: '2026-11-10', m_orders: 1 }
-		])
+		const { registry } = setup(
+			['08', '09', '10'].map((day) => order(`2026-11-${day}T08:00:00Z`))
+		)
 
 		await expect(
 			registry.one('orders.daily', { period: { last: { days: 3 } } }, viewer)
@@ -766,10 +768,10 @@ describe('periods, resolve metrics and errors', () => {
 	test('a consumer that stops reading aborts the statements', async () => {
 		const { registry, signals } = setup([], 20)
 		for await (const chunk of registry.run(
-			{ metrics: [{ key: 'orders.mine' }, { key: 'orders.daily' }] },
+			{ metrics: [{ key: 'seats.used' }, { key: 'orders.daily' }] },
 			viewer
 		)) {
-			expect(chunk.key).toBe('orders.mine')
+			expect(chunk.key).toBe('seats.used')
 			break
 		}
 
@@ -792,61 +794,21 @@ describe('periods, resolve metrics and errors', () => {
 
 describe('previous-period alignment', () => {
 	test('weeks pair from the end, and a series only in the previous period gets current buckets', async () => {
+		// The previous period (2026-09-16 to 2026-09-30) spans three ISO weeks.
+		const open = { status: 'OPEN' } as const
+		const { source } = seededSource({
+			orders: [
+				order('2026-09-17T10:00:00Z', open),
+				...['22', '23'].map((day) => order(`2026-09-${day}T10:00:00Z`, open)),
+				...['28', '29', '30'].map((day) =>
+					order(`2026-09-${day}T10:00:00Z`, open)
+				),
+				...[1, 2, 3, 4, 5].map((hour) => order(`2026-10-06T0${hour}:00:00Z`))
+			]
+		})
 		const analytics = createAnalytics({
 			datasets: [orders],
-			sources: {
-				main: {
-					dialect: postgresDialect(),
-					execute: async ({ text, values }) => {
-						if (!text.includes('"g_week"')) return [{ m_orders: 1 }]
-						// Single-scan grouped comparison returns both periods in one scan (`__c_curr` / `__c_prev`).
-						if (text.includes('"__c_curr"')) {
-							return [
-								{
-									g_week: '2026-09-14',
-									g_status: 'OPEN',
-									__c_curr: 0,
-									__c_prev: 1,
-									m_orders: 0,
-									p_orders: 1
-								},
-								{
-									g_week: '2026-09-21',
-									g_status: 'OPEN',
-									__c_curr: 0,
-									__c_prev: 1,
-									m_orders: 0,
-									p_orders: 2
-								},
-								{
-									g_week: '2026-09-28',
-									g_status: 'OPEN',
-									__c_curr: 0,
-									__c_prev: 1,
-									m_orders: 0,
-									p_orders: 3
-								},
-								{
-									g_week: '2026-10-05',
-									g_status: 'PAID',
-									__c_curr: 1,
-									__c_prev: 0,
-									m_orders: 5,
-									p_orders: 0
-								}
-							]
-						}
-						// The previous period (2026-09-16 to 2026-09-30) spans three ISO weeks.
-						return values.includes('2026-09-15T22:00:00.000Z')
-							? [
-									{ g_week: '2026-09-14', g_status: 'OPEN', m_orders: 1 },
-									{ g_week: '2026-09-21', g_status: 'OPEN', m_orders: 2 },
-									{ g_week: '2026-09-28', g_status: 'OPEN', m_orders: 3 }
-								]
-							: [{ g_week: '2026-10-05', g_status: 'PAID', m_orders: 5 }]
-					}
-				}
-			},
+			sources: { main: source },
 			tenant: () => 't1',
 			timezone: () => 'Europe/Copenhagen'
 		})
@@ -960,21 +922,20 @@ describe('what the registry decides for a metric query', () => {
 		shape: (result) => ({ kind: 'kpi', value: result.totals.orders })
 	})
 
+	/** 4 orders in the last 7 days and 3 in the 7 before. */
 	function setup() {
-		const statements: string[] = []
+		const { source, statements } = seededSource({
+			orders: [
+				...[3, 4, 5, 6].map((day) => order(`2026-10-0${day}T10:00:00Z`)),
+				...[28, 29, 30].map((day) => order(`2026-09-${day}T10:00:00Z`))
+			]
+		})
 		const registry = createMetricRegistry({
 			analytics: createAnalytics({
 				datasets: [orders],
-				sources: {
-					main: {
-						dialect: postgresDialect(),
-						execute: async ({ text }) => {
-							statements.push(text)
-							return text.includes('"g_') ? [] : [{ m_orders: 4, p_orders: 3 }]
-						}
-					}
-				},
+				sources: { main: source },
 				tenant: (ctx: Viewer) => ctx.tenantId,
+				now: () => new Date('2026-10-07T10:00:00Z'),
 				maxLimit: 500
 			}),
 			metrics: [series, split, total] as const
@@ -998,8 +959,8 @@ describe('what the registry decides for a metric query', () => {
 		// `status` is a bounded closed dimension with additive `orders`, so comparison rows and
 		// totals collapse into one single-scan statement instead of three.
 		expect(statements).toHaveLength(2)
-		expect(result.current.total).toBe(0)
-		expect(result.previous?.total).toBe(0)
+		expect(result.current.total).toBe(4)
+		expect(result.previous?.total).toBe(3)
 	})
 
 	test('a series asks for every row the instance allows; other kinds keep the default', async () => {
@@ -1008,8 +969,8 @@ describe('what the registry decides for a metric query', () => {
 		await registry.one('orders.series', {}, viewer)
 		await registry.one('orders.split', {}, viewer)
 
-		expect(statements[0]).toContain('LIMIT 501')
-		expect(statements[1]).toContain('LIMIT 21')
+		expect(statements[0]?.text).toContain('LIMIT 501')
+		expect(statements[1]?.text).toContain('LIMIT 21')
 	})
 
 	test('a number compared with the previous period is one statement', async () => {
@@ -1026,7 +987,7 @@ describe('what the registry decides for a metric query', () => {
 		const { registry, statements } = setup()
 
 		await registry.one('orders.split', { filters: { status: 'PAID' } }, viewer)
-		expect(statements[0]).toContain('"orders"."status" IN')
+		expect(statements[0]?.values).toContain('PAID')
 
 		const typeOnly = () => {
 			// @ts-expect-error not a status the metric filters by
@@ -1063,18 +1024,15 @@ test('the metric contract kit runs every metric of a registry', async () => {
 
 describe('resolve cache, includeExecution, compare previousYear and timeoutMs', () => {
 	const makeAnalytics = (
-		onStatement?: (text: string) => void
+		statements?: CompiledStatement[]
 	): OrdersAnalytics<Ctx> =>
 		createAnalytics({
 			datasets: [orders],
 			sources: {
-				main: {
-					dialect: postgresDialect(),
-					execute: async ({ text }) => {
-						onStatement?.(text)
-						return [{ m_orders: 7 }]
-					}
-				}
+				main: seededSource(
+					{ orders: [] },
+					{ onExecute: (statement) => statements?.push(statement) }
+				).source
 			},
 			tenant: () => 't1',
 			timezone: (c: Ctx) => c.timezone,
@@ -1167,15 +1125,61 @@ describe('resolve cache, includeExecution, compare previousYear and timeoutMs', 
 		expect(bypassed[0]?.result?.current.value).toBe(30)
 	})
 
+	test('the resolve reads of a run go to getMany in one call, next to dataset metrics', async () => {
+		const analytics = makeAnalytics()
+		const defineMetric = metricDefiner<typeof analytics>()
+		const store = new Map<string, unknown>()
+		const reads: (readonly string[])[] = []
+		const registry = createMetricRegistry({
+			analytics,
+			metrics: [
+				defineMetric({
+					key: 'custom.kpi',
+					kind: 'kpi',
+					description: 'Custom KPI',
+					resolve: () => ({ kind: 'kpi', value: 1 })
+				}),
+				defineMetric({
+					key: 'orders.total',
+					kind: 'kpi',
+					description: 'Orders',
+					query: () => ({ dataset: 'orders', measures: ['orders'] }),
+					shape: (result) => presentKpi(result, 'orders')
+				})
+			] as const,
+			cache: {
+				get: () => {
+					throw new Error('getMany reads every key')
+				},
+				getMany: (keys) => {
+					reads.push(keys)
+					return keys.map((key) => store.get(key))
+				},
+				set: (key, output) => store.set(key, output)
+			}
+		})
+		const request = {
+			metrics: [{ key: 'custom.kpi' }, { key: 'orders.total' }],
+			period: { from: '2026-10-01', to: '2026-10-07' },
+			compareToPrevious: true
+		} as const
+
+		const { results } = await registry.collect(request, owner)
+		expect(results['custom.kpi']?.previous).toEqual({ kind: 'kpi', value: 1 })
+		expect(results['orders.total']?.current.value).toBe(0)
+		expect(reads.map((keys) => keys.length)).toEqual([2])
+
+		await registry.collect(request, owner)
+		expect(reads.map((keys) => keys.length)).toEqual([2, 2])
+		expect(store.size).toBe(2)
+	})
+
 	test('includeExecution reports dataset cache hit/miss and stays absent when omitted', async () => {
 		const store = new Map<string, unknown>()
 		const analytics = createAnalytics({
 			datasets: [orders],
 			sources: {
-				main: {
-					dialect: postgresDialect(),
-					execute: async () => [{ m_orders: 7 }]
-				}
+				main: seededSource({ orders: [] }).source
 			},
 			tenant: () => 't1',
 			timezone: (c: Ctx) => c.timezone,
@@ -1240,8 +1244,8 @@ describe('resolve cache, includeExecution, compare previousYear and timeoutMs', 
 
 	test('compare previousYear shifts period by one year for both dataset and resolve metrics, and timeoutMs aborts slow runs', async () => {
 		const seenPeriods: (string | null)[] = []
-		const statements: string[] = []
-		const analytics = makeAnalytics((text) => statements.push(text))
+		const statements: CompiledStatement[] = []
+		const analytics = makeAnalytics(statements)
 		const defineMetric = metricDefiner<typeof analytics>()
 		const count = defineMetric({
 			key: 'orders.count',
