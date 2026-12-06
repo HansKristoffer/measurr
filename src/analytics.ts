@@ -1685,6 +1685,72 @@ export function createAnalytics<
 		return tenant
 	}
 
+	/** The caller's tenant scope, if it may query `dataset` at all. */
+	const tenantFor = (dataset: AnyDataset, ctx: Ctx): Tenant => {
+		const tenant = scopeOf(ctx)
+		// Never drop a narrower scope: rows without a tenant are only for every-tenant callers.
+		if (!dataset.tenantColumn && tenant !== allTenants) {
+			throw new AnalyticsError(
+				'forbidden',
+				`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
+			)
+		}
+		return tenant
+	}
+
+	/**
+	 * Refuses `ctx` the dataset unless `authorize` allows it, then any of the marked fields
+	 * `fieldsOf` picks (only those a call names: the hook may be a database lookup). `fieldsOf`
+	 * runs once the dataset is allowed, so its validation never tells a caller about a dataset
+	 * they may not query. In a batch, each hook answers once per context.
+	 */
+	const authorizeUse = async (
+		dataset: AnyDataset,
+		ctx: Ctx,
+		fieldsOf: (restricted: readonly RestrictedField[]) => RestrictedField[],
+		batch?: BatchPlanner
+	) => {
+		const authorize = options.authorize
+		if (authorize) {
+			const ok = batch
+				? await batch.memo(ctx, `auth:${dataset.key}`, async () =>
+						Boolean(await authorize(dataset, ctx))
+					)
+				: await authorize(dataset, ctx)
+			if (!ok) {
+				throw new AnalyticsError(
+					'forbidden',
+					`Not allowed to query ${dataset.key}`
+				)
+			}
+		}
+
+		const marked = fieldsOf(restrictedOf.get(dataset.key) ?? [])
+		if (marked.length === 0) return
+		const refused = batch
+			? (
+					await Promise.all(
+						marked.map(async (field) => {
+							const denied = await batch.memo(
+								ctx,
+								`field:${dataset.key}:${field.kind}:${field.key}`,
+								async () =>
+									(await deniedFields(dataset, ctx, [field])).length > 0
+							)
+							return denied ? field : null
+						})
+					)
+				).filter((field): field is RestrictedField => field !== null)
+			: await deniedFields(dataset, ctx, marked)
+		if (refused.length > 0) {
+			const names = refused.map((field) => `${field.kind} ${field.key}`)
+			throw new AnalyticsError(
+				'forbidden',
+				`Not allowed to use ${names.join(', ')} of ${dataset.key}`
+			)
+		}
+	}
+
 	const resolveIn = (
 		input: PeriodInput,
 		timezone: string,
@@ -1844,68 +1910,23 @@ export function createAnalytics<
 
 		const parsedQuery = parsed.data as ParsedQuery
 		const dataset = datasetOf(parsedQuery.dataset)
-		if (options.authorize) {
-			const authorize = options.authorize
-			const ok = batch
-				? await batch.memo(ctx, `auth:${dataset.key}`, async () =>
-						Boolean(await authorize(dataset, ctx))
-					)
-				: await authorize(dataset, ctx)
-			if (!ok) {
-				throw new AnalyticsError(
-					'forbidden',
-					`Not allowed to query ${dataset.key}`
-				)
-			}
-		}
-
-		const restricted = restrictedOf.get(dataset.key)
-		if (restricted && restricted.length > 0) {
-			// Sorting names only asked measures and grouped dimensions, so these cover it.
-			const dimensionsUsed = [
-				...(parsedQuery.groupBy ?? []),
-				...(parsedQuery.filters ?? []).map((filter) => filter.dimension)
-			]
-			// Only the marked fields the query names: the hook may be a database lookup.
-			const marked = restricted.filter((field) =>
-				field.kind === 'measure'
-					? parsedQuery.measures.includes(field.key)
-					: field.kind === 'dimension'
-						? dimensionsUsed.includes(field.key)
-						: false
-			)
-			const refused = batch
-				? (
-						await Promise.all(
-							marked.map(async (field) => {
-								const denied = await batch.memo(
-									ctx,
-									`field:${dataset.key}:${field.kind}:${field.key}`,
-									async () =>
-										(await deniedFields(dataset, ctx, [field])).length > 0
-								)
-								return denied ? field : null
-							})
-						)
-					).filter((field): field is RestrictedField => field !== null)
-				: await deniedFields(dataset, ctx, marked)
-			if (refused.length > 0) {
-				const names = refused.map((field) => `${field.kind} ${field.key}`)
-				throw new AnalyticsError(
-					'forbidden',
-					`Not allowed to use ${names.join(', ')} of ${dataset.key}`
-				)
-			}
-		}
-
-		const tenant = scopeOf(ctx)
-		// Never drop a narrower scope: rows without a tenant are only for every-tenant callers.
-		if (!dataset.tenantColumn && tenant !== allTenants) {
-			throw new AnalyticsError(
-				'forbidden',
-				`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
-			)
-		}
+		// Sorting names only asked measures and grouped dimensions, so these cover it.
+		const dimensionsUsed = [
+			...(parsedQuery.groupBy ?? []),
+			...(parsedQuery.filters ?? []).map((filter) => filter.dimension)
+		]
+		await authorizeUse(
+			dataset,
+			ctx,
+			(restricted) =>
+				restricted.filter((field) =>
+					field.kind === 'measure'
+						? parsedQuery.measures.includes(field.key)
+						: field.kind === 'dimension' && dimensionsUsed.includes(field.key)
+				),
+			batch
+		)
+		const tenant = tenantFor(dataset, ctx)
 
 		const [timezone, { where, cacheKey: rowScopeKey }, currencyScope] =
 			await Promise.all([
@@ -2893,47 +2914,29 @@ export function createAnalytics<
 				)
 			}
 			const dataset = datasetOf(datasetKey)
-			if (options.authorize && !(await options.authorize(dataset, ctx))) {
-				throw new AnalyticsError(
-					'forbidden',
-					`Not allowed to query ${dataset.key}`
-				)
-			}
-			const dimension: AnyDimension | undefined =
-				dataset.dimensions[dimensionKey]
-			if (!dimension) {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dataset ${dataset.key} has no dimension ${dimensionKey}${didYouMeanSuffix(dimensionKey, Object.keys(dataset.dimensions))}`,
-					[]
-				)
-			}
-			if (dimension.category !== 'closed' && dimension.category !== 'open') {
-				throw new AnalyticsError(
-					'invalid_query',
-					`Dimension ${dimensionKey} of ${dataset.key} is not a discrete dimension and cannot list values`,
-					[]
-				)
-			}
-			const restricted = (restrictedOf.get(dataset.key) ?? []).filter(
-				(field) => field.kind === 'dimension' && field.key === dimensionKey
-			)
-			if (restricted.length > 0) {
-				const refused = await deniedFields(dataset, ctx, restricted)
-				if (refused.length > 0) {
+			await authorizeUse(dataset, ctx, (restricted) => {
+				const dimension: AnyDimension | undefined =
+					dataset.dimensions[dimensionKey]
+				if (!dimension) {
 					throw new AnalyticsError(
-						'forbidden',
-						`Not allowed to use dimension ${dimensionKey} of ${dataset.key}`
+						'invalid_query',
+						`Dataset ${dataset.key} has no dimension ${dimensionKey}${didYouMeanSuffix(dimensionKey, Object.keys(dataset.dimensions))}`,
+						[]
 					)
 				}
-			}
-			const tenant = scopeOf(ctx)
-			if (!dataset.tenantColumn && tenant !== allTenants) {
-				throw new AnalyticsError(
-					'forbidden',
-					`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
+				if (dimension.category !== 'closed' && dimension.category !== 'open') {
+					throw new AnalyticsError(
+						'invalid_query',
+						`Dimension ${dimensionKey} of ${dataset.key} is not a discrete dimension and cannot list values`,
+						[]
+					)
+				}
+				return restricted.filter(
+					(field) => field.kind === 'dimension' && field.key === dimensionKey
 				)
-			}
+			})
+			const tenant = tenantFor(dataset, ctx)
+			const dimension = dataset.dimensions[dimensionKey] as AnyDimension
 
 			if (dimension.category === 'closed') {
 				const search = listOptions.search?.toLowerCase() ?? ''
@@ -3167,14 +3170,6 @@ export function createAnalytics<
 			)
 		}
 
-		// Authorize dataset, tenant, dimensions, measure, requested columns, and sort columns.
-		if (options.authorize && !(await options.authorize(dataset, ctx))) {
-			throw new AnalyticsError(
-				'forbidden',
-				`Not allowed to query ${dataset.key}`
-			)
-		}
-		const restricted = restrictedOf.get(dataset.key) ?? []
 		const usedDimensions = new Set<string>([
 			...cellDims,
 			...(parsedQuery.filters ?? []).map((f) => f.dimension)
@@ -3183,62 +3178,38 @@ export function createAnalytics<
 			...(explicitColumns ? columns : []),
 			...sort.map((s) => s.by)
 		])
-		if (restricted.length > 0) {
-			const marked = restricted.filter((field) => {
+		await authorizeUse(dataset, ctx, (restricted) =>
+			restricted.filter((field) => {
 				if (field.kind === 'measure') return measureKey === field.key
 				if (field.kind === 'dimension') return usedDimensions.has(field.key)
 				return checkedRowCols.has(field.key)
 			})
-			const refused = await deniedFields(dataset, ctx, marked)
-			if (refused.length > 0) {
-				const names = refused.map((field) => `${field.kind} ${field.key}`)
+		)
+		/** Those of the row columns `keys` that `ctx` may read. */
+		const readable = async (keys: readonly string[]) => {
+			const marked = (restrictedOf.get(dataset.key) ?? []).filter(
+				(field) => field.kind === 'rowColumn' && keys.includes(field.key)
+			)
+			const denied = new Set(
+				(await deniedFields(dataset, ctx, marked)).map((field) => field.key)
+			)
+			return keys.filter((key) => !denied.has(key))
+		}
+		// Omitted columns are the ones the caller may read; asked ones were refused above.
+		if (!explicitColumns) {
+			columns = await readable(columns)
+			if (columns.length === 0) {
 				throw new AnalyticsError(
 					'forbidden',
-					`Not allowed to use ${names.join(', ')} of ${dataset.key}`
+					`Not allowed to read any row columns of ${dataset.key}`
 				)
 			}
-			// When columns were omitted, drop restricted row columns the caller cannot read.
-			if (!explicitColumns) {
-				const restrictedDefaultCols = restricted.filter(
-					(field) => field.kind === 'rowColumn' && columns.includes(field.key)
-				)
-				if (restrictedDefaultCols.length > 0) {
-					const deniedDefault = new Set(
-						(await deniedFields(dataset, ctx, restrictedDefaultCols)).map(
-							(f) => f.key
-						)
-					)
-					columns = columns.filter((k) => !deniedDefault.has(k))
-					if (columns.length === 0) {
-						throw new AnalyticsError(
-							'forbidden',
-							`Not allowed to read any row columns of ${dataset.key}`
-						)
-					}
-				}
-			}
 		}
+		// Search only reads columns the caller may read.
+		const searchableColumns =
+			search !== undefined && search !== '' ? await readable(allSearchable) : []
 
-		// Filter searchable columns to only those `ctx` is authorized to read.
-		let searchableColumns: string[] = []
-		if (search !== undefined && search !== '') {
-			const restrictedSearch = restricted.filter(
-				(field) =>
-					field.kind === 'rowColumn' && allSearchable.includes(field.key)
-			)
-			const deniedSearch = new Set(
-				(await deniedFields(dataset, ctx, restrictedSearch)).map((f) => f.key)
-			)
-			searchableColumns = allSearchable.filter((k) => !deniedSearch.has(k))
-		}
-
-		const tenant = scopeOf(ctx)
-		if (!dataset.tenantColumn && tenant !== allTenants) {
-			throw new AnalyticsError(
-				'forbidden',
-				`${dataset.key} has no tenant column; only a caller allowed to see every tenant may query it`
-			)
-		}
+		const tenant = tenantFor(dataset, ctx)
 
 		const hasMoneyColumn = columns.some(
 			(k) => rowsConfig.columns[k]?.moneyUnit !== undefined
