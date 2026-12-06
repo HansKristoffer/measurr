@@ -87,6 +87,7 @@ import {
 	type FilterableKey,
 	type GroupableKey,
 	type GroupingSetResult,
+	type IsUnion,
 	type QueryCaps,
 	type QueryResult,
 	type QueryRules,
@@ -503,12 +504,6 @@ type HasConcreteKey<K> = [K] extends [never]
 	: string extends K
 		? false
 		: true
-
-type IsUnion<T, Whole = T> = T extends unknown
-	? [Whole] extends [T]
-		? false
-		: true
-	: never
 
 type DuplicateKey<
 	Items extends readonly { readonly key: string }[],

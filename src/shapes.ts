@@ -6,17 +6,11 @@
 import type { MoneyUnit } from './dataset.js'
 import type { TimeBucketUnit } from './expr.js'
 import { type TimeBucketKey, bucketStarts } from './period.js'
-import type { ResultFields } from './query.js'
+import type { IsUnion, ResultFields } from './query.js'
 
 type DimensionValue = { key: string | number | null; label: string }
 type Measures = Record<string, number | null>
 type Key = string | number | null
-
-type IsUnion<T, Whole = T> = T extends unknown
-	? [Whole] extends [T]
-		? false
-		: true
-	: never
 
 type LoosePeriod =
 	| { from: string; to: string; timezone: string }

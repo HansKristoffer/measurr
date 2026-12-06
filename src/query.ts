@@ -193,7 +193,7 @@ export type DatasetTimeKey<D> =
 
 type Simplify<T> = { [K in keyof T]: T[K] } & {}
 
-type IsUnion<T, Whole = T> = T extends unknown
+export type IsUnion<T, Whole = T> = T extends unknown
 	? [Whole] extends [T]
 		? false
 		: true

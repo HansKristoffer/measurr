@@ -35,6 +35,7 @@ import {
 	type ComparisonMode,
 	type DatasetQuery,
 	type DefaultQueryCaps,
+	type IsUnion,
 	type QueryCaps,
 	type QueryRules,
 	type ResultOf,
@@ -442,12 +443,6 @@ export type RunOptions = {
 	/** Attach `{ durationMs, cached? }` onto every yielded `MetricChunk`. */
 	includeExecution?: boolean | undefined
 }
-
-type IsUnion<T, Whole = T> = T extends unknown
-	? [Whole] extends [T]
-		? false
-		: true
-	: never
 
 type HasDefinite<R, K extends string> = K extends keyof R
 	? undefined extends R[K]
