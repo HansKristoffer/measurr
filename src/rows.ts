@@ -26,11 +26,8 @@ import {
 	type CompareOp,
 	type DurationUnit,
 	type ExprNode,
-	type ParamValue,
 	type SqlTypeOf,
 	type TableRef,
-	type TimeBucketUnit,
-	type TimePartName,
 	forEachChild,
 	someNode,
 	walk
@@ -2402,268 +2399,287 @@ type Context = {
 
 type Load = (request: RawTableRequest) => Promise<readonly Row[]>
 
-/**
- * Pre-compiled expression node with resolved integer table slots, materialized `minutesAgo`
- * timestamps and fast-path `Set`s for homogeneous static `IN` lists.
- */
-type EvalNode =
-	| { readonly kind: 'column'; readonly slot: number; readonly column: string }
-	| { readonly kind: 'param'; readonly value: ParamValue }
-	| {
-			readonly kind: 'compare'
-			readonly op: CompareOp
-			readonly left: EvalNode
-			readonly right: EvalNode
-	  }
-	| {
-			readonly kind: 'logical'
-			readonly op: 'and' | 'or'
-			readonly items: readonly EvalNode[]
-	  }
-	| { readonly kind: 'not'; readonly item: EvalNode }
-	| {
-			readonly kind: 'isNull'
-			readonly item: EvalNode
-			readonly negated: boolean
-	  }
-	| {
-			readonly kind: 'in'
-			readonly item: EvalNode
-			readonly values: readonly EvalNode[]
-			readonly negated: boolean
-			readonly stringSet: ReadonlySet<string> | null
-			readonly numberSet: ReadonlySet<number> | null
-	  }
-	| {
-			readonly kind: 'case'
-			readonly branches: readonly {
-				readonly when: EvalNode
-				readonly result: EvalNode
-			}[]
-			readonly otherwise: EvalNode | null
-	  }
-	| {
-			readonly kind: 'exists'
-			readonly node: ExprNode
-			readonly tableName: string
-			readonly negated: boolean
-	  }
-	| { readonly kind: 'coalesce'; readonly items: readonly EvalNode[] }
-	| {
-			readonly kind: 'arithmetic'
-			readonly op: '+' | '-' | '*' | '/'
-			readonly left: EvalNode
-			readonly right: EvalNode
-	  }
-	| { readonly kind: 'lower'; readonly item: EvalNode }
-	| { readonly kind: 'toText'; readonly item: EvalNode }
-	| {
-			readonly kind: 'aggregate'
-			readonly fn: AggregateFn
-			readonly arg: EvalNode | null
-			readonly where: EvalNode | null
-			readonly percentile: number | undefined
-	  }
-	| {
-			readonly kind: 'duration'
-			readonly end: EvalNode
-			readonly start: EvalNode
-			readonly divisorMs: number
-	  }
-	| {
-			readonly kind: 'like'
-			readonly item: EvalNode
-			readonly regex: RegExp
-	  }
-	| {
-			readonly kind: 'jsonField'
-			readonly item: EvalNode
-			readonly path: readonly string[]
-			readonly type: 'string' | 'number' | 'boolean'
-	  }
-	| {
-			readonly kind: 'arrayOp'
-			readonly op: 'contains' | 'overlaps'
-			readonly item: EvalNode
-			readonly values: readonly EvalNode[]
-	  }
-	| {
-			readonly kind: 'timeBucket'
-			readonly unit: TimeBucketUnit
-			readonly item: EvalNode
-			readonly timezone: string
-	  }
-	| {
-			readonly kind: 'timePart'
-			readonly part: TimePartName
-			readonly item: EvalNode
-			readonly timezone: string
-	  }
+/** A compiled expression: its value for one row, with SQL's rules for null. */
+type Eval = (scope: Scope) => unknown
+/** A compiled select item: its value for one group of rows. */
+type GroupEval = (group: readonly Scope[]) => unknown
 
+const COMPARE_TEST: Record<CompareOp, (order: number) => boolean> = {
+	'=': (order) => order === 0,
+	'<>': (order) => order !== 0,
+	'>': (order) => order > 0,
+	'>=': (order) => order >= 0,
+	'<': (order) => order < 0,
+	'<=': (order) => order <= 0
+}
+
+/**
+ * Compiles `node` once per statement: tables become integer slots, `minutesAgo` an instant,
+ * a LIKE pattern a regex and a static list of only strings or only numbers a `Set`.
+ */
 function compileExpr(
 	node: ExprNode,
 	slots: ReadonlyMap<TableRef, number>,
-	nowMs: number
-): EvalNode {
+	context: Context
+): Eval {
+	const sub = (child: ExprNode) => compileExpr(child, slots, context)
 	switch (node.kind) {
-		case 'column':
-			return {
-				kind: 'column',
-				slot: slots.get(node.table) ?? -1,
-				column: node.column
-			}
-		case 'param':
-			return node
-		case 'minutesAgo':
-			return {
-				kind: 'param',
-				value: new Date(nowMs - node.minutes * 60_000)
-			}
-		case 'compare':
-			return {
-				kind: 'compare',
-				op: node.op,
-				left: compileExpr(node.left, slots, nowMs),
-				right: compileExpr(node.right, slots, nowMs)
-			}
-		case 'logical':
-			return {
-				kind: 'logical',
-				op: node.op,
-				items: node.items.map((item) => compileExpr(item, slots, nowMs))
-			}
-		case 'not':
-			return { kind: 'not', item: compileExpr(node.item, slots, nowMs) }
-		case 'isNull':
-			return {
-				kind: 'isNull',
-				item: compileExpr(node.item, slots, nowMs),
-				negated: node.negated
-			}
-		case 'in': {
-			const values = node.values.map((v) => compileExpr(v, slots, nowMs))
-			let stringSet: Set<string> | null = null
-			let numberSet: Set<number> | null = null
-			if (values.length > 0) {
-				let allStrings = true
-				let allNumbers = true
-				for (let i = 0; i < values.length; i++) {
-					const v = values[i]
-					if (v?.kind !== 'param') {
-						allStrings = false
-						allNumbers = false
-						break
-					}
-					if (typeof v.value !== 'string') allStrings = false
-					if (typeof v.value !== 'number' || Number.isNaN(v.value))
-						allNumbers = false
-				}
-				if (allStrings) {
-					stringSet = new Set()
-					for (const v of values) {
-						if (v.kind === 'param' && typeof v.value === 'string')
-							stringSet.add(v.value)
-					}
-				} else if (allNumbers) {
-					numberSet = new Set()
-					for (const v of values) {
-						if (v.kind === 'param' && typeof v.value === 'number')
-							numberSet.add(v.value)
-					}
-				}
-			}
-			return {
-				kind: 'in',
-				item: compileExpr(node.item, slots, nowMs),
-				values,
-				negated: node.negated,
-				stringSet,
-				numberSet
+		case 'column': {
+			const slot = slots.get(node.table) ?? -1
+			const column = node.column
+			return (scope) => scope[slot]?.[column] ?? null
+		}
+		case 'param': {
+			const value = node.value
+			return () => value
+		}
+		case 'minutesAgo': {
+			const value = new Date(context.nowMs - node.minutes * 60_000)
+			return () => value
+		}
+		case 'compare': {
+			const [left, right, test] = [
+				sub(node.left),
+				sub(node.right),
+				COMPARE_TEST[node.op]
+			]
+			return (scope) => {
+				const order = compare(left(scope), right(scope))
+				return order === null ? null : test(order)
 			}
 		}
-		case 'case':
-			return {
-				kind: 'case',
-				branches: node.branches.map((branch) => ({
-					when: compileExpr(branch.when, slots, nowMs),
-					result: compileExpr(branch.result, slots, nowMs)
-				})),
-				otherwise: node.otherwise
-					? compileExpr(node.otherwise, slots, nowMs)
+		case 'logical': {
+			const items = node.items.map(sub)
+			// AND is false as soon as one item is; OR is true as soon as one is; else null wins.
+			const decided = node.op === 'or'
+			return (scope) => {
+				let unknown = false
+				for (const item of items) {
+					const result = toBoolean(item(scope))
+					if (result === decided) return decided
+					if (result === null) unknown = true
+				}
+				return unknown ? null : !decided
+			}
+		}
+		case 'not': {
+			const item = sub(node.item)
+			return (scope) => {
+				const result = toBoolean(item(scope))
+				return result === null ? null : !result
+			}
+		}
+		case 'isNull': {
+			const [item, negated] = [sub(node.item), node.negated]
+			return (scope) => (item(scope) === null) !== negated
+		}
+		case 'in': {
+			const [item, values, negated] = [
+				sub(node.item),
+				node.values.map(sub),
+				node.negated
+			]
+			const statics = node.values.map((v) =>
+				v.kind === 'param' ? v.value : undefined
+			)
+			const stringSet =
+				statics.length > 0 && statics.every((v) => typeof v === 'string')
+					? new Set(statics)
+					: null
+			const numberSet =
+				statics.length > 0 &&
+				statics.every((v) => typeof v === 'number' && !Number.isNaN(v))
+					? new Set(statics)
+					: null
+			return (scope) => {
+				const value = item(scope)
+				if (value === null) return null
+				if (stringSet && typeof value === 'string')
+					return stringSet.has(value) !== negated
+				if (numberSet && typeof value === 'number' && !Number.isNaN(value)) {
+					return numberSet.has(value) !== negated
+				}
+				let unknown = false
+				for (const v of values) {
+					const order = compare(value, v(scope))
+					if (order === 0) return !negated
+					if (order === null) unknown = true
+				}
+				return unknown ? null : negated
+			}
+		}
+		case 'case': {
+			const branches = node.branches.map(
+				(branch) => [sub(branch.when), sub(branch.result)] as const
+			)
+			const otherwise = node.otherwise ? sub(node.otherwise) : () => null
+			return (scope) => {
+				for (const [when, result] of branches) {
+					if (isTrue(when(scope))) return result(scope)
+				}
+				return otherwise(scope)
+			}
+		}
+		case 'exists': {
+			const negated = node.negated
+			return (scope) => {
+				const answer = context.exists.get(node)
+				if (!answer)
+					throw new Error(`exists(${node.table.name}) was not loaded`)
+				return answer(scope) !== negated
+			}
+		}
+		case 'coalesce': {
+			const items = node.items.map(sub)
+			return (scope) => {
+				for (const item of items) {
+					const value = item(scope)
+					if (value !== null) return value
+				}
+				return null
+			}
+		}
+		case 'arithmetic': {
+			const [op, left, right] = [node.op, sub(node.left), sub(node.right)]
+			return (scope) => arithmetic(op, left(scope), right(scope))
+		}
+		case 'lower': {
+			const item = sub(node.item)
+			return (scope) => {
+				const text = item(scope)
+				return text === null ? null : String(text).toLowerCase()
+			}
+		}
+		case 'toText': {
+			const item = sub(node.item)
+			return (scope) => {
+				const value = item(scope)
+				if (value === null) return null
+				return value instanceof Date ? value.toISOString() : String(value)
+			}
+		}
+		case 'duration': {
+			const [end, start, divisorMs] = [
+				sub(node.end),
+				sub(node.start),
+				DURATION_DIVISOR_MS[node.unit]
+			]
+			return (scope) => {
+				const to = toInstant(end(scope))
+				if (!to) return null
+				const from = toInstant(start(scope))
+				return from ? (to.getTime() - from.getTime()) / divisorMs : null
+			}
+		}
+		case 'like': {
+			const [item, regex] = [
+				sub(node.item),
+				compileLikeRegex(node.pattern, node.caseInsensitive)
+			]
+			return (scope) => {
+				const text = item(scope)
+				return text === null ? null : regex.test(String(text))
+			}
+		}
+		case 'jsonField': {
+			const [item, path, type] = [sub(node.item), node.path, node.type]
+			return (scope) => {
+				let cur = item(scope)
+				if (typeof cur === 'string') {
+					try {
+						cur = JSON.parse(cur)
+					} catch {
+						return null
+					}
+				}
+				for (const key of path) {
+					if (typeof cur !== 'object' || cur === null || Array.isArray(cur))
+						return null
+					cur = (cur as Record<string, unknown>)[key]
+				}
+				if (cur === null || cur === undefined) return null
+				if (type === 'number') return decodeNumber(cur)
+				if (type === 'boolean') {
+					if (typeof cur === 'boolean') return cur
+					return cur === 'true' ? true : cur === 'false' ? false : null
+				}
+				if (typeof cur === 'string') return cur
+				return typeof cur === 'number' || typeof cur === 'boolean'
+					? String(cur)
 					: null
 			}
-		case 'exists':
-			return {
-				kind: 'exists',
-				node,
-				tableName: node.table.name,
-				negated: node.negated
+		}
+		case 'arrayOp': {
+			const [item, values] = [sub(node.item), node.values.map(sub)]
+			return (scope) => {
+				const array = item(scope)
+				if (array === null || array === undefined) return null
+				if (!Array.isArray(array)) return false
+				for (const value of values) {
+					const wanted = value(scope)
+					if (wanted !== null && array.includes(wanted)) return true
+				}
+				return false
 			}
-		case 'coalesce':
-			return {
-				kind: 'coalesce',
-				items: node.items.map((item) => compileExpr(item, slots, nowMs))
-			}
-		case 'arithmetic':
-			return {
-				kind: 'arithmetic',
-				op: node.op,
-				left: compileExpr(node.left, slots, nowMs),
-				right: compileExpr(node.right, slots, nowMs)
-			}
-		case 'lower':
-			return { kind: 'lower', item: compileExpr(node.item, slots, nowMs) }
-		case 'toText':
-			return { kind: 'toText', item: compileExpr(node.item, slots, nowMs) }
+		}
 		case 'aggregate':
-			return {
-				kind: 'aggregate',
-				fn: node.fn,
-				arg: node.arg ? compileExpr(node.arg, slots, nowMs) : null,
-				where: node.where ? compileExpr(node.where, slots, nowMs) : null,
-				percentile: node.percentile
+			return () => {
+				throw new Error('An aggregate has no value for a single row')
 			}
-		case 'duration':
-			return {
-				kind: 'duration',
-				end: compileExpr(node.end, slots, nowMs),
-				start: compileExpr(node.start, slots, nowMs),
-				divisorMs: DURATION_DIVISOR_MS[node.unit]
+		case 'timeBucket': {
+			const [item, unit] = [sub(node.item), node.unit]
+			const tz = node.dateOnly ? 'UTC' : node.timezone
+			return (scope) => {
+				const instant = toInstant(item(scope))
+				if (!instant) return null
+				return floorBucketKey(
+					unit === 'hour' ? localHourKey(instant, tz) : localDate(instant, tz),
+					unit
+				)
 			}
-		case 'like':
-			return {
-				kind: 'like',
-				item: compileExpr(node.item, slots, nowMs),
-				regex: compileLikeRegex(node.pattern, node.caseInsensitive)
+		}
+		case 'timePart': {
+			const [item, part] = [sub(node.item), node.part]
+			const tz = node.dateOnly ? 'UTC' : node.timezone
+			return (scope) => {
+				const instant = toInstant(item(scope))
+				if (!instant) return null
+				return part === 'isodow'
+					? isoWeekday(localDate(instant, tz))
+					: localHour(instant, tz)
 			}
-		case 'jsonField':
-			return {
-				kind: 'jsonField',
-				item: compileExpr(node.item, slots, nowMs),
-				path: node.path,
-				type: node.type
+		}
+	}
+}
+
+/** Compiles a select item for groups: aggregates over the rows, anything else from the first. */
+function compileGroupExpr(
+	node: ExprNode,
+	slots: ReadonlyMap<TableRef, number>,
+	context: Context
+): GroupEval {
+	const sub = (child: ExprNode) => compileGroupExpr(child, slots, context)
+	switch (node.kind) {
+		case 'aggregate':
+			return compileAggregate(node, slots, context)
+		case 'arithmetic': {
+			const [op, left, right] = [node.op, sub(node.left), sub(node.right)]
+			return (group) => arithmetic(op, left(group), right(group))
+		}
+		case 'coalesce': {
+			const items = node.items.map(sub)
+			return (group) => {
+				for (const item of items) {
+					const value = item(group)
+					if (value !== null && value !== undefined) return value
+				}
+				return null
 			}
-		case 'arrayOp':
-			return {
-				kind: 'arrayOp',
-				op: node.op,
-				item: compileExpr(node.item, slots, nowMs),
-				values: node.values.map((v) => compileExpr(v, slots, nowMs))
-			}
-		case 'timeBucket':
-			return {
-				kind: 'timeBucket',
-				unit: node.unit,
-				item: compileExpr(node.item, slots, nowMs),
-				timezone: node.dateOnly ? 'UTC' : node.timezone
-			}
-		case 'timePart':
-			return {
-				kind: 'timePart',
-				part: node.part,
-				item: compileExpr(node.item, slots, nowMs),
-				timezone: node.dateOnly ? 'UTC' : node.timezone
-			}
+		}
+		default: {
+			const row = compileExpr(node, slots, context)
+			return (group) => (group[0] ? row(group[0]) : null)
+		}
 	}
 }
 
@@ -2769,7 +2785,7 @@ async function evaluate(
 	}
 
 	const compiledWhere = statement.where.map((node) =>
-		compileExpr(node, slots, context.nowMs)
+		compileExpr(node, slots, context)
 	)
 	const matching: Scope[] = []
 	for (let i = 0; i < scopes.length; i++) {
@@ -2778,7 +2794,7 @@ async function evaluate(
 		let ok = true
 		for (let w = 0; w < compiledWhere.length; w++) {
 			const cond = compiledWhere[w]
-			if (cond && !isTrue(evalNode(cond, scope, context))) {
+			if (cond && !isTrue(cond(scope))) {
 				ok = false
 				break
 			}
@@ -2788,7 +2804,8 @@ async function evaluate(
 
 	const compiledSelect = statement.select.map((item) => ({
 		alias: item.alias,
-		node: compileExpr(item.node, slots, context.nowMs)
+		row: compileExpr(item.node, slots, context),
+		group: compileGroupExpr(item.node, slots, context)
 	}))
 
 	const groupingSets = statement.groupingSets?.length
@@ -2805,7 +2822,7 @@ async function evaluate(
 		rows = matching.map((scope) => {
 			const row: Row = {}
 			for (const item of compiledSelect) {
-				row[item.alias] = evalNode(item.node, scope, context)
+				row[item.alias] = item.row(scope)
 			}
 			return row
 		})
@@ -2831,20 +2848,17 @@ async function evaluate(
 				}
 			}
 			const keys = set.map(
-				(index) => (compiledSelect[index] as { node: EvalNode }).node
+				(index) => (compiledSelect[index] as { row: Eval }).row
 			)
 			// Without GROUP BY the aggregates are over every row, also when there are none.
-			const groups =
-				keys.length > 0 ? groupBy(matching, keys, context) : [matching]
+			const groups = keys.length > 0 ? groupBy(matching, keys) : [matching]
 			const setRows = groups.map((group) => {
 				const row: Row = {}
 				if (groupingSets && grouped.length > 0) row[GROUPING_MASK_ALIAS] = gid
 				for (let s = 0; s < compiledSelect.length; s++) {
 					const item = compiledSelect[s] as (typeof compiledSelect)[number]
 					row[item.alias] =
-						groupedSet.has(s) && !inSet.has(s)
-							? null
-							: groupValue(item.node, group, context)
+						groupedSet.has(s) && !inSet.has(s) ? null : item.group(group)
 				}
 				return row
 			})
@@ -3115,7 +3129,7 @@ function applyJoin(
 			for (let c = 0; c < candidates.length; c++) {
 				for (let s = 0; s < joinSlot; s++) scratch[s] = outer[s] ?? null
 				scratch[joinSlot] = (candidates[c] as Scope)[0] ?? null
-				if (isTrue(evalNode(plan.condition, scratch, context))) {
+				if (isTrue(plan.condition(scratch))) {
 					out.push(scratch.slice())
 					matched = true
 				}
@@ -3205,7 +3219,7 @@ async function prepareExists(
 			for (let j = 0; j < innerWidth; j++) {
 				scratch[baseSlot + j] = candidate[j] ?? null
 			}
-			if (isTrue(evalNode(plan.condition, scratch, context))) return true
+			if (isTrue(plan.condition(scratch))) return true
 		}
 		return false
 	})
@@ -3217,7 +3231,7 @@ const isIndexable = (value: unknown): value is string | number | bigint =>
 	typeof value === 'bigint'
 
 type MatchPlan = {
-	condition: EvalNode
+	condition: Eval
 	candidates: (outer: Scope) => readonly Scope[]
 }
 
@@ -3249,12 +3263,12 @@ function buildMatchPlan(
 		if (key) break
 	}
 
-	const compiledCondition = compileExpr(condition, combinedSlots, context.nowMs)
+	const compiledCondition = compileExpr(condition, combinedSlots, context)
 	const compiledInnerKey = key
-		? compileExpr(key.inner, innerSlots, context.nowMs)
+		? compileExpr(key.inner, innerSlots, context)
 		: null
 	const compiledOuterKey = key
-		? compileExpr(key.outer, combinedSlots, context.nowMs)
+		? compileExpr(key.outer, combinedSlots, context)
 		: null
 
 	let index: Map<string, Scope[]> | undefined
@@ -3262,7 +3276,7 @@ function buildMatchPlan(
 		index = new Map()
 		for (let i = 0; i < inner.length; i++) {
 			const scope = inner[i] as Scope
-			const value = evalNode(compiledInnerKey, scope, context)
+			const value = compiledInnerKey(scope)
 			if (value === null) continue
 			if (!isIndexable(value)) {
 				index = undefined
@@ -3282,7 +3296,7 @@ function buildMatchPlan(
 		candidates:
 			indexed && compiledOuterKey
 				? (outer) => {
-						const value = evalNode(compiledOuterKey, outer, context)
+						const value = compiledOuterKey(outer)
 						// The condition needs the two to be equal, and nothing equals null.
 						if (value === null) return empty
 						if (isIndexable(value)) return indexed.get(String(value)) ?? empty
@@ -3316,11 +3330,7 @@ function mapKey(value: unknown, dateSymbols: Map<number, symbol>): unknown {
 	return value
 }
 
-function groupBy(
-	scopes: readonly Scope[],
-	keys: readonly EvalNode[],
-	context: Context
-): Scope[][] {
+function groupBy(scopes: readonly Scope[], keys: readonly Eval[]): Scope[][] {
 	const dateSymbols = new Map<number, symbol>()
 	const result: Scope[][] = []
 
@@ -3332,10 +3342,7 @@ function groupBy(
 		const scope = scopes[i] as Scope
 		let current = root
 		for (let k = 0; k < last; k++) {
-			const id = mapKey(
-				evalNode(keys[k] as EvalNode, scope, context),
-				dateSymbols
-			)
+			const id = mapKey((keys[k] as Eval)(scope), dateSymbols)
 			let next = current.get(id) as TrieNode | undefined
 			if (!next) {
 				next = new Map()
@@ -3343,10 +3350,7 @@ function groupBy(
 			}
 			current = next
 		}
-		const leafId = mapKey(
-			evalNode(keys[last] as EvalNode, scope, context),
-			dateSymbols
-		)
+		const leafId = mapKey((keys[last] as Eval)(scope), dateSymbols)
 		let group = current.get(leafId) as Scope[] | undefined
 		if (!group) {
 			group = []
@@ -3358,39 +3362,37 @@ function groupBy(
 	return result
 }
 
-/** A select item for one group: aggregates over its rows, anything else from its first row. */
-function groupValue(
-	node: EvalNode,
-	group: readonly Scope[],
+type CompiledAggregate = {
+	readonly fn: AggregateFn
+	readonly arg: Eval | null
+	readonly where: Eval | null
+	readonly percentile: number | undefined
+	/** Whether the argument is text, so min and max compare text. */
+	readonly textual: boolean
+}
+
+function compileAggregate(
+	node: Extract<ExprNode, { kind: 'aggregate' }>,
+	slots: ReadonlyMap<TableRef, number>,
 	context: Context
-): unknown {
-	switch (node.kind) {
-		case 'aggregate':
-			return aggregate(node, group, context)
-		case 'arithmetic':
-			return arithmetic(
-				node.op,
-				groupValue(node.left, group, context),
-				groupValue(node.right, group, context)
-			)
-		case 'coalesce': {
-			for (let i = 0; i < node.items.length; i++) {
-				const value = groupValue(node.items[i] as EvalNode, group, context)
-				if (value !== null && value !== undefined) return value
-			}
-			return null
-		}
-		default: {
-			const first = group[0]
-			return first ? evalNode(node, first, context) : null
-		}
+): GroupEval {
+	const arg = node.arg
+	const compiled: CompiledAggregate = {
+		fn: node.fn,
+		arg: arg ? compileExpr(arg, slots, context) : null,
+		where: node.where ? compileExpr(node.where, slots, context) : null,
+		percentile: node.percentile,
+		textual:
+			arg?.kind === 'toText' ||
+			(arg?.kind === 'coalesce' &&
+				arg.items.some((item) => item.kind === 'toText'))
 	}
+	return (group) => aggregate(compiled, group)
 }
 
 function aggregate(
-	node: Extract<EvalNode, { kind: 'aggregate' }>,
-	group: readonly Scope[],
-	context: Context
+	node: CompiledAggregate,
+	group: readonly Scope[]
 ): number | string | null {
 	const { fn, arg, where } = node
 
@@ -3398,7 +3400,7 @@ function aggregate(
 		if (!where) return group.length
 		let count = 0
 		for (let i = 0; i < group.length; i++) {
-			if (isTrue(evalNode(where, group[i] as Scope, context))) count++
+			if (isTrue(where(group[i] as Scope))) count++
 		}
 		return count
 	}
@@ -3408,8 +3410,8 @@ function aggregate(
 		let seenDates: Set<number> | null = null
 		for (let i = 0; i < group.length; i++) {
 			const scope = group[i] as Scope
-			if (where && !isTrue(evalNode(where, scope, context))) continue
-			const value = evalNode(arg, scope, context)
+			if (where && !isTrue(where(scope))) continue
+			const value = arg(scope)
 			if (value === null) continue
 			if (value instanceof Date) {
 				seenDates ??= new Set()
@@ -3431,8 +3433,8 @@ function aggregate(
 		let count = 0
 		for (let i = 0; i < group.length; i++) {
 			const scope = group[i] as Scope
-			if (where && !isTrue(evalNode(where, scope, context))) continue
-			const raw = evalNode(arg, scope, context)
+			if (where && !isTrue(where(scope))) continue
+			const raw = arg(scope)
 			if (raw === null) continue
 			const num = decodeNumber(raw)
 			if (num === null) continue
@@ -3447,14 +3449,11 @@ function aggregate(
 	if (fn === 'min' || fn === 'max') {
 		let bestNum: number | null = null
 		let bestStr: string | null = null
-		let isString =
-			arg.kind === 'toText' ||
-			(arg.kind === 'coalesce' &&
-				arg.items.some((item) => item.kind === 'toText'))
+		let isString = node.textual
 		for (let i = 0; i < group.length; i++) {
 			const scope = group[i] as Scope
-			if (where && !isTrue(evalNode(where, scope, context))) continue
-			const raw = evalNode(arg, scope, context)
+			if (where && !isTrue(where(scope))) continue
+			const raw = arg(scope)
 			if (raw === null) continue
 			if (isString) {
 				const str = String(raw)
@@ -3486,8 +3485,8 @@ function aggregate(
 	const numbers: number[] = []
 	for (let i = 0; i < group.length; i++) {
 		const scope = group[i] as Scope
-		if (where && !isTrue(evalNode(where, scope, context))) continue
-		const raw = evalNode(arg, scope, context)
+		if (where && !isTrue(where(scope))) continue
+		const raw = arg(scope)
 		if (raw === null) continue
 		const num = decodeNumber(raw)
 		if (num !== null) numbers.push(num)
@@ -3523,185 +3522,6 @@ function arithmetic(
 			return a * b
 		case '/':
 			return b === 0 ? null : a / b
-	}
-}
-
-/** The value of a compiled expression for one row, with SQL's rules for null. */
-function evalNode(node: EvalNode, scope: Scope, context: Context): unknown {
-	switch (node.kind) {
-		case 'column':
-			return scope[node.slot]?.[node.column] ?? null
-		case 'param':
-			return node.value
-		case 'compare': {
-			const order = compare(
-				evalNode(node.left, scope, context),
-				evalNode(node.right, scope, context)
-			)
-			if (order === null) return null
-			switch (node.op) {
-				case '=':
-					return order === 0
-				case '<>':
-					return order !== 0
-				case '>':
-					return order > 0
-				case '>=':
-					return order >= 0
-				case '<':
-					return order < 0
-				case '<=':
-					return order <= 0
-			}
-			break
-		}
-		case 'logical': {
-			// AND is false as soon as one item is; OR is true as soon as one is; else null wins.
-			const decided = node.op === 'or'
-			let unknown = false
-			for (let i = 0; i < node.items.length; i++) {
-				const result = toBoolean(
-					evalNode(node.items[i] as EvalNode, scope, context)
-				)
-				if (result === decided) return decided
-				if (result === null) unknown = true
-			}
-			return unknown ? null : !decided
-		}
-		case 'not': {
-			const result = toBoolean(evalNode(node.item, scope, context))
-			return result === null ? null : !result
-		}
-		case 'isNull':
-			return (evalNode(node.item, scope, context) === null) !== node.negated
-		case 'in': {
-			const item = evalNode(node.item, scope, context)
-			if (item === null) return null
-			if (node.stringSet && typeof item === 'string') {
-				return node.stringSet.has(item) !== node.negated
-			}
-			if (node.numberSet && typeof item === 'number' && !Number.isNaN(item)) {
-				return node.numberSet.has(item) !== node.negated
-			}
-			let unknown = false
-			for (let i = 0; i < node.values.length; i++) {
-				const order = compare(
-					item,
-					evalNode(node.values[i] as EvalNode, scope, context)
-				)
-				if (order === 0) return !node.negated
-				if (order === null) unknown = true
-			}
-			return unknown ? null : node.negated
-		}
-		case 'case': {
-			for (let i = 0; i < node.branches.length; i++) {
-				const branch = node.branches[i]
-				if (branch && isTrue(evalNode(branch.when, scope, context))) {
-					return evalNode(branch.result, scope, context)
-				}
-			}
-			return node.otherwise ? evalNode(node.otherwise, scope, context) : null
-		}
-		case 'exists': {
-			const answer = context.exists.get(node.node)
-			if (!answer) throw new Error(`exists(${node.tableName}) was not loaded`)
-			return answer(scope) !== node.negated
-		}
-		case 'coalesce': {
-			for (let i = 0; i < node.items.length; i++) {
-				const result = evalNode(node.items[i] as EvalNode, scope, context)
-				if (result !== null) return result
-			}
-			return null
-		}
-		case 'arithmetic':
-			return arithmetic(
-				node.op,
-				evalNode(node.left, scope, context),
-				evalNode(node.right, scope, context)
-			)
-		case 'lower': {
-			const text = evalNode(node.item, scope, context)
-			return text === null ? null : String(text).toLowerCase()
-		}
-		case 'toText': {
-			const item = evalNode(node.item, scope, context)
-			if (item === null) return null
-			return item instanceof Date ? item.toISOString() : String(item)
-		}
-		case 'duration': {
-			const end = toInstant(evalNode(node.end, scope, context))
-			if (!end) return null
-			const start = toInstant(evalNode(node.start, scope, context))
-			if (!start) return null
-			return (end.getTime() - start.getTime()) / node.divisorMs
-		}
-		case 'like': {
-			const text = evalNode(node.item, scope, context)
-			return text === null ? null : node.regex.test(String(text))
-		}
-		case 'jsonField': {
-			let cur: unknown = evalNode(node.item, scope, context)
-			if (typeof cur === 'string') {
-				try {
-					cur = JSON.parse(cur)
-				} catch {
-					return null
-				}
-			}
-			for (let i = 0; i < node.path.length; i++) {
-				if (typeof cur !== 'object' || cur === null || Array.isArray(cur)) {
-					return null
-				}
-				cur = (cur as Record<string, unknown>)[node.path[i] as string]
-			}
-			if (cur === null || cur === undefined) return null
-			if (node.type === 'number') return decodeNumber(cur)
-			if (node.type === 'boolean') {
-				if (typeof cur === 'boolean') return cur
-				if (cur === 'true') return true
-				if (cur === 'false') return false
-				return null
-			}
-			return typeof cur === 'string'
-				? cur
-				: typeof cur === 'number' || typeof cur === 'boolean'
-					? String(cur)
-					: null
-		}
-		case 'arrayOp': {
-			const arr = evalNode(node.item, scope, context)
-			if (arr === null || arr === undefined) return null
-			if (!Array.isArray(arr)) return false
-			if (node.values.length === 0) return false
-			for (let i = 0; i < node.values.length; i++) {
-				const wanted = evalNode(node.values[i] as EvalNode, scope, context)
-				if (wanted === null) continue
-				if (arr.includes(wanted)) return true
-			}
-			return false
-		}
-		case 'aggregate':
-			throw new Error('An aggregate has no value for a single row')
-		case 'timeBucket': {
-			const instant = toInstant(evalNode(node.item, scope, context))
-			if (!instant) return null
-			const tz = node.timezone
-			return floorBucketKey(
-				node.unit === 'hour'
-					? localHourKey(instant, tz)
-					: localDate(instant, tz),
-				node.unit
-			)
-		}
-		case 'timePart': {
-			const instant = toInstant(evalNode(node.item, scope, context))
-			if (!instant) return null
-			return node.part === 'isodow'
-				? isoWeekday(localDate(instant, node.timezone))
-				: localHour(instant, node.timezone)
-		}
 	}
 }
 
