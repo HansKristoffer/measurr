@@ -15,7 +15,7 @@ import {
 	rowColumn,
 	table
 } from './index.js'
-import { resolvePeriod } from './period.js'
+import type { ResolvedPeriod } from './period.js'
 import {
 	type PrismaClientLike,
 	assertPrismaSchema,
@@ -345,11 +345,14 @@ describe('prismaTenantFilter and prismaPeriodFilter', () => {
 
 		expect(prismaPeriodFilter(null)).toBeUndefined()
 		expect(prismaPeriodFilter(undefined)).toBeUndefined()
-		const period = resolvePeriod(
-			{ from: '2026-10-01', to: '2026-10-07' },
-			'Europe/Copenhagen',
-			NOW
-		)
+		const period: ResolvedPeriod = {
+			from: '2026-10-01',
+			to: '2026-10-07',
+			timezone: 'Europe/Copenhagen',
+			start: new Date('2026-09-30T22:00:00Z'),
+			end: new Date('2026-10-07T22:00:00Z'),
+			days: 7
+		}
 		expect(prismaPeriodFilter(period)).toEqual({
 			gte: period.start,
 			lt: period.end

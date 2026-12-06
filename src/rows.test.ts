@@ -1,22 +1,17 @@
 /**
- * The row source: statements evaluated in JavaScript over rows a function loads. Its answers
- * are checked against Postgres for the same rows when ANALYTICS_TEST_DATABASE_URL is set.
+ * The row source: statements evaluated in JavaScript over rows a function loads. The engine
+ * suite checks its answers against every database for the same rows.
  */
-import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
-import { SQL } from 'bun'
+import { describe, expect, test } from 'bun:test'
 import type { CompiledStatement } from './compile.js'
-import { postgresDialect } from './dialects/postgres.js'
 import {
-	type Maintenance,
+	NOW,
 	type Order,
-	type OrderTag,
 	type Refund,
 	type Region,
-	type RegionId,
-	type Tag,
 	maintenance,
-	orders,
-	sales
+	orderTables,
+	orders
 } from './fixtures/orders.js'
 import { queryBatch } from './handler.js'
 import {
@@ -49,109 +44,11 @@ import {
 	unwrap
 } from './rows.js'
 import { presentKpi, presentLeaderboard } from './shapes.js'
-import { assertDatasetContract } from './testing.js'
 
-const NOW = new Date('2026-10-07T10:00:00Z')
 const DAY_MS = 86_400_000
 
-type Tables = {
-	orders: Omit<Order, 'metadata'>[]
-	regions: Region[]
-	tags: Tag[]
-	order_tags: OrderTag[]
-	refunds: Refund[]
-	maintenance: Maintenance[]
-}
-
-/** A few hundred orders of two tenants over 100 days, the same on every run. */
-function seed(): Tables {
-	let state = 7
-	const random = () => {
-		state = (state * 1_664_525 + 1_013_904_223) % 4_294_967_296
-		return state / 4_294_967_296
-	}
-	const below = (max: number) => Math.floor(random() * max)
-	const pick = <T>(items: readonly T[]) => items[below(items.length)] as T
-
-	const regions: Region[] = [
-		{ id: 'north' as RegionId, tenantId: 'A', name: 'North' },
-		{ id: 'south' as RegionId, tenantId: 'A', name: 'South' },
-		{ id: 'west' as RegionId, tenantId: 'A', name: 'West' },
-		{ id: 'east' as RegionId, tenantId: 'B', name: 'East' }
-	]
-	const tags: Tag[] = [
-		{ id: 'complaint', tenantId: 'A', name: 'Complaint' },
-		{ id: 'billing', tenantId: 'A', name: 'Billing' },
-		{ id: 'vip', tenantId: 'A', name: 'Vip' },
-		{ id: 'other', tenantId: 'B', name: 'Complaint' }
-	]
-	const tables: Tables = {
-		orders: [],
-		regions,
-		tags,
-		order_tags: [],
-		refunds: [],
-		maintenance: [
-			{
-				id: 'm1',
-				kind: 'REPAIR',
-				technician: 'Kim',
-				cost: 300,
-				createdAt: new Date('2026-10-01T09:00:00Z')
-			},
-			{
-				id: 'm2',
-				kind: 'REPAIR',
-				technician: null,
-				cost: 100,
-				createdAt: new Date('2026-10-02T09:00:00Z')
-			},
-			{
-				id: 'm3',
-				kind: 'SERVICE',
-				technician: 'Kim',
-				cost: 50,
-				createdAt: new Date('2026-09-15T09:00:00Z')
-			}
-		]
-	}
-
-	for (let n = 0; n < 320; n++) {
-		const tenantId = n % 5 === 0 ? 'B' : 'A'
-		const amount = below(200) * 10
-		const createdAt = new Date(NOW.getTime() - below(100 * 86_400) * 1000)
-		const id = `o${n}`
-		tables.orders.push({
-			id,
-			tenantId,
-			customerId: `c${below(40)}`,
-			status: pick(['OPEN', 'PAID', 'PAID', 'REFUNDED']),
-			amount,
-			cost: amount / 2,
-			rating: random() < 0.25 ? null : 1 + below(5),
-			regionId:
-				random() < 0.2
-					? null
-					: pick(regions.filter((region) => region.tenantId === tenantId)).id,
-			isTest: random() < 0.05,
-			createdAt,
-			shippedAt:
-				random() < 0.3
-					? null
-					: new Date(createdAt.getTime() + below(3 * 86_400) * 1000)
-		})
-		for (const tag of tags) {
-			if (tag.tenantId === tenantId && random() < 0.3)
-				tables.order_tags.push({ orderId: id, tagId: tag.id })
-		}
-		if (random() < 0.15) {
-			tables.refunds.push({ id: `r${n}`, orderId: id, createdAt: NOW })
-		}
-	}
-	return tables
-}
-
-const tables = seed()
+const tables = orderTables
+type Tables = typeof tables
 const analyticsOn = (source: AnalyticsSource, timezone = 'UTC') =>
 	createAnalytics({
 		datasets: [orders],
@@ -174,8 +71,6 @@ const ordersOfA = (from: Date, to = new Date(NOW.getTime() + DAY_MS)) =>
 
 describe('a source over rows in memory', () => {
 	const analytics = analyticsOn(memorySource(tables))
-	const october = { from: '2026-10-01', to: '2026-10-07' } as const
-	const inOctober = ordersOfA(new Date('2026-10-01T00:00:00Z'))
 
 	test('rows are checked against the row types it is given', () => {
 		const typeOnly = () => {
@@ -195,92 +90,6 @@ describe('a source over rows in memory', () => {
 			memorySource({ orders: [{ id: 'o1', amount: '120' }] })
 		}
 		void typeOnly
-	})
-
-	test('counts, sums and medians what the rows hold', async () => {
-		const { totals } = await analytics.query(
-			{
-				dataset: 'orders',
-				measures: ['orders', 'revenue', 'customers', 'medianAmount'],
-				period: october
-			},
-			tenantA
-		)
-		const amounts = inOctober.map((order) => order.amount).sort((a, b) => a - b)
-		const middle = (amounts.length - 1) / 2
-
-		expect(inOctober.length).toBeGreaterThan(10)
-		expect(totals).toEqual({
-			orders: inOctober.length,
-			revenue: amounts.reduce((sum, amount) => sum + amount, 0),
-			customers: new Set(inOctober.map((order) => order.customerId)).size,
-			medianAmount:
-				((amounts[Math.floor(middle)] ?? 0) +
-					(amounts[Math.ceil(middle)] ?? 0)) /
-				2
-		})
-	})
-
-	test('joins, subqueries and many-to-many links', async () => {
-		const refunded = new Set(tables.refunds.map((refund) => refund.orderId))
-		const tagged = new Set(
-			tables.order_tags
-				.filter((link) => link.tagId === 'complaint')
-				.map((link) => link.orderId)
-		)
-
-		const byRegion = await analytics.query(
-			{
-				dataset: 'orders',
-				measures: ['orders', 'refunded'],
-				groupBy: ['region'],
-				filters: [{ dimension: 'tag', op: 'in', values: ['Complaint'] }],
-				period: october
-			},
-			tenantA
-		)
-
-		const complaints = inOctober.filter((order) => tagged.has(order.id))
-		const north = complaints.filter((order) => order.regionId === 'north')
-		expect(byRegion.totals).toEqual({
-			orders: complaints.length,
-			refunded: complaints.filter((order) => refunded.has(order.id)).length
-		})
-		expect(byRegion.rows.find((row) => row.region.key === 'north')).toEqual({
-			region: { key: 'north' as RegionId, label: 'North' },
-			orders: north.length,
-			refunded: north.filter((order) => refunded.has(order.id)).length
-		})
-		expect(byRegion.rows.some((row) => row.region.label === 'No region')).toBe(
-			complaints.some((order) => order.regionId === null)
-		)
-	})
-
-	test('buckets by the day of the timezone', async () => {
-		const result = await analyticsOn(
-			memorySource(tables),
-			'Pacific/Auckland'
-		).query(
-			{
-				dataset: 'orders',
-				measures: ['orders'],
-				groupBy: ['day'],
-				period: { from: '2026-10-02', to: '2026-10-02' }
-			},
-			tenantA
-		)
-		// 2 October in Auckland runs from 11:00 UTC on the 1st to 11:00 UTC on the 2nd.
-		const thatDay = ordersOfA(
-			new Date('2026-10-01T11:00:00Z'),
-			new Date('2026-10-02T11:00:00Z')
-		)
-
-		expect(result.rows).toEqual([
-			{
-				day: { key: '2026-10-02', label: '2026-10-02' },
-				orders: thatDay.length
-			}
-		])
 	})
 
 	test('an unknown label lists the values that exist', async () => {
@@ -453,29 +262,6 @@ describe('a source over rows in memory', () => {
 		expect(byBoth?.rows.map((row) => row.revenue)).toEqual(
 			revenueBy((order) => `${order.status}:${order.regionId}`).slice(0, 2)
 		)
-	})
-
-	test('the dataset contract holds without a database', async () => {
-		const source = memorySource(tables)
-
-		await assertDatasetContract({
-			dataset: orders,
-			source,
-			tenant: 'A',
-			now: () => NOW
-		})
-		await assertDatasetContract({
-			dataset: sales,
-			source,
-			tenant: 'A',
-			now: () => NOW
-		})
-		await assertDatasetContract({
-			dataset: maintenance,
-			source,
-			tenant: allTenants,
-			now: () => NOW
-		})
 	})
 })
 
@@ -766,163 +552,161 @@ describe('a source over an API', () => {
 			})
 		).toThrow('cannot run exists() inside the join condition of regions')
 	})
+})
 
-	test('evaluates duration, min/max/percentile, formula, boolean, text matching, extended buckets, open filters, YoY, rowScope and listValues', async () => {
-		type Deal = {
-			id: string
-			tenantId: string
-			ownerId: string
-			name: string
-			amount: number
-			cost: number
-			closed: boolean
-			regionId: string | null
-			createdAt: Date
-			closedAt: Date | null
-		}
-		type Area = { id: string; tenantId: string; name: string }
+describe('the memory evaluator', () => {
+	type Deal = {
+		id: string
+		tenantId: string
+		ownerId: string
+		name: string
+		amount: number
+		cost: number
+		closed: boolean
+		regionId: string | null
+		createdAt: Date
+		closedAt: Date | null
+	}
+	type Area = { id: string; tenantId: string; name: string }
 
-		const deal = table<Deal>('deals')
-		const area = deal.leftJoin(table<Area>('areas'), (a) =>
-			eq(a.col('id'), deal.col('regionId'))
-		)
-		const deals = defineDataset({
-			key: 'deals',
-			label: 'Deals',
-			description: 'Sales deals.',
-			from: deal,
-			tenantColumn: deal.col('tenantId'),
-			time: { created: { column: deal.col('createdAt'), label: 'Created' } },
-			measures: {
-				count: measure.count({ label: 'Count' }),
-				revenue: measure.sum(deal.col('amount'), { label: 'Revenue' }),
-				cost: measure.sum(deal.col('cost'), { label: 'Cost' }),
-				minAmount: measure.min(deal.col('amount'), { label: 'Min' }),
-				maxAmount: measure.max(deal.col('amount'), { label: 'Max' }),
-				p75Amount: measure.percentile(deal.col('amount'), 0.75, {
-					label: 'P75'
-				}),
-				avgCloseHours: measure.avg(
-					duration(deal.col('closedAt'), deal.col('createdAt'), 'hours'),
-					{ label: 'Avg close hours' }
-				),
-				enterprise: measure.countWhere(contains(deal.col('name'), 'ENT'), {
-					label: 'Enterprise'
-				}),
-				startsAcme: measure.countWhere(startsWith(deal.col('name'), 'acme'), {
-					label: 'Acme'
-				}),
-				endsPro: measure.countWhere(endsWith(deal.col('name'), 'pro'), {
-					label: 'Pro'
-				}),
-				matchesPattern: measure.countWhere(
-					ilike(deal.col('name'), 'acme%pro'),
-					{
-						label: 'Pattern'
-					}
-				)
-			},
-			derivedMeasures: ({ formula }) => ({
-				profit: formula((m) => m('revenue').sub(m('cost')), {
-					label: 'Profit'
-				}),
-				margin: formula((m) => m('revenue').sub(m('cost')).div(m('revenue')), {
-					label: 'Margin',
-					result: 'ratio'
-				}),
-				takeHome: formula((m) => m(1).sub(m('cost').div(m('revenue'))), {
-					label: 'Net share',
-					result: 'ratio'
-				})
+	const deal = table<Deal>('deals')
+	const area = deal.leftJoin(table<Area>('areas'), (a) =>
+		eq(a.col('id'), deal.col('regionId'))
+	)
+	const deals = defineDataset({
+		key: 'deals',
+		label: 'Deals',
+		description: 'Sales deals.',
+		from: deal,
+		tenantColumn: deal.col('tenantId'),
+		time: { created: { column: deal.col('createdAt'), label: 'Created' } },
+		measures: {
+			count: measure.count({ label: 'Count' }),
+			revenue: measure.sum(deal.col('amount'), { label: 'Revenue' }),
+			cost: measure.sum(deal.col('cost'), { label: 'Cost' }),
+			minAmount: measure.min(deal.col('amount'), { label: 'Min' }),
+			maxAmount: measure.max(deal.col('amount'), { label: 'Max' }),
+			p75Amount: measure.percentile(deal.col('amount'), 0.75, {
+				label: 'P75'
 			}),
-			dimensions: (dim) => ({
-				closed: dim.boolean(deal.col('closed'), {
-					label: 'Closed',
-					labels: { true: 'Closed', false: 'Open' }
-				}),
-				amount: dim.number(deal.col('amount'), { label: 'Amount' }),
-				area: dim.relation({
-					label: 'Area',
-					key: area.col('id'),
-					name: area.col('name'),
-					lookup: { tenantColumn: area.col('tenantId') }
-				}),
-				hour: dim.timeBucket('created', 'hour'),
-				quarter: dim.timeBucket('created', 'quarter'),
-				year: dim.timeBucket('created', 'year')
+			avgCloseHours: measure.avg(
+				duration(deal.col('closedAt'), deal.col('createdAt'), 'hours'),
+				{ label: 'Avg close hours' }
+			),
+			enterprise: measure.countWhere(contains(deal.col('name'), 'ENT'), {
+				label: 'Enterprise'
+			}),
+			startsAcme: measure.countWhere(startsWith(deal.col('name'), 'acme'), {
+				label: 'Acme'
+			}),
+			endsPro: measure.countWhere(endsWith(deal.col('name'), 'pro'), {
+				label: 'Pro'
+			}),
+			matchesPattern: measure.countWhere(ilike(deal.col('name'), 'acme%pro'), {
+				label: 'Pattern'
 			})
+		},
+		derivedMeasures: ({ formula }) => ({
+			profit: formula((m) => m('revenue').sub(m('cost')), {
+				label: 'Profit'
+			}),
+			margin: formula((m) => m('revenue').sub(m('cost')).div(m('revenue')), {
+				label: 'Margin',
+				result: 'ratio'
+			}),
+			takeHome: formula((m) => m(1).sub(m('cost').div(m('revenue'))), {
+				label: 'Net share',
+				result: 'ratio'
+			})
+		}),
+		dimensions: (dim) => ({
+			closed: dim.boolean(deal.col('closed'), {
+				label: 'Closed',
+				labels: { true: 'Closed', false: 'Open' }
+			}),
+			amount: dim.number(deal.col('amount'), { label: 'Amount' }),
+			area: dim.relation({
+				label: 'Area',
+				key: area.col('id'),
+				name: area.col('name'),
+				lookup: { tenantColumn: area.col('tenantId') }
+			}),
+			hour: dim.timeBucket('created', 'hour'),
+			quarter: dim.timeBucket('created', 'quarter'),
+			year: dim.timeBucket('created', 'year')
 		})
+	})
 
-		const source = memorySource({
-			areas: [
-				{ id: 'eu', tenantId: 'A', name: 'Europe' },
-				{ id: 'us', tenantId: 'A', name: 'United States' },
-				{ id: 'ap', tenantId: 'A', name: 'Asia Pacific' }
-			],
-			deals: [
-				{
-					id: 'd1',
-					tenantId: 'A',
-					ownerId: 'u1',
-					name: 'Acme Ent Pro',
-					amount: 100,
-					cost: 40,
-					closed: true,
-					regionId: 'eu',
-					createdAt: new Date('2026-10-05T08:15:00Z'),
-					closedAt: new Date('2026-10-05T10:15:00Z') // 2h
-				},
-				{
-					id: 'd2',
-					tenantId: 'A',
-					ownerId: 'u1',
-					name: 'Beta Ent',
-					amount: 200,
-					cost: 50,
-					closed: false,
-					regionId: 'us',
-					createdAt: new Date('2026-10-05T08:45:00Z'),
-					closedAt: new Date('2026-10-05T14:45:00Z') // 6h
-				},
-				{
-					id: 'd3',
-					tenantId: 'A',
-					ownerId: 'u2',
-					name: 'Gamma Pro',
-					amount: 400,
-					cost: 100,
-					closed: true,
-					regionId: 'ap',
-					createdAt: new Date('2026-10-06T12:00:00Z'),
-					closedAt: null
-				},
-				// Same calendar window one year earlier for YoY comparison
-				{
-					id: 'd0',
-					tenantId: 'A',
-					ownerId: 'u1',
-					name: 'Acme Legacy',
-					amount: 50,
-					cost: 20,
-					closed: true,
-					regionId: 'eu',
-					createdAt: new Date('2025-10-05T09:00:00Z'),
-					closedAt: new Date('2025-10-05T10:00:00Z')
-				}
-			]
-		})
+	const source = memorySource({
+		areas: [
+			{ id: 'eu', tenantId: 'A', name: 'Europe' },
+			{ id: 'us', tenantId: 'A', name: 'United States' },
+			{ id: 'ap', tenantId: 'A', name: 'Asia Pacific' }
+		],
+		deals: [
+			{
+				id: 'd1',
+				tenantId: 'A',
+				ownerId: 'u1',
+				name: 'Acme Ent Pro',
+				amount: 100,
+				cost: 40,
+				closed: true,
+				regionId: 'eu',
+				createdAt: new Date('2026-10-05T08:15:00Z'),
+				closedAt: new Date('2026-10-05T10:15:00Z') // 2h
+			},
+			{
+				id: 'd2',
+				tenantId: 'A',
+				ownerId: 'u1',
+				name: 'Beta Ent',
+				amount: 200,
+				cost: 50,
+				closed: false,
+				regionId: 'us',
+				createdAt: new Date('2026-10-05T08:45:00Z'),
+				closedAt: new Date('2026-10-05T14:45:00Z') // 6h
+			},
+			{
+				id: 'd3',
+				tenantId: 'A',
+				ownerId: 'u2',
+				name: 'Gamma Pro',
+				amount: 400,
+				cost: 100,
+				closed: true,
+				regionId: 'ap',
+				createdAt: new Date('2026-10-06T12:00:00Z'),
+				closedAt: null
+			},
+			// Same calendar window one year earlier for YoY comparison
+			{
+				id: 'd0',
+				tenantId: 'A',
+				ownerId: 'u1',
+				name: 'Acme Legacy',
+				amount: 50,
+				cost: 20,
+				closed: true,
+				regionId: 'eu',
+				createdAt: new Date('2025-10-05T09:00:00Z'),
+				closedAt: new Date('2025-10-05T10:00:00Z')
+			}
+		]
+	})
 
-		type UserCtx = { tenantId: string; ownerId?: string }
-		const analytics = createAnalytics({
-			datasets: [deals],
-			sources: { main: source },
-			tenant: (c: UserCtx) => c.tenantId,
-			rowScope: (_ds, c) =>
-				c.ownerId ? eq(deal.col('ownerId'), c.ownerId) : allRows,
-			now: () => NOW
-		})
+	type UserCtx = { tenantId: string; ownerId?: string }
+	const analytics = createAnalytics({
+		datasets: [deals],
+		sources: { main: source },
+		tenant: (c: UserCtx) => c.tenantId,
+		rowScope: (_ds, c) =>
+			c.ownerId ? eq(deal.col('ownerId'), c.ownerId) : allRows,
+		now: () => NOW
+	})
 
-		// 1. Aggregates, duration, percentile, text matching, formula & YoY
+	test('min, max, percentiles and durations, and a year-over-year comparison', async () => {
 		const full = await analytics.query(
 			{
 				dataset: 'deals',
@@ -944,7 +728,9 @@ describe('a source over an API', () => {
 			timezone: 'UTC'
 		})
 		expect(full.previous.totals.minAmount).toBe(50)
+	})
 
+	test('formulas over measures', async () => {
 		const formulas = await analytics.query(
 			{
 				dataset: 'deals',
@@ -957,7 +743,9 @@ describe('a source over an API', () => {
 		expect(formulas.totals.margin).toBeCloseTo(510 / 700, 8)
 		expect(formulas.totals.takeHome).toBeCloseTo(510 / 700, 8)
 		expect(formulas.totals.enterprise).toBe(2)
+	})
 
+	test('text matching', async () => {
 		const textMatches = await analytics.query(
 			{
 				dataset: 'deals',
@@ -971,8 +759,9 @@ describe('a source over an API', () => {
 			endsPro: 2,
 			matchesPattern: 1
 		})
+	})
 
-		// 2. Boolean dimension + open-ended numeric filter + hourly time bucket
+	test('a boolean dimension, an open-ended number filter and hour buckets', async () => {
 		const byHour = await analytics.query(
 			{
 				dataset: 'deals',
@@ -994,8 +783,9 @@ describe('a source over an API', () => {
 			['2026-10-05T08:00', 'false', 'Open', 1],
 			['2026-10-06T12:00', 'true', 'Closed', 1]
 		])
+	})
 
-		// 3. One-sided between on time bucket & quarter/year buckets
+	test('a one-sided between on a bucket, and quarter and year buckets', async () => {
 		const byQuarter = await analytics.query(
 			{
 				dataset: 'deals',
@@ -1009,8 +799,9 @@ describe('a source over an API', () => {
 		expect(
 			byQuarter.rows.map((r) => [r.quarter.key, r.year.key, r.count])
 		).toEqual([['2026-10-01', '2026-01-01', 3]])
+	})
 
-		// 4. rowScope restricts both query rows AND listValues (even on lookup-backed relation!)
+	test('a row scope limits the rows', async () => {
 		const scoped = await analytics.query(
 			{
 				dataset: 'deals',
@@ -1020,7 +811,9 @@ describe('a source over an API', () => {
 			{ tenantId: 'A', ownerId: 'u1' }
 		)
 		expect(scoped.totals).toEqual({ count: 2, revenue: 300 })
+	})
 
+	test('a row scope limits listValues too, on a looked-up relation', async () => {
 		expect(
 			await analytics.listValues('deals', 'closed', { tenantId: 'A' })
 		).toEqual([
@@ -1053,212 +846,6 @@ describe('a source over an API', () => {
 			{ key: 'eu', label: 'Europe' },
 			{ key: 'us', label: 'United States' }
 		])
-	})
-})
-
-const url = process.env.ANALYTICS_TEST_DATABASE_URL
-
-describe.skipIf(!url)('the row source against Postgres', () => {
-	// One connection, so the search path set on it holds for every statement.
-	const sql = new SQL(url ?? '', { max: 1 })
-	const postgres: AnalyticsSource = {
-		dialect: postgresDialect({ timestamps: 'utc' }),
-		execute: ({ text, values }) =>
-			sql.unsafe(text, [...values]) as Promise<Record<string, unknown>[]>
-	}
-	const stamp = (date: Date | null) =>
-		date ? date.toISOString().replace('T', ' ').replace('Z', '') : null
-
-	beforeAll(async () => {
-		await sql.unsafe(`
-			DROP SCHEMA IF EXISTS measurr_rows CASCADE;
-			CREATE SCHEMA measurr_rows;
-			SET search_path TO measurr_rows;
-			CREATE TABLE regions ("id" text PRIMARY KEY, "tenantId" text NOT NULL, "name" text NOT NULL);
-			CREATE TABLE tags ("id" text PRIMARY KEY, "tenantId" text NOT NULL, "name" text NOT NULL);
-			CREATE TABLE orders ("id" text PRIMARY KEY, "tenantId" text NOT NULL, "customerId" text NOT NULL, "status" text NOT NULL, "amount" integer NOT NULL, "cost" integer NOT NULL, "rating" integer, "regionId" text, "isTest" boolean NOT NULL, "createdAt" timestamp(3) NOT NULL, "shippedAt" timestamp(3));
-			CREATE TABLE order_tags ("orderId" text, "tagId" text);
-			CREATE TABLE refunds ("id" text PRIMARY KEY, "orderId" text, "createdAt" timestamp(3) NOT NULL);
-		`)
-		const insert = async (name: string, rows: readonly object[]) => {
-			for (const row of rows) {
-				const values = Object.values(row).map((value) =>
-					value instanceof Date ? stamp(value) : value
-				)
-				const columns = Object.keys(row).map((column) => `"${column}"`)
-				const places = values.map((_, index) => `$${index + 1}`)
-				await sql.unsafe(
-					`INSERT INTO ${name} (${columns.join(', ')}) VALUES (${places.join(', ')})`,
-					values
-				)
-			}
-		}
-		await insert('regions', tables.regions)
-		await insert('tags', tables.tags)
-		await insert('orders', tables.orders)
-		await insert('order_tags', tables.order_tags)
-		await insert('refunds', tables.refunds)
-	})
-
-	afterAll(async () => {
-		await sql.unsafe('DROP SCHEMA IF EXISTS measurr_rows CASCADE')
-		await sql.close()
-	})
-
-	/** Numbers to ten significant digits: an average is a decimal there and a float here. */
-	const rounded = (value: unknown): unknown => {
-		if (typeof value === 'number') return Number(value.toPrecision(10))
-		if (Array.isArray(value)) return value.map(rounded)
-		if (typeof value !== 'object' || value === null) return value
-		return Object.fromEntries(
-			Object.entries(value).map(([key, inner]) => [key, rounded(inner)])
-		)
-	}
-	const answer = (source: AnalyticsSource, timezone: string, query: object) =>
-		analyticsOn(source, timezone)
-			.query(query as never, tenantA)
-			.then(rounded, (error: { code?: string; details?: unknown }) => ({
-				failed: error.code ?? String(error),
-				details: error.details
-			}))
-	const same = async (query: object, timezone = 'UTC') => {
-		const [fromRows, fromPostgres] = await Promise.all([
-			answer(memorySource(tables), timezone, query),
-			answer(postgres, timezone, query)
-		])
-		expect(fromRows, JSON.stringify(query)).toEqual(fromPostgres)
-		// Two refusals are equal too: only the unknown label may be one.
-		const refused = typeof fromRows === 'object' && 'failed' in (fromRows ?? {})
-		expect(refused, JSON.stringify(query)).toBe(
-			JSON.stringify(query).includes('Nowhere')
-		)
-		return fromRows as { rows: unknown[] }
-	}
-
-	const MEASURES = [
-		['orders', 'customers', 'revenue', 'averageAmount'],
-		['medianAmount', 'averageRating', 'refunded', 'paidShare'],
-		['refundRate', 'orders']
-	]
-	const GROUPINGS = [
-		[],
-		['status'],
-		['region'],
-		['tag'],
-		['size'],
-		['rating'],
-		['day'],
-		['week'],
-		['month'],
-		['weekday'],
-		['hour'],
-		['status', 'region'],
-		['week', 'size'],
-		['weekday', 'hour'],
-		['tag', 'status'],
-		['month', 'region']
-	]
-	const FILTERS = [
-		{ dimension: 'status', op: 'in', values: ['PAID'] },
-		{ dimension: 'status', op: 'notIn', values: ['OPEN', 'REFUNDED'] },
-		{ dimension: 'region', op: 'isEmpty' },
-		{ dimension: 'region', op: 'isNotEmpty' },
-		{ dimension: 'region', op: 'in', values: ['North', 'south'] },
-		{ dimension: 'region', op: 'notIn', values: ['north'] },
-		{ dimension: 'region', op: 'in', values: ['Nowhere'] },
-		{ dimension: 'tag', op: 'in', values: ['Complaint'] },
-		{ dimension: 'tag', op: 'notIn', values: ['billing', 'Vip'] },
-		{ dimension: 'tag', op: 'isEmpty' },
-		{ dimension: 'tag', op: 'isNotEmpty' },
-		{ dimension: 'size', op: 'in', values: ['large'] },
-		{ dimension: 'size', op: 'notIn', values: ['small'] },
-		{ dimension: 'rating', op: 'between', from: 2, to: 4 },
-		{ dimension: 'rating', op: 'isEmpty' },
-		{ dimension: 'day', op: 'between', from: '2026-09-10', to: '2026-09-25' },
-		{ dimension: 'week', op: 'between', from: '2026-09-07', to: '2026-09-21' },
-		{ dimension: 'weekday', op: 'between', from: 6, to: 7 },
-		{ dimension: 'hour', op: 'between', from: 8, to: 17 }
-	]
-
-	for (const timezone of ['UTC', 'Pacific/Auckland', 'America/New_York']) {
-		test(`every measure by every grouping, in ${timezone}`, async () => {
-			let rows = 0
-			for (const measures of MEASURES) {
-				for (const groupBy of GROUPINGS) {
-					const result = await same(
-						{
-							dataset: 'orders',
-							measures,
-							groupBy,
-							period: { last: { days: 60 } },
-							compareToPrevious: true,
-							limit: 100
-						},
-						timezone
-					)
-					rows += result.rows.length
-				}
-			}
-			expect(rows).toBeGreaterThan(500)
-		})
-	}
-
-	test('every kind of filter', async () => {
-		for (const filter of FILTERS) {
-			for (const groupBy of [[], ['status'], ['tag']]) {
-				await same(
-					{
-						dataset: 'orders',
-						measures: ['orders', 'revenue', 'paidShare', 'medianAmount'],
-						groupBy,
-						filters: [filter, { dimension: 'hour', op: 'isNotEmpty' }],
-						period: { last: { days: 90 } }
-					},
-					'Pacific/Auckland'
-				)
-			}
-		}
-	})
-
-	test('periods, time fields, sorting and limits', async () => {
-		const byWeek = {
-			dataset: 'orders',
-			measures: ['orders', 'revenue'],
-			groupBy: ['week']
-		}
-		const queries = [
-			{ ...byWeek, period: { all: true } },
-			{ ...byWeek, period: { preset: 'thisMonth' }, compareToPrevious: true },
-			{
-				...byWeek,
-				period: { from: '2026-08-01', to: '2026-09-15' },
-				time: 'shipped'
-			},
-			{ ...byWeek, sort: { by: 'revenue', direction: 'asc' }, limit: 3 },
-			{ ...byWeek, sort: { by: 'week', direction: 'desc' }, limit: 5 },
-			{ ...byWeek, totals: false, compareToPrevious: true },
-			{
-				dataset: 'orders',
-				measures: ['orders'],
-				groupBy: ['region', 'tag'],
-				limit: 4
-			},
-			{
-				dataset: 'orders',
-				measures: ['averageRating'],
-				groupBy: ['rating'],
-				sort: { by: 'rating', direction: 'desc' }
-			},
-			{
-				dataset: 'orders',
-				measures: ['customers'],
-				groupBy: ['hour'],
-				sort: { by: 'customers' },
-				limit: 7
-			}
-		]
-
-		for (const query of queries) await same(query, 'America/New_York')
 	})
 })
 

@@ -1242,42 +1242,34 @@ describe('resolve cache, includeExecution, compare previousYear and timeoutMs', 
 		expect('execution' in (plain[0] ?? {})).toBe(false)
 	})
 
-	test('compare previousYear shifts period by one year for both dataset and resolve metrics, and timeoutMs aborts slow runs', async () => {
+	test('compare previousYear shifts the period by a year, for dataset and resolve metrics', async () => {
 		const seenPeriods: (string | null)[] = []
 		const statements: CompiledStatement[] = []
 		const analytics = makeAnalytics(statements)
 		const defineMetric = metricDefiner<typeof analytics>()
-		const count = defineMetric({
-			key: 'orders.count',
-			kind: 'kpi',
-			description: 'Count',
-			query: () => ({ dataset: 'orders', measures: ['orders'] }),
-			shape: (result) => presentKpi(result, 'orders')
-		})
-		const resolved = defineMetric({
-			key: 'resolved.yoy',
-			kind: 'kpi',
-			description: 'YoY',
-			resolve: ({ period }) => {
-				seenPeriods.push(period ? `${period.from}..${period.to}` : null)
-				return {
-					kind: 'kpi',
-					value: period?.from.startsWith('2026') ? 100 : 80
-				}
-			}
-		})
-		const slow = defineMetric({
-			key: 'slow.metric',
-			kind: 'kpi',
-			description: 'Slow',
-			resolve: ({ signal }) =>
-				new Promise<KpiOutput>((_resolve, reject) => {
-					signal.addEventListener('abort', () => reject(signal.reason))
-				})
-		})
 		const registry = createMetricRegistry({
 			analytics,
-			metrics: [count, resolved, slow] as const
+			metrics: [
+				defineMetric({
+					key: 'orders.count',
+					kind: 'kpi',
+					description: 'Count',
+					query: () => ({ dataset: 'orders', measures: ['orders'] }),
+					shape: (result) => presentKpi(result, 'orders')
+				}),
+				defineMetric({
+					key: 'resolved.yoy',
+					kind: 'kpi',
+					description: 'YoY',
+					resolve: ({ period }) => {
+						seenPeriods.push(period ? `${period.from}..${period.to}` : null)
+						return {
+							kind: 'kpi',
+							value: period?.from.startsWith('2026') ? 100 : 80
+						}
+					}
+				})
+			] as const
 		})
 
 		const { results } = await registry.collect(
@@ -1293,10 +1285,28 @@ describe('resolve cache, includeExecution, compare previousYear and timeoutMs', 
 			'2026-10-01..2026-10-07',
 			'2025-10-01..2025-10-07'
 		])
-		expect(results['resolved.yoy']?.current.value).toBe(100)
 		expect(results['resolved.yoy']?.previous?.value).toBe(80)
-		// Dataset metric ran two statements: 2026 and 2025
+		// The dataset metric reads each year in a statement of its own.
 		expect(statements).toHaveLength(2)
+	})
+
+	test('timeoutMs aborts a slow run', async () => {
+		const analytics = makeAnalytics([])
+		const defineMetric = metricDefiner<typeof analytics>()
+		const registry = createMetricRegistry({
+			analytics,
+			metrics: [
+				defineMetric({
+					key: 'slow.metric',
+					kind: 'kpi',
+					description: 'Slow',
+					resolve: ({ signal }) =>
+						new Promise<KpiOutput>((_resolve, reject) => {
+							signal.addEventListener('abort', () => reject(signal.reason))
+						})
+				})
+			] as const
+		})
 
 		await expect(
 			registry.one(

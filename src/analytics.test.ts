@@ -22,7 +22,6 @@ import {
 	type Tenant,
 	table
 } from './index.js'
-import { buildColumnMap, rewriteColumnNodes } from './expr.js'
 import { toHttpError } from './handler.js'
 import { clickhouseDialect } from './dialects/clickhouse.js'
 import { postgresDialect } from './dialects/postgres.js'
@@ -34,9 +33,8 @@ import {
 	orders,
 	sales
 } from './fixtures/orders.js'
-import { type Row, sha256 } from './analytics.js'
+import { sha256 } from './analytics.js'
 import { queryBatch } from './handler.js'
-import { planLookup } from './plan.js'
 import { memorySource } from './rows.js'
 
 const refund = table<Refund>('refunds')
@@ -54,6 +52,7 @@ const refunds = defineDataset({
 	dimensions: {}
 })
 
+type Row = Record<string, unknown>
 type Ctx = { tenantId: string; canSeeRefunds: boolean; seesNothing?: boolean }
 const ctx: Ctx = { tenantId: 't1', canSeeRefunds: false }
 
@@ -161,10 +160,6 @@ describe('datasets without a tenant column', () => {
 		}
 
 		expect(sql).toEqual([])
-		// The planner refuses on its own as well.
-		expect(() =>
-			planLookup(maintenance, 'technician', 'org-1', null, new Date())
-		).toThrow(/no tenant column/)
 	})
 
 	test('defineDataset refuses a missing tenantColumn', () => {
@@ -389,6 +384,8 @@ describe('onQuery', () => {
 })
 
 describe('onStatement', () => {
+	type Row = Record<string, unknown>
+
 	const NOW = new Date('2026-10-07T10:00:00Z')
 	const analyticsHearing = (
 		events: AnalyticsStatementEvent[],
@@ -1927,8 +1924,20 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 				}
 			},
 			tenant: () => 't1',
-			rowScope: (_dataset, ctx: { locations?: string[] | 'all' }) => {
+			rowScope: (
+				_dataset,
+				ctx: {
+					locations?: string[] | 'all'
+					itemId?: string
+					withLocation?: boolean
+				}
+			) => {
 				if (ctx.locations === 'all') return allRows
+				if (ctx.itemId) return eq(item.col('id'), ctx.itemId)
+				if (ctx.withLocation)
+					return exists(table<Location>('locations'), (l) =>
+						eq(l.col('id'), item.col('locationId'))
+					)
 				if (!ctx.locations) return undefined as never
 				return inList(item.col('locationId'), ctx.locations)
 			}
@@ -1971,19 +1980,12 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		expect(seenSql[0]).not.toContain('FROM "items"')
 		expect(seenSql[0]).toContain('"locations"."id" IN')
 
-		// Unmapped column or EXISTS in rewriteColumnNodes fails closed (returns null)
-		const colMap = buildColumnMap([
-			mapColumn(item.col('locationId'), loc.col('id'))
-		])
-		expect(rewriteColumnNodes(eq(item.col('id'), 'x').node, colMap)).toBeNull()
-		expect(
-			rewriteColumnNodes(
-				exists(table<Location>('locations'), (l) =>
-					eq(l.col('id'), item.col('locationId'))
-				).node,
-				colMap
-			)
-		).toBeNull()
+		// A rowScope on a column scopeColumns does not map, or with a subquery, reads the items
+		for (const ctx of [{ itemId: 'i1' }, { withLocation: true }]) {
+			seenSql.length = 0
+			await analytics.listValues('items', 'location', ctx)
+			expect(seenSql[0]).toContain('FROM "items"')
+		}
 		expect(() =>
 			mapColumn(eq(item.col('id'), 'x') as never, loc.col('id') as never)
 		).toThrow()

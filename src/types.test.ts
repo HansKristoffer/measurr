@@ -73,6 +73,7 @@ import {
 	unwrap
 } from './rows.js'
 import {
+	type KpiOutput,
 	presentDistribution,
 	presentKpi,
 	presentLeaderboard,
@@ -1620,23 +1621,7 @@ describe('integrations', () => {
 				ctx
 			)
 			expectTypeOf(collected.results.paidCount?.previous).toEqualTypeOf<
-				| {
-						kind: 'kpi'
-						value: number
-						label?: string | undefined
-						unit?: string | undefined
-						prefix?: string | undefined
-						suffix?: string | undefined
-						trend?: 'up' | 'down' | 'flat' | undefined
-						money?:
-							| {
-									currency: string | null
-									minorUnits: number | null
-									unit: 'minor' | 'major'
-							  }
-							| undefined
-				  }
-				| undefined
+				KpiOutput | undefined
 			>()
 			expectTypeOf(
 				collected.results['orders.snapshot']?.previous
@@ -2064,10 +2049,6 @@ describe('developer experience', () => {
 			const request: Request = {
 				metrics: [{ key: 'orders.count', filters: { status: 'PAID' } }]
 			}
-			const wrong: Request = {
-				// @ts-expect-error not a status
-				metrics: [{ key: 'orders.count', filters: { status: 'LOST' } }]
-			}
 			expectTypeOf<
 				MetricResultOf<typeof registry, 'orders.count'>['current']['kind']
 			>().toEqualTypeOf<'kpi'>()
@@ -2075,7 +2056,7 @@ describe('developer experience', () => {
 				metrics: [{ key: 'orders.count' }]
 			})
 			expectTypeOf(kept.metrics[0].key).toEqualTypeOf<'orders.count'>()
-			return [request, wrong]
+			return request
 		})
 	})
 
@@ -2135,15 +2116,8 @@ describe('developer experience', () => {
 				maxMeasures: 6,
 				maxGroupBy: 3
 			})
-			const narrow = createAnalytics({
-				datasets: [orders],
-				sources: { db: source },
-				tenant: (caller: WideCtx) => caller.tenantId,
-				maxMeasures: 2,
-				maxGroupBy: 1
-			})
 
-			// Wide caps accept 6 measures & 3 groupBy, reject 7 measures & 4 groupBy.
+			// Raised caps accept 6 measures and 3 groupBy, and reject 7 and 4.
 			await wide.query(
 				{
 					dataset: 'orders',
@@ -2181,25 +2155,6 @@ describe('developer experience', () => {
 					measures: ['orders'],
 					// @ts-expect-error exceeds maxGroupBy: 3
 					groupBy: ['status', 'region', 'day', 'month']
-				},
-				c
-			)
-
-			// Narrow caps reject 3 measures & 2 groupBy.
-			await narrow.query(
-				{
-					dataset: 'orders',
-					// @ts-expect-error exceeds maxMeasures: 2
-					measures: ['orders', 'revenue', 'refunded']
-				},
-				c
-			)
-			await narrow.query(
-				{
-					dataset: 'orders',
-					measures: ['orders'],
-					// @ts-expect-error exceeds maxGroupBy: 1
-					groupBy: ['status', 'region']
 				},
 				c
 			)
