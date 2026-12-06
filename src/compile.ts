@@ -85,6 +85,12 @@ export type SelectStatement = {
 	 */
 	readonly deferrableJoins?: readonly TableRef[] | undefined
 	/**
+	 * When true, the union of all grouped dimensions has a bounded, compact Cartesian product, so
+	 * dialects supporting `parallelGroupingSets` may pre-aggregate at the finest grain in parallel
+	 * even when no single requested grouping set covers all grouped columns.
+	 */
+	readonly parallelGroupingSets?: boolean | undefined
+	/**
 	 * Single-scan adjacent grouped comparison plan: materializes both periods once in a CTE and
 	 * returns top-N current (`__part = 0`), top-N previous (`__part = 1`), and optional grand totals
 	 * (`__part = 2, 3`) via `UNION ALL`.
@@ -201,7 +207,8 @@ export type SqlRenderer = {
 	 */
 	param(
 		value: ParamValue,
-		index: number
+		index: number,
+		inline?: boolean
 	): { placeholder: string; value: unknown } | { literal: string }
 	/**
 	 * The `GROUPING` bitmask over a `GROUPING SETS` statement's grouped expressions, the first
@@ -251,7 +258,8 @@ export type SqlRenderer = {
 		unit: TimeBucketUnit,
 		expr: string,
 		timezone: string,
-		dateOnly?: boolean
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
 	): string
 	/**
 	 * Optional compact native bucket expression (e.g. Postgres `date` / `timestamp`) for `GROUP BY`
@@ -261,7 +269,8 @@ export type SqlRenderer = {
 		unit: TimeBucketUnit,
 		expr: string,
 		timezone: string,
-		dateOnly?: boolean
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
 	): string
 	/** Formats a column produced by `timeBucketRaw` into the canonical string bucket key. */
 	formatTimeBucket?(unit: TimeBucketUnit, column: string): string
@@ -270,7 +279,8 @@ export type SqlRenderer = {
 		part: TimePartName,
 		expr: string,
 		timezone: string,
-		dateOnly?: boolean
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
 	): string
 }
 
@@ -315,6 +325,10 @@ class RenderContext {
 	private readonly values: unknown[] = []
 	/** Deduplicates identical parameters within compatible type contexts (Postgres-enum safe). */
 	private readonly paramPlaceholders = new Map<string, string>()
+	private readonly columnTimeBounds = new Map<
+		string,
+		{ readonly start: Date; readonly end: Date }
+	>()
 
 	constructor(
 		private readonly renderer: SqlRenderer,
@@ -324,6 +338,7 @@ class RenderContext {
 	render(statement: SelectStatement): CompiledStatement {
 		const r = this.renderer
 		const { select, where } = statement
+		this.collectColumnTimeBounds(where)
 		const itemAt = (index: number, clause: string): SelectItem => {
 			const item = select[index]
 			if (!item) {
@@ -387,7 +402,8 @@ class RenderContext {
 					node.unit,
 					this.expr(node.item),
 					node.timezone,
-					node.dateOnly
+					node.dateOnly,
+					this.boundsFor(node.item)
 				)
 			}
 			return this.expr(node)
@@ -398,18 +414,20 @@ class RenderContext {
 				? findSingleDistinctArg(statement, groupedIndexSet)
 				: null
 
+		const canParallelGsShape = Boolean(
+			r.parallelGroupingSets &&
+				hasGroupingSets &&
+				statement.groupingSets &&
+				statement.groupingSets.length >= 2 &&
+				(statement.parallelGroupingSets ||
+					statement.groupingSets.some(
+						(set) => set.length === groupedIndexSet.size
+					))
+		)
 		const needsReagg =
 			groupedIndexSet.size > 0 &&
 			(Boolean(statement.comparisonUnion) ||
-				Boolean(
-					r.parallelGroupingSets &&
-						hasGroupingSets &&
-						statement.groupingSets &&
-						statement.groupingSets.length >= 2 &&
-						statement.groupingSets.some(
-							(set) => set.length === groupedIndexSet.size
-						)
-				) ||
+				canParallelGsShape ||
 				Boolean(
 					r.deferLeafLeftJoins &&
 						!distinctArg &&
@@ -430,14 +448,7 @@ class RenderContext {
 				: []
 
 		const canParallelGroupingSets = Boolean(
-			reaggregatable &&
-				r.parallelGroupingSets &&
-				hasGroupingSets &&
-				statement.groupingSets &&
-				statement.groupingSets.length >= 2 &&
-				statement.groupingSets.some(
-					(set) => set.length === groupedIndexSet.size
-				)
+			reaggregatable && canParallelGsShape
 		)
 
 		let lines: string[]
@@ -834,6 +845,25 @@ class RenderContext {
 			const item = select[i] as SelectItem
 			if (referencesAnyTable(item.node, deferredTables)) continue
 			const alias = r.quote(item.alias)
+			// On day-grain or DATE columns, group by the raw date/day inside the inner scan so
+			// `date_part` runs once per distinct day instead of once per fact row.
+			if (
+				item.node.kind === 'timePart' &&
+				(item.node.dateOnly || item.node.dayGrain)
+			) {
+				innerCols.push(`${this.expr(item.node.item)} AS ${alias}`)
+				innerGroupPositions.push(innerCols.length)
+				outerGroupExprs.set(
+					i,
+					r.timePart(
+						item.node.part,
+						`${innerAlias}.${alias}`,
+						item.node.timezone,
+						item.node.dateOnly
+					)
+				)
+				continue
+			}
 			innerCols.push(`${renderSelectNode(item.node, i)} AS ${alias}`)
 			innerGroupPositions.push(innerCols.length)
 			outerGroupExprs.set(i, `${innerAlias}.${alias}`)
@@ -1354,7 +1384,15 @@ class RenderContext {
 		return `SELECT 1 FROM ${from} WHERE ${this.expr(where)}`
 	}
 
-	private param(value: ParamValue, stringContext = 'literal'): string {
+	private param(
+		value: ParamValue,
+		stringContext = 'literal',
+		inline?: boolean
+	): string {
+		if (inline) {
+			const rendered = this.renderer.param(value, this.values.length + 1, true)
+			if ('literal' in rendered) return rendered.literal
+		}
 		// Dates, booleans, numbers and nulls share a single SQL type across positions.
 		// Strings are scoped by column context so Postgres never conflates an enum column
 		// parameter with a plain text literal.
@@ -1372,7 +1410,7 @@ class RenderContext {
 		const existing = this.paramPlaceholders.get(dedupeKey)
 		if (existing !== undefined) return existing
 
-		const rendered = this.renderer.param(value, this.values.length + 1)
+		const rendered = this.renderer.param(value, this.values.length + 1, inline)
 		if ('literal' in rendered) return rendered.literal
 		this.values.push(rendered.value)
 		this.paramPlaceholders.set(dedupeKey, rendered.placeholder)
@@ -1387,6 +1425,64 @@ class RenderContext {
 		return 'literal'
 	}
 
+	private collectColumnTimeBounds(where: readonly ExprNode[]): void {
+		const raw = new Map<string, { startMs: number; endMs: number }>()
+		const visit = (node: ExprNode): void => {
+			if (node.kind === 'logical' && node.op === 'and') {
+				for (const item of node.items) visit(item)
+				return
+			}
+			if (
+				node.kind !== 'compare' ||
+				node.left.kind !== 'column' ||
+				node.right.kind !== 'param' ||
+				!(node.right.value instanceof Date)
+			) {
+				return
+			}
+			const ms = node.right.value.getTime()
+			const key = `${canonicalJson(node.left.table)}.${node.left.column}`
+			let entry = raw.get(key)
+			if (!entry) {
+				entry = { startMs: -Infinity, endMs: Infinity }
+				raw.set(key, entry)
+			}
+			if (node.op === '>=' || node.op === '>') {
+				if (ms > entry.startMs) entry.startMs = ms
+			} else if (node.op === '<') {
+				if (ms < entry.endMs) entry.endMs = ms
+			} else if (node.op === '<=') {
+				if (ms + 1 < entry.endMs) entry.endMs = ms + 1
+			}
+		}
+		for (const node of where) visit(node)
+		const MAX_SPAN_MS = 800 * 86_400_000
+		for (const [key, { startMs, endMs }] of raw) {
+			if (
+				Number.isFinite(startMs) &&
+				Number.isFinite(endMs) &&
+				endMs > startMs &&
+				endMs - startMs <= MAX_SPAN_MS
+			) {
+				this.columnTimeBounds.set(key, {
+					start: new Date(startMs),
+					end: new Date(endMs)
+				})
+			}
+		}
+	}
+
+	private boundsFor(
+		node: ExprNode
+	): { readonly start: Date; readonly end: Date } | undefined {
+		if (node.kind !== 'column' || this.columnTimeBounds.size === 0) {
+			return undefined
+		}
+		return this.columnTimeBounds.get(
+			`${canonicalJson(node.table)}.${node.column}`
+		)
+	}
+
 	private expr(node: ExprNode, stringContext = 'literal'): string {
 		const r = this.renderer
 
@@ -1394,7 +1490,7 @@ class RenderContext {
 			case 'column':
 				return `${this.quotedAlias(node.table)}.${r.quote(node.column)}`
 			case 'param':
-				return this.param(node.value, stringContext)
+				return this.param(node.value, stringContext, node.inline)
 			case 'minutesAgo':
 				return this.param(new Date(this.now.getTime() - node.minutes * 60_000))
 			case 'compare': {
@@ -1512,14 +1608,16 @@ class RenderContext {
 					node.unit,
 					this.expr(node.item),
 					node.timezone,
-					node.dateOnly
+					node.dateOnly,
+					this.boundsFor(node.item)
 				)
 			case 'timePart':
 				return r.timePart(
 					node.part,
 					this.expr(node.item),
 					node.timezone,
-					node.dateOnly
+					node.dateOnly,
+					this.boundsFor(node.item)
 				)
 		}
 	}

@@ -3,20 +3,20 @@
 exports[`the statements each dialect compiles for a day-grain field postgres: usageDaily by week in Honolulu 1`] = `
 "SELECT to_char("_b"."g_week", 'YYYY-MM-DD') AS "g_week", "_b"."g_weekday", "_b"."m_sprays"
 FROM (
-SELECT (date_trunc('week', ("usage_daily"."day")))::date AS "g_week", CAST(date_part('isodow', ("usage_daily"."day")) AS integer) AS "g_weekday", sum("usage_daily"."sprays") AS "m_sprays"
+SELECT (CASE WHEN ("usage_daily"."day") < '2026-09-21 00:00:00.000' THEN (CASE WHEN ("usage_daily"."day") < '2026-09-14 00:00:00.000' THEN DATE '2026-09-07' ELSE DATE '2026-09-14' END) ELSE (CASE WHEN ("usage_daily"."day") < '2026-09-28 00:00:00.000' THEN DATE '2026-09-21' ELSE DATE '2026-09-28' END) END) AS "g_week", CAST(date_part('isodow', ("usage_daily"."day")) AS integer) AS "g_weekday", sum("usage_daily"."sprays") AS "m_sprays"
 FROM "usage_daily" AS "usage_daily"
-WHERE ("usage_daily"."tenantId" = $1) AND ("usage_daily"."day" >= $2) AND ("usage_daily"."day" < $3) AND ("usage_daily"."day" >= $4)
+WHERE ("usage_daily"."tenantId" = $1) AND ("usage_daily"."day" >= '2026-09-01 00:00:00.000') AND ("usage_daily"."day" < '2026-10-01 00:00:00.000') AND ("usage_daily"."day" >= '2026-09-07 00:00:00.000')
 GROUP BY 1, 2
 ORDER BY "g_week" ASC NULLS LAST, "g_weekday" ASC NULLS LAST
 LIMIT 21
 ) AS "_b"
 ORDER BY "_b"."g_week" ASC NULLS LAST, "_b"."g_weekday" ASC NULLS LAST
--- values: ["A","2026-09-01 00:00:00.000","2026-10-01 00:00:00.000","2026-09-07 00:00:00.000"]
+-- values: ["A"]
 
 SELECT sum("usage_daily"."sprays") AS "m_sprays"
 FROM "usage_daily" AS "usage_daily"
-WHERE ("usage_daily"."tenantId" = $1) AND ("usage_daily"."day" >= $2) AND ("usage_daily"."day" < $3) AND ("usage_daily"."day" >= $4)
--- values: ["A","2026-09-01 00:00:00.000","2026-10-01 00:00:00.000","2026-09-07 00:00:00.000"]"
+WHERE ("usage_daily"."tenantId" = $1) AND ("usage_daily"."day" >= '2026-09-01 00:00:00.000') AND ("usage_daily"."day" < '2026-10-01 00:00:00.000') AND ("usage_daily"."day" >= '2026-09-07 00:00:00.000')
+-- values: ["A"]"
 `;
 
 exports[`the statements each dialect compiles for a day-grain field postgres: usageDates by week in Honolulu 1`] = `
@@ -24,18 +24,18 @@ exports[`the statements each dialect compiles for a day-grain field postgres: us
 FROM (
 SELECT (date_trunc('week', ("usage_dates"."day")::date::timestamp))::date AS "g_week", CAST(date_part('isodow', ("usage_dates"."day")::date) AS integer) AS "g_weekday", sum("usage_dates"."sprays") AS "m_sprays"
 FROM "usage_dates" AS "usage_dates"
-WHERE ("usage_dates"."tenantId" = $1) AND ("usage_dates"."day" >= $2) AND ("usage_dates"."day" < $3) AND ("usage_dates"."day" >= $4)
+WHERE ("usage_dates"."tenantId" = $1) AND ("usage_dates"."day" >= '2026-09-01') AND ("usage_dates"."day" < '2026-10-01') AND ("usage_dates"."day" >= '2026-09-07')
 GROUP BY 1, 2
 ORDER BY "g_week" ASC NULLS LAST, "g_weekday" ASC NULLS LAST
 LIMIT 21
 ) AS "_b"
 ORDER BY "_b"."g_week" ASC NULLS LAST, "_b"."g_weekday" ASC NULLS LAST
--- values: ["A","2026-09-01","2026-10-01","2026-09-07"]
+-- values: ["A"]
 
 SELECT sum("usage_dates"."sprays") AS "m_sprays"
 FROM "usage_dates" AS "usage_dates"
-WHERE ("usage_dates"."tenantId" = $1) AND ("usage_dates"."day" >= $2) AND ("usage_dates"."day" < $3) AND ("usage_dates"."day" >= $4)
--- values: ["A","2026-09-01","2026-10-01","2026-09-07"]"
+WHERE ("usage_dates"."tenantId" = $1) AND ("usage_dates"."day" >= '2026-09-01') AND ("usage_dates"."day" < '2026-10-01') AND ("usage_dates"."day" >= '2026-09-07')
+-- values: ["A"]"
 `;
 
 exports[`the statements each dialect compiles for a day-grain field clickhouse: usageDaily by week in Honolulu 1`] = `

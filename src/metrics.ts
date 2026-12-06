@@ -1000,20 +1000,44 @@ export function createMetricRegistry<
 					`Unknown metric${didYouMeanSuffix(String(key), keys)}`
 				)
 			if (!allowed[index]) return fail('forbidden', 'Access denied')
-			const filters = (metric.filterSchema ?? NO_FILTERS).safeParse(
-				requested.filters ?? {}
-			)
-			if (!filters.success)
-				return fail(
-					'invalid_filters',
-					`Invalid filters: ${filters.error.message}`
-				)
+			let parsedFilters: unknown
+			if (!metric.filterSchema) {
+				const raw = requested.filters
+				if (raw === undefined) {
+					parsedFilters = {}
+				} else if (
+					typeof raw === 'object' &&
+					raw !== null &&
+					!Array.isArray(raw) &&
+					Object.keys(raw).length === 0
+				) {
+					parsedFilters = {}
+				} else {
+					const filters = NO_FILTERS.safeParse(raw)
+					if (!filters.success) {
+						return fail(
+							'invalid_filters',
+							`Invalid filters: ${filters.error.message}`
+						)
+					}
+					parsedFilters = filters.data
+				}
+			} else {
+				const filters = metric.filterSchema.safeParse(requested.filters ?? {})
+				if (!filters.success) {
+					return fail(
+						'invalid_filters',
+						`Invalid filters: ${filters.error.message}`
+					)
+				}
+				parsedFilters = filters.data
+			}
 			return {
 				key,
 				requestKey,
 				metric,
 				metricRun: runOver(metric, {
-					filters: filters.data,
+					filters: parsedFilters,
 					bucket,
 					granularity,
 					ctx

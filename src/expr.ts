@@ -71,7 +71,12 @@ export type ExprNode =
 			readonly table: TableRef
 			readonly column: string
 	  }
-	| { readonly kind: 'param'; readonly value: ParamValue }
+	| {
+			readonly kind: 'param'
+			readonly value: ParamValue
+			/** True only for internally-resolved period/partition bounds safe to inline as SQL literals. */
+			readonly inline?: true | undefined
+	  }
 	| {
 			readonly kind: 'compare'
 			readonly op: CompareOp
@@ -166,6 +171,8 @@ export type ExprNode =
 			readonly item: ExprNode
 			readonly timezone: string
 			readonly dateOnly?: boolean | undefined
+			/** True when the source time field has `grain: 'day'` (low distinct-value cardinality). */
+			readonly dayGrain?: true | undefined
 	  }
 	/** The moment the query runs, minus `minutes`; rendered as a timestamp parameter. */
 	| { readonly kind: 'minutesAgo'; readonly minutes: number }
@@ -1121,10 +1128,66 @@ export function forEachChild(
 	}
 }
 
-/** Visits every node in a tree, depth first. */
+/** Visits every node in a tree, depth first (inlined to avoid per-node closure allocations). */
 export function walk(node: ExprNode, visit: (node: ExprNode) => void): void {
 	visit(node)
-	forEachChild(node, (child) => walk(child, visit))
+	switch (node.kind) {
+		case 'column':
+		case 'param':
+		case 'minutesAgo':
+			return
+		case 'compare':
+		case 'arithmetic':
+			walk(node.left, visit)
+			walk(node.right, visit)
+			return
+		case 'duration':
+			walk(node.end, visit)
+			walk(node.start, visit)
+			return
+		case 'logical':
+		case 'coalesce': {
+			const items = node.items
+			for (let i = 0; i < items.length; i++) walk(items[i] as ExprNode, visit)
+			return
+		}
+		case 'not':
+		case 'isNull':
+		case 'lower':
+		case 'toText':
+		case 'like':
+		case 'jsonField':
+		case 'timeBucket':
+		case 'timePart':
+			walk(node.item, visit)
+			return
+		case 'in':
+		case 'arrayOp': {
+			walk(node.item, visit)
+			const vals = node.values
+			for (let i = 0; i < vals.length; i++) walk(vals[i] as ExprNode, visit)
+			return
+		}
+		case 'case': {
+			const branches = node.branches
+			for (let i = 0; i < branches.length; i++) {
+				const b = branches[i]
+				if (b) {
+					walk(b.when, visit)
+					walk(b.result, visit)
+				}
+			}
+			if (node.otherwise) walk(node.otherwise, visit)
+			return
+		}
+		case 'aggregate':
+			if (node.arg) walk(node.arg, visit)
+			if (node.where) walk(node.where, visit)
+			return
+		case 'exists':
+			walk(node.where, visit)
+			return
+	}
 }
 
 /** A plain column node. */
@@ -1287,44 +1350,176 @@ export function someNode(
 	predicate: (node: ExprNode) => boolean
 ): boolean {
 	if (predicate(node)) return true
-	let found = false
-	forEachChild(node, (child) => {
-		found ||= someNode(child, predicate)
-	})
-	return found
+	switch (node.kind) {
+		case 'column':
+		case 'param':
+		case 'minutesAgo':
+			return false
+		case 'compare':
+		case 'arithmetic':
+			return someNode(node.left, predicate) || someNode(node.right, predicate)
+		case 'duration':
+			return someNode(node.end, predicate) || someNode(node.start, predicate)
+		case 'logical':
+		case 'coalesce': {
+			const items = node.items
+			for (let i = 0; i < items.length; i++) {
+				if (someNode(items[i] as ExprNode, predicate)) return true
+			}
+			return false
+		}
+		case 'not':
+		case 'isNull':
+		case 'lower':
+		case 'toText':
+		case 'like':
+		case 'jsonField':
+		case 'timeBucket':
+		case 'timePart':
+			return someNode(node.item, predicate)
+		case 'in':
+		case 'arrayOp': {
+			if (someNode(node.item, predicate)) return true
+			const vals = node.values
+			for (let i = 0; i < vals.length; i++) {
+				if (someNode(vals[i] as ExprNode, predicate)) return true
+			}
+			return false
+		}
+		case 'case': {
+			const branches = node.branches
+			for (let i = 0; i < branches.length; i++) {
+				const b = branches[i]
+				if (
+					b &&
+					(someNode(b.when, predicate) || someNode(b.result, predicate))
+				) {
+					return true
+				}
+			}
+			return node.otherwise ? someNode(node.otherwise, predicate) : false
+		}
+		case 'aggregate':
+			return (
+				(node.arg !== null && someNode(node.arg, predicate)) ||
+				(node.where !== null && someNode(node.where, predicate))
+			)
+		case 'exists':
+			return someNode(node.where, predicate)
+	}
 }
+
+const hasExistsCache = new WeakMap<ExprNode, boolean>()
 
 /**
  * True when the tree holds an `exists` subquery. Joined tables' `ON` clauses are not part of
  * the tree: a column brings its join along, so check those where joins are rendered.
  */
 export function hasExists(node: ExprNode | null | undefined): boolean {
-	return node ? someNode(node, (inner) => inner.kind === 'exists') : false
+	if (!node) return false
+	const cached = hasExistsCache.get(node)
+	if (cached !== undefined) return cached
+	const result = someNode(node, (inner) => inner.kind === 'exists')
+	hasExistsCache.set(node, result)
+	return result
 }
 
 const canonicalExprCache = new WeakMap<object, string>()
+const canonicalTableCache = new WeakMap<TableRef, string>()
+
+function canonicalTableRef(ref: TableRef): string {
+	let cached = canonicalTableCache.get(ref)
+	if (cached === undefined) {
+		cached = JSON.stringify([ref.schema ?? null, ref.name, ref.alias ?? null])
+		canonicalTableCache.set(ref, cached)
+	}
+	return cached
+}
+
+function canonicalArray(items: readonly unknown[]): string {
+	let out = '['
+	for (let i = 0; i < items.length; i++) {
+		if (i > 0) out += ','
+		out += canonicalJson(items[i])
+	}
+	return `${out}]`
+}
+
+function canonicalExprNode(node: ExprNode): string | null {
+	switch (node.kind) {
+		case 'column':
+			return `{"column":${JSON.stringify(node.column)},"kind":"column","table":${canonicalTableRef(node.table)}}`
+		case 'param':
+			return `{${node.inline !== undefined ? `"inline":${node.inline ? 'true' : 'false'},` : ''}"kind":"param","value":${canonicalJson(node.value)}}`
+		case 'compare':
+			return `{"kind":"compare","left":${canonicalJson(node.left)},"op":${JSON.stringify(node.op)},"right":${canonicalJson(node.right)}}`
+		case 'logical':
+			return `{"items":${canonicalArray(node.items)},"kind":"logical","op":"${node.op}"}`
+		case 'not':
+			return `{"item":${canonicalJson(node.item)},"kind":"not"}`
+		case 'isNull':
+			return `{"item":${canonicalJson(node.item)},"kind":"isNull","negated":${node.negated ? 'true' : 'false'}}`
+		case 'in':
+			return `{"item":${canonicalJson(node.item)},"kind":"in","negated":${node.negated ? 'true' : 'false'},"values":${canonicalArray(node.values)}}`
+		case 'coalesce':
+			return `{"items":${canonicalArray(node.items)},"kind":"coalesce"}`
+		case 'arithmetic':
+			return `{"kind":"arithmetic","left":${canonicalJson(node.left)},"op":"${node.op}","right":${canonicalJson(node.right)}}`
+		case 'lower':
+			return `{"item":${canonicalJson(node.item)},"kind":"lower"}`
+		case 'toText':
+			return `{"item":${canonicalJson(node.item)},"kind":"toText"}`
+		case 'aggregate':
+			return `{"arg":${canonicalJson(node.arg)},"fn":"${node.fn}","kind":"aggregate",${node.percentile !== undefined ? `"percentile":${canonicalJson(node.percentile)},` : ''}"where":${canonicalJson(node.where)}}`
+		case 'exists':
+			return `{"kind":"exists","negated":${node.negated ? 'true' : 'false'},"table":${canonicalTableRef(node.table)},"where":${canonicalJson(node.where)}}`
+		case 'timeBucket':
+			return `{${node.dateOnly !== undefined ? `"dateOnly":${node.dateOnly ? 'true' : 'false'},` : ''}"item":${canonicalJson(node.item)},"kind":"timeBucket","timezone":${JSON.stringify(node.timezone)},"unit":"${node.unit}"}`
+		case 'timePart':
+			return `{${node.dateOnly !== undefined ? `"dateOnly":${node.dateOnly ? 'true' : 'false'},` : ''}${node.dayGrain !== undefined ? `"dayGrain":${node.dayGrain ? 'true' : 'false'},` : ''}"item":${canonicalJson(node.item)},"kind":"timePart","part":"${node.part}","timezone":${JSON.stringify(node.timezone)}}`
+		default:
+			return null
+	}
+}
 
 /** Deterministic JSON with sorted keys, for comparing expressions (a joined table by name). */
 export function canonicalJson(value: unknown): string {
 	if (value === null) return 'null'
+	if (typeof value === 'boolean') return value ? 'true' : 'false'
+	if (typeof value === 'number') {
+		return Number.isFinite(value) ? String(value) : 'null'
+	}
 	if (typeof value !== 'object') return JSON.stringify(value) ?? 'undefined'
-	if (value instanceof Date) return JSON.stringify(value.toISOString())
-	if (Array.isArray(value)) return `[${value.map(canonicalJson).join(',')}]`
+	if (value instanceof Date) return `"${value.toISOString()}"`
+	if (Array.isArray(value)) return canonicalArray(value)
 	// A joined table's `join.on` refers back to the table.
 	if ('name' in value && 'alias' in value && 'join' in value) {
-		const ref = value as TableRef
-		return JSON.stringify([ref.schema ?? null, ref.name, ref.alias ?? null])
+		return canonicalTableRef(value as TableRef)
 	}
 	// Immutable ExprNode AST objects are hashed repeatedly by the planner/compiler.
-	const isExprNode = 'kind' in value
+	const isExprNode = 'kind' in value && !('label' in value)
 	if (isExprNode) {
 		const cached = canonicalExprCache.get(value)
 		if (cached !== undefined) return cached
+		const fast = canonicalExprNode(value as ExprNode)
+		if (fast !== null) {
+			canonicalExprCache.set(value, fast)
+			return fast
+		}
 	}
-	const entries = Object.entries(value)
-		.filter(([, item]) => item !== undefined)
-		.sort(([a], [b]) => (a < b ? -1 : 1))
-	const out = `{${entries.map(([key, item]) => `${JSON.stringify(key)}:${canonicalJson(item)}`).join(',')}}`
+	const keys = Object.keys(value).sort()
+	let out = '{'
+	let first = true
+	const rec = value as Record<string, unknown>
+	for (let i = 0; i < keys.length; i++) {
+		const key = keys[i] as string
+		const item = rec[key]
+		if (item === undefined) continue
+		if (!first) out += ','
+		first = false
+		out += `${JSON.stringify(key)}:${canonicalJson(item)}`
+	}
+	out += '}'
 	if (isExprNode) canonicalExprCache.set(value, out)
 	return out
 }

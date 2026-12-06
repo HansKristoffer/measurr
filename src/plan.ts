@@ -216,11 +216,14 @@ export function timeBound(
 		kind: 'compare',
 		op,
 		left: field.column,
-		right: param(
-			field.columnType === 'date'
-				? localDate(at, fieldZone(field, timezone))
-				: at
-		)
+		right: {
+			kind: 'param',
+			value:
+				field.columnType === 'date'
+					? localDate(at, fieldZone(field, timezone))
+					: at,
+			inline: true
+		}
 	}
 }
 
@@ -659,6 +662,7 @@ function dimensionNodes(
 		case 'timePart': {
 			const field = timeFieldOf(dataset, entry.time)
 			const dateOnly = field.columnType === 'date'
+			const dayGrain = field.grain === 'day'
 			const zone = fieldZone(field, timezone)
 			return {
 				key:
@@ -675,7 +679,8 @@ function dimensionNodes(
 								part: entry.part,
 								item: field.column,
 								timezone: zone,
-								...(dateOnly && { dateOnly: true })
+								...(dateOnly && { dateOnly: true }),
+								...(dayGrain && { dayGrain: true })
 							},
 				label: null,
 				virtualJoin: null
@@ -817,7 +822,7 @@ export function withPartitionBounds(
 					kind: 'compare',
 					op: '>=',
 					left: day,
-					right: param(addDays(start, -1))
+					right: { kind: 'param', value: addDays(start, -1), inline: true }
 				})
 			}
 			if (end) {
@@ -825,7 +830,7 @@ export function withPartitionBounds(
 					kind: 'compare',
 					op: '<=',
 					left: day,
-					right: param(addDays(end, 1))
+					right: { kind: 'param', value: addDays(end, 1), inline: true }
 				})
 			}
 		}

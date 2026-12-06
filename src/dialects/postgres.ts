@@ -5,9 +5,39 @@ import {
 	decodeNumber,
 	renderStatement
 } from '../compile.js'
+import {
+	type IsoDate,
+	dstOffsetSegments,
+	timeBucketIntervals
+} from '../period.js'
 
 /** A Postgres string literal. */
 const stringLiteral = (value: string) => `'${value.replaceAll("'", "''")}'`
+
+function formatInterval(offsetSeconds: number): string {
+	return offsetSeconds % 60 === 0
+		? `INTERVAL '${offsetSeconds / 60} minutes'`
+		: `INTERVAL '${offsetSeconds} seconds'`
+}
+
+function buildBucketCaseTree(
+	expr: string,
+	buckets: readonly { readonly key: IsoDate; readonly start: Date }[],
+	lo: number,
+	hi: number,
+	fmtTs: (d: Date) => string,
+	asText: boolean
+): string {
+	if (lo === hi) {
+		const key = buckets[lo]?.key as string
+		return asText ? `${stringLiteral(key)}::text` : `DATE ${stringLiteral(key)}`
+	}
+	const mid = (lo + hi) >> 1
+	const split = fmtTs((buckets[mid + 1] as { readonly start: Date }).start)
+	const left = buildBucketCaseTree(expr, buckets, lo, mid, fmtTs, asText)
+	const right = buildBucketCaseTree(expr, buckets, mid + 1, hi, fmtTs, asText)
+	return `(CASE WHEN ${expr} < ${split} THEN ${left} ELSE ${right} END)`
+}
 
 /** Formats uniform strings or finite numbers as an untyped Postgres array literal (`{"a","b"}`). */
 function pgArrayLiteral(values: readonly (string | number)[]): string {
@@ -28,6 +58,12 @@ export type PostgresDialectOptions = {
 	 *   `DateTime` creates.
 	 */
 	timestamps?: 'timestamptz' | 'utc'
+	/**
+	 * Inline internally-resolved period and partition time bounds as SQL string literals so
+	 * Postgres always uses exact column histograms and plan-time partition pruning even on
+	 * generic prepared plans. Defaults to `true`.
+	 */
+	inlineTimeBounds?: boolean
 }
 
 /**
@@ -37,21 +73,106 @@ export type PostgresDialectOptions = {
  */
 export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 	const timestamps = options.timestamps ?? 'timestamptz'
+	const inlineTimeBounds = options.inlineTimeBounds ?? true
 
-	const local = (expr: string, timezone: string) =>
-		timestamps === 'utc'
-			? timezone === 'UTC'
-				? `(${expr})`
-				: `((${expr}) AT TIME ZONE 'UTC' AT TIME ZONE ${stringLiteral(timezone)})`
-			: `((${expr}) AT TIME ZONE ${stringLiteral(timezone)})`
+	const fmtBoundTs = (d: Date) => {
+		const iso = d.toISOString()
+		return stringLiteral(
+			timestamps === 'utc' ? iso.replace('T', ' ').replace('Z', '') : iso
+		)
+	}
+
+	const local = (
+		expr: string,
+		timezone: string,
+		bounds?: { readonly start: Date; readonly end: Date }
+	) => {
+		if (timestamps === 'utc') {
+			if (timezone === 'UTC') return `(${expr})`
+			if (inlineTimeBounds && bounds) {
+				const segments = dstOffsetSegments(bounds.start, bounds.end, timezone)
+				if (segments) {
+					if (segments.length === 1) {
+						const off = segments[0]?.offsetSeconds ?? 0
+						return off === 0
+							? `(${expr})`
+							: `((${expr}) + ${formatInterval(off)})`
+					}
+					const whens = segments
+						.slice(0, -1)
+						.map(
+							(s) =>
+								`WHEN (${expr}) < ${fmtBoundTs(s.until as Date)} THEN ${formatInterval(s.offsetSeconds)}`
+						)
+						.join(' ')
+					const lastOff = segments[segments.length - 1]?.offsetSeconds ?? 0
+					return `((${expr}) + (CASE ${whens} ELSE ${formatInterval(lastOff)} END))`
+				}
+			}
+			return `((${expr}) AT TIME ZONE 'UTC' AT TIME ZONE ${stringLiteral(timezone)})`
+		}
+		return `((${expr}) AT TIME ZONE ${stringLiteral(timezone)})`
+	}
+
+	const coarseBucketTree = (
+		unit: string,
+		expr: string,
+		timezone: string,
+		bounds: { readonly start: Date; readonly end: Date } | undefined,
+		asText: boolean
+	): string | null => {
+		if (
+			!inlineTimeBounds ||
+			!bounds ||
+			(unit !== 'week' &&
+				unit !== 'month' &&
+				unit !== 'quarter' &&
+				unit !== 'year')
+		) {
+			return null
+		}
+		const buckets = timeBucketIntervals(
+			bounds.start,
+			bounds.end,
+			unit,
+			timezone
+		)
+		if (!buckets) return null
+		return buildBucketCaseTree(
+			`(${expr})`,
+			buckets,
+			0,
+			buckets.length - 1,
+			fmtBoundTs,
+			asText
+		)
+	}
 
 	const renderer: SqlRenderer = {
 		name: 'postgres',
 		hashCountDistinct: true,
 		parallelGroupingSets: true,
 		deferLeafLeftJoins: true,
-		quote: (identifier) => `"${identifier.replaceAll('"', '""')}"`,
-		param(value, index) {
+		quote: (identifier) =>
+			identifier.includes('"')
+				? `"${identifier.replaceAll('"', '""')}"`
+				: `"${identifier}"`,
+		param(value, index, inline) {
+			if (inline && inlineTimeBounds) {
+				if (value instanceof Date) {
+					const iso = value.toISOString()
+					return {
+						literal: stringLiteral(
+							timestamps === 'utc'
+								? iso.replace('T', ' ').replace('Z', '')
+								: iso
+						)
+					}
+				}
+				if (typeof value === 'string') {
+					return { literal: stringLiteral(value) }
+				}
+			}
 			const placeholder = `$${index}`
 			if (!(value instanceof Date)) return { placeholder, value }
 
@@ -127,34 +248,42 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 			const ph = bindArray(pgArrayLiteral(values))
 			return `(${item} ${negated ? '<> ALL' : '= ANY'}(${ph}))`
 		},
-		timeBucket: (unit, expr, timezone, dateOnly) =>
-			dateOnly
-				? unit === 'day'
+		timeBucket: (unit, expr, timezone, dateOnly, bounds) => {
+			if (dateOnly) {
+				return unit === 'day'
 					? `to_char((${expr})::date, 'YYYY-MM-DD')`
 					: `to_char(date_trunc('${unit}', (${expr})::date::timestamp), 'YYYY-MM-DD')`
-				: unit === 'hour'
-					? `to_char(date_trunc('hour', ${local(expr, timezone)}), 'YYYY-MM-DD"T"HH24:00')`
-					: unit === 'day'
-						? `to_char((${local(expr, timezone)})::date, 'YYYY-MM-DD')`
-						: `to_char(date_trunc('${unit}', ${local(expr, timezone)}), 'YYYY-MM-DD')`,
-		timeBucketRaw: (unit, expr, timezone, dateOnly) =>
-			dateOnly
-				? unit === 'day'
+			}
+			const tree = coarseBucketTree(unit, expr, timezone, bounds, true)
+			if (tree) return tree
+			return unit === 'hour'
+				? `to_char(date_trunc('hour', ${local(expr, timezone, bounds)}), 'YYYY-MM-DD"T"HH24:00')`
+				: unit === 'day'
+					? `to_char((${local(expr, timezone, bounds)})::date, 'YYYY-MM-DD')`
+					: `to_char(date_trunc('${unit}', ${local(expr, timezone, bounds)}), 'YYYY-MM-DD')`
+		},
+		timeBucketRaw: (unit, expr, timezone, dateOnly, bounds) => {
+			if (dateOnly) {
+				return unit === 'day'
 					? `(${expr})::date`
 					: `(date_trunc('${unit}', (${expr})::date::timestamp))::date`
-				: unit === 'hour'
-					? `date_trunc('hour', ${local(expr, timezone)})`
-					: unit === 'day'
-						? `(${local(expr, timezone)})::date`
-						: `(date_trunc('${unit}', ${local(expr, timezone)}))::date`,
+			}
+			const tree = coarseBucketTree(unit, expr, timezone, bounds, false)
+			if (tree) return tree
+			return unit === 'hour'
+				? `date_trunc('hour', ${local(expr, timezone, bounds)})`
+				: unit === 'day'
+					? `(${local(expr, timezone, bounds)})::date`
+					: `(date_trunc('${unit}', ${local(expr, timezone, bounds)}))::date`
+		},
 		formatTimeBucket: (unit, col) =>
 			unit === 'hour'
 				? `to_char(${col}, 'YYYY-MM-DD"T"HH24:00')`
 				: `to_char(${col}, 'YYYY-MM-DD')`,
-		timePart: (part, expr, timezone, dateOnly) =>
+		timePart: (part, expr, timezone, dateOnly, bounds) =>
 			dateOnly
 				? `CAST(date_part('${part}', (${expr})::date) AS integer)`
-				: `CAST(date_part('${part}', ${local(expr, timezone)}) AS integer)`
+				: `CAST(date_part('${part}', ${local(expr, timezone, bounds)}) AS integer)`
 	}
 
 	return {

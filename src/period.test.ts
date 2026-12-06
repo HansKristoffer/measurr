@@ -5,12 +5,14 @@ import {
 	bucketKeyOf,
 	bucketStarts,
 	comparisonPeriod,
+	dstOffsetSegments,
 	hasWholeHourOffsets,
 	localDate,
 	localHour,
 	resolvePeriod,
 	startOfLocalDay,
-	startOfLocalHour
+	startOfLocalHour,
+	timeBucketIntervals
 } from './period.js'
 import * as measurr from './index.js'
 
@@ -431,5 +433,113 @@ describe('periods', () => {
 		)
 		expect(fallBackEnd.op).toBe('<')
 		expect(fallBackEnd.at.toISOString()).toBe('2026-10-25T02:00:00.000Z')
+	})
+
+	test('timeBucketIntervals enumerates exact DST-aware boundaries and respects maxBuckets', () => {
+		const tz = 'Europe/Copenhagen'
+		// Spans Oct 2026 DST fall-back (Oct 25: UTC+2 -> UTC+1)
+		const octNov = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-11-30' },
+			tz,
+			NOW
+		)
+		const months = timeBucketIntervals(octNov.start, octNov.end, 'month', tz)
+		expect(months?.map((m) => [m.key, m.start.toISOString()])).toEqual([
+			['2026-10-01', '2026-09-30T22:00:00.000Z'],
+			['2026-11-01', '2026-10-31T23:00:00.000Z']
+		])
+		// Verify every split instant matches bucketKeyOf on both sides (-1ms and exact)
+		for (let i = 1; i < (months?.length ?? 0); i++) {
+			const prev = months?.[i - 1]
+			const curr = months?.[i]
+			if (!prev || !curr) continue
+			expect(bucketKeyOf(new Date(curr.start.getTime() - 1), 'month', tz)).toBe(
+				prev.key
+			)
+			expect(bucketKeyOf(curr.start, 'month', tz)).toBe(curr.key)
+		}
+
+		// Single-bucket span
+		const single = timeBucketIntervals(
+			startOfLocalDay('2026-10-05', tz),
+			startOfLocalDay('2026-10-08', tz),
+			'week',
+			tz
+		)
+		expect(single?.map((b) => b.key)).toEqual(['2026-10-05'])
+
+		// Exceeding maxBuckets or empty/inverted span returns null
+		expect(
+			timeBucketIntervals(octNov.start, octNov.end, 'week', tz, 3)
+		).toBeNull()
+		expect(
+			timeBucketIntervals(octNov.end, octNov.start, 'month', tz)
+		).toBeNull()
+	})
+
+	test('dstOffsetSegments finds exact DST transition instants and constant offsets', () => {
+		// UTC and fixed-offset non-hour zone (Asia/Kolkata UTC+5:30 = 19800s)
+		const week = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-10-07' },
+			'UTC',
+			NOW
+		)
+		expect(dstOffsetSegments(week.start, week.end, 'UTC')).toEqual([
+			{ until: null, offsetSeconds: 0 }
+		])
+		expect(dstOffsetSegments(week.start, week.end, 'Asia/Kolkata')).toEqual([
+			{ until: null, offsetSeconds: 19_800 }
+		])
+
+		// Copenhagen summer (single segment +7200s)
+		const cphSummer = resolvePeriod(
+			{ from: '2026-10-01', to: '2026-10-15' },
+			'Europe/Copenhagen',
+			NOW
+		)
+		expect(
+			dstOffsetSegments(cphSummer.start, cphSummer.end, 'Europe/Copenhagen')
+		).toEqual([{ until: null, offsetSeconds: 7_200 }])
+
+		// Copenhagen fall-back (Oct 25 2026 01:00:00Z: +7200s -> +3600s)
+		const cphFall = dstOffsetSegments(
+			new Date('2026-10-20T00:00:00.000Z'),
+			new Date('2026-10-30T00:00:00.000Z'),
+			'Europe/Copenhagen'
+		)
+		expect(cphFall).toEqual([
+			{ until: new Date('2026-10-25T01:00:00.000Z'), offsetSeconds: 7_200 },
+			{ until: null, offsetSeconds: 3_600 }
+		])
+
+		// Transition exactly at exclusive `end` does NOT emit a spurious trailing segment
+		expect(
+			dstOffsetSegments(
+				new Date('2026-10-20T00:00:00.000Z'),
+				new Date('2026-10-25T01:00:00.000Z'),
+				'Europe/Copenhagen'
+			)
+		).toEqual([{ until: null, offsetSeconds: 7_200 }])
+
+		// Auckland spring-forward (Sep 27 2026: UTC+12 -> UTC+13)
+		const aklSpring = dstOffsetSegments(
+			new Date('2026-09-20T00:00:00.000Z'),
+			new Date('2026-10-01T00:00:00.000Z'),
+			'Pacific/Auckland'
+		)
+		expect(aklSpring).toEqual([
+			{ until: new Date('2026-09-26T14:00:00.000Z'), offsetSeconds: 43_200 },
+			{ until: null, offsetSeconds: 46_800 }
+		])
+
+		// Exceeding maxSegments returns null
+		expect(
+			dstOffsetSegments(
+				new Date('2026-01-01T00:00:00.000Z'),
+				new Date('2027-12-31T00:00:00.000Z'),
+				'Europe/Copenhagen',
+				2
+			)
+		).toBeNull()
 	})
 })

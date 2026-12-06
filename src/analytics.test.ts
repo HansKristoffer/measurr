@@ -576,9 +576,8 @@ describe('partitionDate and lookupPeriod', () => {
 
 		// Copenhagen days: from 2026-09-30T22:00Z up to 2026-10-03T22:00Z.
 		expect(statement?.text).toContain(
-			'("events"."day" >= $4) AND ("events"."day" <= $5)'
+			'("events"."day" >= \'2026-09-29\') AND ("events"."day" <= \'2026-10-04\')'
 		)
-		expect(statement?.values.slice(3)).toEqual(['2026-09-29', '2026-10-04'])
 	})
 
 	test('a comparison and a batch bound the partitions by the span they read', async () => {
@@ -601,12 +600,13 @@ describe('partitionDate and lookupPeriod', () => {
 		)
 
 		for (const statement of statements) {
-			expect(statement.text).toContain('"events"."day" >= $')
-			expect(statement.text).toContain('"events"."day" <= $')
+			expect(statement.text).toContain('"events"."day" >= \'')
+			expect(statement.text).toContain('"events"."day" <= \'')
 		}
 		// The comparison reads 2026-09-28 to 2026-10-03 in Copenhagen.
 		const compared = statements.find((s) => s.text.includes('"p_events"'))
-		expect(compared?.values.slice(-2)).toEqual(['2026-09-26', '2026-10-04'])
+		expect(compared?.text).toContain('"events"."day" >= \'2026-09-26\'')
+		expect(compared?.text).toContain('"events"."day" <= \'2026-10-04\'')
 	})
 
 	test('explain and explainRows show the partition bounds query and rows run with', async () => {
@@ -629,17 +629,17 @@ describe('partitionDate and lookupPeriod', () => {
 		) => statements.map(({ text, values }) => ({ text, values: [...values] }))
 
 		const queried = await ran(() => sql.query(grouped, ctx))
-		expect(queried[0]?.text).toContain('"events"."day" >= $')
+		expect(queried[0]?.text).toContain('"events"."day" >= \'')
 		expect(shown(await sql.explain(grouped, ctx))).toEqual(queried)
 
 		const rowsQuery = { dataset: 'events', period } as const
 		const listed = await ran(() => sql.rows(rowsQuery, ctx))
-		expect(listed[0]?.text).toContain('"events"."day" >= $')
+		expect(listed[0]?.text).toContain('"events"."day" >= \'')
 		expect(shown(await sql.explainRows(rowsQuery, ctx))).toEqual(listed)
 	})
 
 	const lookupsOver = (dataset: typeof events) => {
-		const lookups: unknown[][] = []
+		const lookups: { text: string; values: unknown[] }[] = []
 		const analytics = createAnalytics({
 			datasets: [dataset],
 			sources: {
@@ -647,7 +647,10 @@ describe('partitionDate and lookupPeriod', () => {
 					dialect: postgresDialect(),
 					execute: async (statement) => {
 						if (!statement.text.includes('AS "label"')) return []
-						lookups.push([...statement.values])
+						lookups.push({
+							text: statement.text,
+							values: [...statement.values]
+						})
 						return [{ key: 'u1', label: 'Front desk' }]
 					}
 				}
@@ -716,13 +719,13 @@ describe('partitionDate and lookupPeriod', () => {
 		const lookups = texts.filter((text) => text.includes('AS "label"'))
 		expect(lookups).toHaveLength(2)
 		for (const text of lookups) {
-			expect(text).toContain('"events"."at" >= $')
-			expect(text).toContain('"events"."day" >= $')
+			expect(text).toContain('"events"."at" >= \'')
+			expect(text).toContain('"events"."day" >= \'')
 		}
 		// The last 7 Copenhagen days: 1 to 7 October.
-		expect(values[0]).toContain('2026-09-29')
-		expect(values[0]).toContain(
-			new Date('2026-09-30T22:00:00.000Z').toISOString()
+		expect(lookups[0]).toContain("'2026-09-29'")
+		expect(lookups[0]).toContain(
+			`'${new Date('2026-09-30T22:00:00.000Z').toISOString()}'`
 		)
 	})
 
@@ -2479,11 +2482,30 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 				dataset: 'orders',
 				measures: ['orders'],
 				filters: [{ dimension: 'status', op: 'bogus', values: ['PAID'] }]
+			},
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['status'],
+				groupingSets: Array.from({ length: 33 }, () => ['status'])
 			}
 		]) {
 			await expect(app.query(bad as never, {})).rejects.toMatchObject({
 				code: 'invalid_query'
 			})
 		}
+
+		// Valid groupingSets query uses fastParseQuery + fast cache validation cleanly
+		const gsQuery = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			groupBy: ['status'] as const,
+			groupingSets: [['status'] as const, [] as const],
+			period: { last: { days: 30 } }
+		}
+		const gs1 = await app.query(gsQuery, {})
+		const gs2 = await app.query(gsQuery, {})
+		expect(gs2).toEqual(gs1)
+		expect(gs1.groupingSets).toHaveLength(2)
 	})
 })

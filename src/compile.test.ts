@@ -429,8 +429,8 @@ describe('planner rules', () => {
 		// No date_trunc in WHERE, which no index could serve.
 		expect(statement?.text).not.toContain('date_trunc')
 		// max(1 Oct, 3 Oct) .. min(8 Oct, 11 Oct), in Copenhagen (UTC+2).
-		expect(statement?.values).toContain('2026-10-02T22:00:00.000Z')
-		expect(statement?.values).toContain('2026-10-07T22:00:00.000Z')
+		expect(statement?.text).toContain("'2026-10-02T22:00:00.000Z'")
+		expect(statement?.text).toContain("'2026-10-07T22:00:00.000Z'")
 	})
 
 	test('totals of a many-to-many grouping do not join the link table', async () => {
@@ -468,8 +468,8 @@ describe('planner rules', () => {
 			ctx
 		)
 		// 2026-10-06 in Copenhagen (UTC+2) starts at 22:00 UTC the day before.
-		expect(statement?.values).toContain('2026-10-05T22:00:00.000Z')
-		expect(statement?.values).toContain('2026-10-06T22:00:00.000Z')
+		expect(statement?.text).toContain("'2026-10-05T22:00:00.000Z'")
+		expect(statement?.text).toContain("'2026-10-06T22:00:00.000Z'")
 
 		await expect(
 			analytics.explain(
@@ -860,8 +860,8 @@ describe('tables with their own naming, and text matching', () => {
 		expect(stmts).toHaveLength(2)
 		expect(stmts[0]?.text).toContain('"tickets"."priority" > $')
 		expect(stmts[1]?.text).toContain('"tickets"."priority" > $')
-		expect(stmts[0]?.values).toContain('2026-10-01T00:00:00.000Z')
-		expect(stmts[1]?.values).toContain('2025-10-01T00:00:00.000Z')
+		expect(stmts[0]?.text).toContain("'2026-10-01T00:00:00.000Z'")
+		expect(stmts[1]?.text).toContain("'2025-10-01T00:00:00.000Z'")
 	})
 })
 
@@ -935,10 +935,12 @@ describe('SQL engine compiler optimizations', () => {
 	})
 
 	test('deduplicates repeated parameters while keeping cross-column string bindings separate for Postgres enum safety', async () => {
-		const analytics = analyticsFor(postgresDialect())
+		const parameterized = analyticsFor(
+			postgresDialect({ inlineTimeBounds: false })
+		)
 
-		// Same column + same value + repeated Date boundary -> deduplicated cleanly
-		const [compared] = await analytics.explain(
+		// Same column + same value + repeated Date boundary (when inlineTimeBounds is false) -> deduplicated cleanly
+		const [compared] = await parameterized.explain(
 			{
 				dataset: 'orders',
 				measures: ['orders', 'paidShare', 'refundRate'],
@@ -953,6 +955,7 @@ describe('SQL engine compiler optimizations', () => {
 		).length
 		expect(boundaryCount).toBe(1)
 
+		const analytics = analyticsFor(postgresDialect())
 		// Identical string value compared against two different columns (tenantId vs status)
 		// MUST get distinct $n placeholders so Postgres does not unify text with an enum type.
 		const [crossCol] = await analytics.explain(
@@ -1302,5 +1305,146 @@ describe('SQL engine compiler optimizations', () => {
 		)
 		expect(timeEmpty?.text).toContain('"orders"."createdAt" IS NOT NULL')
 		expect(timeEmpty?.text).not.toContain('to_char(')
+	})
+
+	test('compiles inlineTimeBounds (default on vs opt-out), binary-tree coarse buckets, and piecewise DST INTERVAL', async () => {
+		const pgUtc = analyticsFor(postgresDialect({ timestamps: 'utc' }))
+		const pgTz = analyticsFor(postgresDialect({ timestamps: 'timestamptz' }))
+		const pgNoInline = analyticsFor(
+			postgresDialect({ timestamps: 'utc', inlineTimeBounds: false })
+		)
+
+		// Default inlineTimeBounds: coarse week buckets compile as binary-tree CASE returning DATE,
+		// with zero AT TIME ZONE and zero date_trunc; user filters remain parameterized.
+		const [weekStmt] = await pgUtc.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['week'],
+				period: { from: '2026-10-01', to: '2026-10-31' },
+				filters: [{ dimension: 'status', op: 'in', values: ['PAID'] }]
+			},
+			ctx
+		)
+		expect(weekStmt?.text).toContain('CASE WHEN ("orders"."createdAt") < ')
+		expect(weekStmt?.text).toContain("DATE '2026-10-05'")
+		expect(weekStmt?.text).not.toContain('AT TIME ZONE')
+		expect(weekStmt?.text).not.toContain('date_trunc')
+		expect(weekStmt?.values).toEqual(['tenant-1', false, 'PAID'])
+
+		// Single-bucket coarse grouping emits explicit DATE literal (and ::text in non-raw paths)
+		const [singleWeek] = await pgUtc.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['week'],
+				period: { from: '2026-10-05', to: '2026-10-07' }
+			},
+			ctx
+		)
+		expect(singleWeek?.text).toContain("DATE '2026-10-05'")
+		expect(singleWeek?.text).not.toContain('CASE WHEN')
+
+		// Fine day bucket crossing DST transition (Oct 25 in Europe/Copenhagen) compiles piecewise
+		// DST INTERVAL CASE on timestamps: 'utc' (zero AT TIME ZONE), while timestamptz keeps AT TIME ZONE.
+		const dstQuery = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			groupBy: ['day'] as const,
+			period: { from: '2026-10-20', to: '2026-10-30' } as const
+		}
+		const [dstUtc] = await pgUtc.explain(dstQuery, ctx)
+		expect(dstUtc?.text).toContain("INTERVAL '120 minutes'")
+		expect(dstUtc?.text).toContain("INTERVAL '60 minutes'")
+		expect(dstUtc?.text).toContain("'2026-10-25 01:00:00.000'")
+		expect(dstUtc?.text).not.toContain('AT TIME ZONE')
+
+		const [dstTz] = await pgTz.explain(dstQuery, ctx)
+		expect(dstTz?.text).toContain("AT TIME ZONE 'Europe/Copenhagen'")
+
+		// Opting out (inlineTimeBounds: false) keeps period bounds parameterized and period-invariant SQL.
+		const [paramWeek] = await pgNoInline.explain(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['week'],
+				period: { from: '2026-10-01', to: '2026-10-31' }
+			},
+			ctx
+		)
+		expect(paramWeek?.text).toContain("date_trunc('week'")
+		expect(paramWeek?.text).toContain("AT TIME ZONE 'Europe/Copenhagen'")
+		expect(paramWeek?.values).toContain('2026-09-30 22:00:00.000')
+		expect(paramWeek?.values).toContain('2026-10-31 23:00:00.000')
+	})
+
+	test('compiles bounded parallel 2-stage GROUPING SETS without a covering set and defers day-grain weekday', async () => {
+		const dailyRow = table<{
+			id: string
+			tenantId: string
+			placement: string
+			day: Date
+			sprays: number
+		}>('daily_usage')
+		const dailyDs = defineDataset({
+			key: 'daily',
+			label: 'Daily',
+			description: 'Daily sprays',
+			from: dailyRow,
+			tenantColumn: dailyRow.col('tenantId'),
+			time: {
+				day: {
+					column: dailyRow.col('day'),
+					label: 'Day',
+					grain: 'day',
+					timezone: 'UTC'
+				}
+			},
+			measures: {
+				sprays: measure.sum(dailyRow.col('sprays'), { label: 'Sprays' })
+			},
+			dimensions: (d) => ({
+				day: d.timeBucket('day', 'day'),
+				weekday: d.timePart('day', 'isodow'),
+				placement: d.enum(dailyRow.col('placement'), {
+					label: 'Placement',
+					labels: { a: 'A', b: 'B' }
+				})
+			})
+		})
+		const pg = analyticsFor(postgresDialect({ timestamps: 'utc' }), [dailyDs])
+		// Batching ((day), (weekday), (placement), ()) has NO covering set, yet bounded product
+		// (30 days × 2 placements <= 4096) triggers 2-stage parallel pre-aggregation AND defers
+		// date_part('isodow', ...) out of the inner scan to the outer GROUPING SETS!
+		const stmts = await pg.explainBatch(
+			[
+				{
+					dataset: 'daily',
+					measures: ['sprays'],
+					groupBy: ['day'],
+					limit: 31,
+					period: { from: '2026-10-01', to: '2026-10-30' }
+				},
+				{
+					dataset: 'daily',
+					measures: ['sprays'],
+					groupBy: ['weekday'],
+					period: { from: '2026-10-01', to: '2026-10-30' }
+				},
+				{
+					dataset: 'daily',
+					measures: ['sprays'],
+					groupBy: ['placement'],
+					period: { from: '2026-10-01', to: '2026-10-30' }
+				}
+			],
+			ctx
+		)
+		expect(stmts).toHaveLength(1)
+		const sql = stmts[0]?.text ?? ''
+		expect(sql).toContain('AS "_gs_in"')
+		expect(sql).toContain('GROUP BY GROUPING SETS')
+		// date_part('isodow', ...) is deferred onto "_gs_in"."g_weekday" rather than raw inner scan
+		expect(sql).toContain('date_part(\'isodow\', ("_gs_in"."g_weekday"))')
 	})
 })

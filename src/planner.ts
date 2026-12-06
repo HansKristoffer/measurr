@@ -16,6 +16,7 @@
  *    scan without widening the scanned row set.
  */
 import {
+	COMPARISON_PART_ALIAS,
 	type Dialect,
 	GROUPING_MASK_ALIAS,
 	type SelectStatement,
@@ -41,13 +42,16 @@ import {
 	groupColumns,
 	groupingSets,
 	isOnePass,
+	isRollupAdditive,
 	maxPossibleGroups,
 	measureColumns,
 	measureNode,
 	moneyLeafMeasures,
 	planComparison,
+	planComparisonUnion,
 	planQuery,
 	previousRow,
+	rollupRawTotals,
 	sortRawRows,
 	timeBound,
 	timeFieldOf,
@@ -114,11 +118,16 @@ type Projection = Map<string, string>
 const MAX_GROUPING_SET_ROWS = 1000
 const PIVOT_ALIAS = '__pivot'
 
+const joinListCache = new WeakMap<
+	BatchRequest,
+	readonly { readonly key: string; readonly type: 'left' | 'inner' }[]
+>()
 const joinSignatureCache = new WeakMap<BatchRequest, string>()
 
-/** Stable identifier for the join tables a request's statement pulls in. */
-function requestJoinSignature(req: BatchRequest): string {
-	const cached = joinSignatureCache.get(req)
+function requestJoinList(
+	req: BatchRequest
+): readonly { readonly key: string; readonly type: 'left' | 'inner' }[] {
+	const cached = joinListCache.get(req)
 	if (cached !== undefined) return cached
 	const groups = groupColumns(req.dataset, req.query.groupBy, req.timezone)
 	const nodes: ExprNode[] = [
@@ -139,11 +148,25 @@ function requestJoinSignature(req: BatchRequest): string {
 		...baseWhere(req.dataset, req.tenant, null, req.rowScope),
 		...req.filterNodes
 	]
-	const sig = collectJoins(nodes, req.dataset.from, groups.virtualJoins, where)
-		.map(
-			(join) =>
-				`${join.type}:${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`
-		)
+	const list = collectJoins(
+		nodes,
+		req.dataset.from,
+		groups.virtualJoins,
+		where
+	).map((join) => ({
+		key: `${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`,
+		type: join.type
+	}))
+	joinListCache.set(req, list)
+	return list
+}
+
+/** Stable identifier for the join tables a request's statement pulls in. */
+function requestJoinSignature(req: BatchRequest): string {
+	const cached = joinSignatureCache.get(req)
+	if (cached !== undefined) return cached
+	const sig = requestJoinList(req)
+		.map((join) => `${join.type}:${join.key}`)
 		.sort()
 		.join('|')
 	joinSignatureCache.set(req, sig)
@@ -632,6 +655,7 @@ export class BatchPlanner {
 		// alone, and alone it runs side by side with the rest — but identical or shared-distinct
 		// multi-pass requests still deduplicate/coalesce in `multiPassPool`.
 		const coalesceable: PendingEntry[] = []
+		const comparisonUnionEntries: PendingEntry[] = []
 		const multiPassPool: PendingEntry[] = []
 		const mixed: {
 			entry: PendingEntry
@@ -642,7 +666,7 @@ export class BatchPlanner {
 			const { dataset, dialect, measures, grouped, comparisonUnion } =
 				entry.request
 			if (comparisonUnion) {
-				runSolo(entry)
+				comparisonUnionEntries.push(entry)
 				continue
 			}
 			const onePass = measures.filter((m) => isOnePass(dataset, m, dialect))
@@ -656,9 +680,10 @@ export class BatchPlanner {
 			}
 		}
 		// The one-pass half of a mixed ungrouped query can join a one-pass sibling's statement
-		// (and give a grouping-sets scan its second set); without a sibling, splitting only adds
-		// a statement.
-		const canShare = coalesceable.length > 0
+		// (and give a grouping-sets or comparison-union scan its totals); without a sibling,
+		// splitting only adds a statement.
+		const canShare =
+			coalesceable.length > 0 || comparisonUnionEntries.length > 0
 		for (const { entry, onePass, multiPass } of mixed) {
 			if (!canShare) {
 				multiPassPool.push(entry)
@@ -676,8 +701,9 @@ export class BatchPlanner {
 			this.coalesceMultiPass(multiPassPool)
 		}
 
-		if (coalesceable.length < 2) {
+		if (coalesceable.length + comparisonUnionEntries.length < 2) {
 			for (const entry of coalesceable) runSolo(entry)
+			for (const entry of comparisonUnionEntries) runSolo(entry)
 			return
 		}
 
@@ -725,11 +751,169 @@ export class BatchPlanner {
 			this.runGroupedSlot(slot)
 		}
 
+		if (comparisonUnionEntries.length > 0) {
+			this.coalesceComparisonUnions(
+				comparisonUnionEntries,
+				ungroupedEntries,
+				usedUngrouped
+			)
+		}
+
 		const remainingUngrouped = ungroupedEntries.filter(
 			(entry) => !usedUngrouped.has(entry)
 		)
 		if (remainingUngrouped.length > 0) {
 			this.coalesceUngrouped(remainingUngrouped)
+		}
+	}
+
+	/**
+	 * Absorbs compatible same-span, same-filter ungrouped additive KPIs into a sibling
+	 * `comparisonUnion` CTE's totals branches (`__part = 2, 3`), avoiding a duplicate scan.
+	 */
+	private coalesceComparisonUnions(
+		cuEntries: PendingEntry[],
+		ungroupedEntries: PendingEntry[],
+		usedUngrouped: Set<PendingEntry>
+	): void {
+		for (const cuEntry of cuEntries) {
+			const cu = cuEntry.request
+			if (!cu.period || !cu.previous) {
+				runSolo(cuEntry)
+				continue
+			}
+			const cuPeriod = cu.period
+			const cuPrevious = cu.previous
+			const cuFilters = sortedFilterKey(cu.filterKeys)
+			const cuJoins = requestJoinList(cu)
+			const cuJoinMap = new Map(cuJoins.map((j) => [j.key, j.type]))
+
+			const absorbed: PendingEntry[] = []
+			for (const uEntry of ungroupedEntries) {
+				if (usedUngrouped.has(uEntry)) continue
+				const u = uEntry.request
+				if (!u.period) continue
+				const samePeriod =
+					u.period.start.getTime() === cuPeriod.start.getTime() &&
+					u.period.end.getTime() === cuPeriod.end.getTime()
+				const samePrev =
+					!u.previous ||
+					u.previous.start.getTime() === cuPrevious.start.getTime()
+				if (!samePeriod || !samePrev) continue
+				if (sortedFilterKey(u.filterKeys) !== cuFilters) continue
+				if (
+					!u.measures.every(
+						(m) =>
+							isOnePass(u.dataset, m, u.dialect) &&
+							isRollupAdditive(u.dataset, m)
+					)
+				) {
+					continue
+				}
+				// Every join `u` needs must match in `cu`, and any extra joins `cu` adds for its
+				// `groupBy` must be `left` joins (preserving row count and multiplicity).
+				const uJoins = requestJoinList(u)
+				const uJoinKeys = new Set(uJoins.map((j) => j.key))
+				const uSubsetOfCu = uJoins.every((j) => cuJoinMap.get(j.key) === j.type)
+				const extraAreLeft = cuJoins.every(
+					(j) => uJoinKeys.has(j.key) || j.type === 'left'
+				)
+				if (!uSubsetOfCu || !extraAreLeft) continue
+				absorbed.push(uEntry)
+			}
+
+			if (absorbed.length === 0) {
+				runSolo(cuEntry)
+				continue
+			}
+
+			for (const uEntry of absorbed) usedUngrouped.add(uEntry)
+			const allMeasures = new Set<string>(cu.measures)
+			for (const uEntry of absorbed) {
+				for (const m of uEntry.request.measures) allMeasures.add(m)
+			}
+			const mergedMeasures = definitionOrder(cu.dataset, allMeasures)
+			const planned = planComparisonUnion(
+				cu.dataset,
+				{ ...cu.query, measures: mergedMeasures },
+				{
+					tenant: cu.tenant,
+					timezone: cu.timezone,
+					period: cuPeriod,
+					now: cu.now,
+					resolvedValues: new Map(),
+					rowScope: cu.rowScope
+				},
+				cuPrevious,
+				true
+			)
+			// Reuse `cu`'s pre-built `filterNodes` so lookup-resolved FK pruning is preserved.
+			const statement = withComment(
+				{
+					...planned,
+					where: [
+						...baseWhere(
+							cu.dataset,
+							cu.tenant,
+							{
+								time: cu.query.time,
+								start: cuPrevious.start,
+								end: cuPeriod.end,
+								timezone: cu.timezone
+							},
+							cu.rowScope
+						),
+						...cu.filterNodes
+					]
+				},
+				[cuEntry, ...absorbed].some((e) => e.request.commentTags),
+				cu.dataset.key,
+				[cuEntry, ...absorbed].map((e) => e.request.metric)
+			)
+
+			runShared(
+				[cuEntry, ...absorbed],
+				(signal) =>
+					cu
+						.execute(statement, signal)
+						.then((rows) =>
+							expandCurrencyAliases(cu.dataset, mergedMeasures, rows, true)
+						),
+				(entry, rows) => {
+					if (entry === cuEntry) return rows
+					const u = entry.request
+					let currTot: Row | undefined
+					let prevTot: Row | undefined
+					for (const row of rows) {
+						const part = u.dialect.decodeNumber(row[COMPARISON_PART_ALIAS])
+						if (part === 2) currTot = row
+						else if (part === 3) prevTot = row
+					}
+					const out: Row = rollupRawTotals(
+						u.dataset,
+						u.measures,
+						currTot ? [currTot] : [],
+						u.dialect
+					)
+					if (u.previous) {
+						const prev = rollupRawTotals(
+							u.dataset,
+							u.measures,
+							prevTot ? [prevTot] : [],
+							u.dialect
+						)
+						for (const [k, v] of Object.entries(prev)) {
+							if (k.startsWith('m_')) out[`p_${k.slice(2)}`] = v
+							else if (k.startsWith('__cur_min_')) {
+								out[`__pcur_min_${k.slice(10)}`] = v
+							} else if (k.startsWith('__cur_max_')) {
+								out[`__pcur_max_${k.slice(10)}`] = v
+							}
+						}
+					}
+					return [out]
+				}
+			)
 		}
 	}
 
@@ -960,10 +1144,17 @@ export class BatchPlanner {
 			const shared = new Set(lead.filterKeys)
 			const joinSig = requestJoinSignature(lead)
 
+			const MAX_PARALLEL_GS_PRODUCT = 4096
+			const productFor = (dims: readonly string[]) =>
+				dims.length === 0
+					? 1
+					: groupBounds({
+							...lead,
+							query: { ...lead.query, groupBy: [...dims] }
+						}).total
+
 			// Absorb filtered bounded grouped slots over the exact same time span (differing only
 			// in extra filters, e.g. `order.byStatus` absorbing `revenueTrend` + `byChannel`).
-			// Narrower-span grouped charts stay separate so single-threaded `MixedAggregate` never
-			// hashes 2x+ rows into an extra grouping set.
 			const absorbedGrouped: {
 				slot: PendingEntry[]
 				lead: BatchRequest
@@ -1121,6 +1312,9 @@ export class BatchPlanner {
 				...absorbedUngrouped.map((s) => s.entry)
 			]
 			const deferrableJoins = deferrableRelationTables(lead.dataset)
+			const parallelGroupingSets =
+				sets.sets.length >= 2 &&
+				productFor(groupDims) <= MAX_PARALLEL_GS_PRODUCT
 			const statement = withComment(
 				{
 					from: lead.dataset.from,
@@ -1145,7 +1339,8 @@ export class BatchPlanner {
 					orderBy: [],
 					limit: null,
 					now: lead.now,
-					...(deferrableJoins.length > 0 && { deferrableJoins })
+					...(deferrableJoins.length > 0 && { deferrableJoins }),
+					...(parallelGroupingSets && { parallelGroupingSets: true })
 				},
 				allEntries.some((e) => e.request.commentTags),
 				lead.dataset.key,

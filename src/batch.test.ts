@@ -1,4 +1,5 @@
 import { describe, expect, test } from 'bun:test'
+import { postgresDialect } from './dialects/postgres.js'
 import { BATCHES } from './fixtures/batches.js'
 import { NOW, orderTables, orders, sales } from './fixtures/orders.js'
 import { sprayTables, sprays } from './fixtures/sprays.js'
@@ -1017,5 +1018,97 @@ describe('the planner', () => {
 			(await analytics.query(qPaidBySize, ctx)).totals
 		)
 		expect(rKpi.totals).toEqual((await analytics.query(qKpi, ctx)).totals)
+	})
+
+	test('comparisonUnion absorbs sibling same-span additive ungrouped KPI into one CTE statement', async () => {
+		const sqls: string[] = []
+		const pg = createAnalytics({
+			datasets: [orders],
+			sources: {
+				main: {
+					dialect: postgresDialect(),
+					execute: async (stmt) => {
+						sqls.push(stmt.text)
+						if (stmt.text.includes('"_cmp" AS MATERIALIZED')) {
+							return [
+								{
+									__part: 0,
+									g_region: 'r1',
+									g_region__label: 'North',
+									m_orders: 4,
+									m_revenue: 400
+								},
+								{
+									__part: 1,
+									g_region: 'r1',
+									g_region__label: 'North',
+									m_orders: 2,
+									m_revenue: 200
+								},
+								{
+									__part: 2,
+									g_region: null,
+									g_region__label: null,
+									m_orders: 10,
+									m_revenue: 1000
+								},
+								{
+									__part: 3,
+									g_region: null,
+									g_region__label: null,
+									m_orders: 6,
+									m_revenue: 600
+								}
+							]
+						}
+						return [{ m_orders: 3, p_orders: 1 }]
+					}
+				}
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			now: () => NOW
+		})
+		const batch = pg.batch()
+		const qGroupedCmp = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			groupBy: ['region'] as const,
+			limit: 5,
+			period: { from: '2026-10-01', to: '2026-10-07' } as const,
+			compareToPrevious: true as const
+		}
+		const qSiblingKpi = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			period: { from: '2026-10-01', to: '2026-10-07' } as const,
+			compareToPrevious: true as const
+		}
+		const qDifferentFilter = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['PAID' as const]
+				}
+			],
+			period: { from: '2026-10-01', to: '2026-10-07' } as const,
+			compareToPrevious: true as const
+		}
+		const [grouped, kpi, filtered] = await Promise.all([
+			pg.query(qGroupedCmp, ctx, { batch }),
+			pg.query(qSiblingKpi, ctx, { batch }),
+			pg.query(qDifferentFilter, ctx, { batch })
+		])
+		// qGroupedCmp + qSiblingKpi share 1 CTE+UNION ALL; qDifferentFilter stays separate (2 total).
+		expect(sqls).toHaveLength(2)
+		expect(sqls.some((s) => s.includes('"_cmp" AS MATERIALIZED'))).toBe(true)
+		expect(grouped.totals).toEqual({ orders: 10, revenue: 1000 })
+		expect(grouped.previous.totals).toEqual({ orders: 6, revenue: 600 })
+		expect(kpi.totals).toEqual({ orders: 10, revenue: 1000 })
+		expect(kpi.previous.totals).toEqual({ orders: 6, revenue: 600 })
+		expect(filtered.totals).toEqual({ orders: 3 })
+		expect(filtered.previous.totals).toEqual({ orders: 1 })
 	})
 })

@@ -99,6 +99,8 @@ import {
 	type GroupableKey,
 	type GroupingSetResult,
 	type IsUnion,
+	MAX_GROUPING_SETS,
+	MAX_GROUPING_SET_COLUMNS,
 	type QueryCaps,
 	type QueryResult,
 	type QueryRules,
@@ -3201,6 +3203,70 @@ export function createAnalytics<
 }
 
 /**
+ * Fast canonical JSON for a prepared query's identity payload (byte-for-byte identical to
+ * `stableJson({ [extraKey]: extraValue, ...identity(prepared) })`, avoiding intermediate objects
+ * and repeated key sorting).
+ */
+function serializeIdentity(
+	prepared: Prepared,
+	extraKey: 'dataset' | 'definition',
+	extraValue: string
+): string {
+	const {
+		query,
+		tenant,
+		timezone,
+		period,
+		previous,
+		rowScopeKey,
+		currencyScopeKey
+	} = prepared
+	let out = '{'
+	if (currencyScopeKey !== null) {
+		out += `"currency":${JSON.stringify(currencyScopeKey)},`
+	}
+	out += `"${extraKey}":${JSON.stringify(extraValue)},`
+	out += `"period":${period ? `[${JSON.stringify(period.from)},${JSON.stringify(period.to)}]` : 'null'},`
+	out += `"previous":${previous ? `[${JSON.stringify(previous.from)},${JSON.stringify(previous.to)}]` : 'null'},`
+	out += `"query":${serializeNormalizedQuery(query)},`
+	if (rowScopeKey !== null) {
+		out += `"rowScope":${JSON.stringify(rowScopeKey)},`
+	}
+	const tenantJson =
+		tenant === allTenants
+			? '{"all":true}'
+			: typeof tenant === 'string'
+				? JSON.stringify(tenant)
+				: serializeStable(scopeKey(tenant))
+	out += `"tenant":${tenantJson},"timezone":${JSON.stringify(timezone)}}`
+	return out
+}
+
+function serializeNormalizedQuery(q: NormalizedQuery): string {
+	const strArr = (xs: readonly string[]) => {
+		let s = '['
+		for (let i = 0; i < xs.length; i++) {
+			if (i > 0) s += ','
+			s += JSON.stringify(xs[i])
+		}
+		return `${s}]`
+	}
+	let out = `{"compare":${q.compare === null ? 'null' : JSON.stringify(q.compare)},`
+	out += `"compareToPrevious":${q.compareToPrevious ? 'true' : 'false'},`
+	out += `"dataset":${JSON.stringify(q.dataset)},`
+	out += `"filters":${q.filters.length === 0 ? '[]' : serializeStable(q.filters)},`
+	out += `"groupBy":${strArr(q.groupBy)},`
+	out += `"groupingSets":${q.groupingSets === null ? 'null' : serializeStable(q.groupingSets)},`
+	out += `"limit":${q.limit},`
+	out += `"measures":${strArr(q.measures)},`
+	out += `"period":${q.period === null ? 'null' : serializeStable(q.period)},`
+	out += `"sort":${q.sort === null ? 'null' : `{"by":${JSON.stringify(q.sort.by)},"direction":${JSON.stringify(q.sort.direction)}}`},`
+	out += `"time":${q.time === null ? 'null' : JSON.stringify(q.time)},`
+	out += `"totals":${q.totals ? 'true' : 'false'}}`
+	return out
+}
+
+/**
  * The cache key of a prepared query: its dataset, then a SHA-256 of everything that decides
  * the result. Resolved days are part of it, so `last 30 days` moves on at local midnight.
  */
@@ -3208,31 +3274,14 @@ async function cacheKey(
 	prepared: Prepared,
 	fingerprint: string
 ): Promise<string> {
-	const text = stableJson({ definition: fingerprint, ...identity(prepared) })
+	const text = serializeIdentity(prepared, 'definition', fingerprint)
 	const digest = sha256Sync(text) ?? (await sha256(text))
 	return `measurr:${prepared.dataset.key}:${digest}`
 }
 
 /** The key that lets identical queries in flight share one run: no hashing, no definition. */
 function inFlightKey(prepared: Prepared): string {
-	return stableJson({ dataset: prepared.dataset.key, ...identity(prepared) })
-}
-
-/** Everything besides the definition that decides a prepared query's result. */
-function identity(prepared: Prepared) {
-	const { query, tenant, timezone, period, previous } = prepared
-	const { rowScopeKey, currencyScopeKey } = prepared
-	const days = (target: ResolvedPeriod | null) =>
-		target && [target.from, target.to]
-	return {
-		query,
-		tenant: scopeKey(tenant),
-		timezone,
-		period: days(period),
-		previous: days(previous),
-		...(rowScopeKey !== null && { rowScope: rowScopeKey }),
-		...(currencyScopeKey !== null && { currency: currencyScopeKey })
-	}
+	return serializeIdentity(prepared, 'dataset', prepared.dataset.key)
 }
 
 /**
@@ -3335,6 +3384,7 @@ const ALLOWED_QUERY_KEYS = new Set<string>([
 	'dataset',
 	'measures',
 	'groupBy',
+	'groupingSets',
 	'filters',
 	'period',
 	'time',
@@ -3436,7 +3486,7 @@ function fastParseQuery(
 	maxPeriodDays: number
 ): ParsedQuery | null {
 	if (!isPlainObject(input)) return null
-	for (const k of Object.keys(input)) {
+	for (const k in input) {
 		if (!ALLOWED_QUERY_KEYS.has(k)) return null
 	}
 	if (typeof input.dataset !== 'string') return null
@@ -3464,6 +3514,36 @@ function fastParseQuery(
 			if (!dim?.groupable) return null
 		}
 		groupBy = input.groupBy as string[]
+	}
+
+	let groupingSets: string[][] | undefined
+	if (input.groupingSets !== undefined) {
+		if (
+			!Array.isArray(input.groupingSets) ||
+			input.groupingSets.length < 1 ||
+			input.groupingSets.length > MAX_GROUPING_SETS
+		) {
+			return null
+		}
+		const gb = groupBy ?? []
+		const usedDims = new Set<string>()
+		for (let s = 0; s < input.groupingSets.length; s++) {
+			const set = input.groupingSets[s]
+			if (!Array.isArray(set)) return null
+			for (let j = 0; j < set.length; j++) {
+				const dimKey = set[j]
+				if (typeof dimKey !== 'string' || !gb.includes(dimKey)) return null
+				const dim = dataset.dimensions[dimKey]
+				if (!dim?.groupable || dim.kind === 'manyToMany') return null
+				usedDims.add(dimKey)
+			}
+		}
+		let distinctCols = 0
+		for (const dimKey of usedDims) {
+			distinctCols += dataset.dimensions[dimKey]?.kind === 'relation' ? 2 : 1
+		}
+		if (distinctCols > MAX_GROUPING_SET_COLUMNS) return null
+		groupingSets = input.groupingSets as string[][]
 	}
 
 	const hasTime = Object.keys(dataset.time).length > 0
@@ -3593,6 +3673,7 @@ function fastParseQuery(
 		dataset: input.dataset,
 		measures: input.measures as string[],
 		...(groupBy !== undefined && { groupBy }),
+		...(groupingSets !== undefined && { groupingSets }),
 		...(cleanFilters !== undefined && { filters: cleanFilters }),
 		...(period !== undefined && { period }),
 		...(input.time !== undefined && { time: input.time as string }),
@@ -3630,7 +3711,7 @@ function isValidCachedPeriod(v: unknown, allowAll: boolean): boolean {
 
 function isValidCachedTotals(dataset: AnyDataset, v: unknown): boolean {
 	if (!isPlainObject(v)) return false
-	for (const key of Object.keys(v)) {
+	for (const key in v) {
 		if (!(key in dataset.measures)) return false
 		if (!isValidCachedMeasureValue(v[key])) return false
 	}
@@ -3642,14 +3723,18 @@ function isValidCachedRows(dataset: AnyDataset, v: unknown): boolean {
 	for (let i = 0; i < v.length; i++) {
 		const row = v[i]
 		if (!isPlainObject(row)) return false
-		for (const key of Object.keys(row)) {
+		for (const key in row) {
 			const val = row[key]
 			if (key in dataset.measures) {
 				if (!isValidCachedMeasureValue(val)) return false
 			} else if (key in dataset.dimensions) {
 				if (!isPlainObject(val)) return false
-				const dk = Object.keys(val)
-				if (dk.length !== 2 || typeof val.label !== 'string') return false
+				let propCount = 0
+				for (const dk in val) {
+					if (dk !== 'key' && dk !== 'label') return false
+					propCount++
+				}
+				if (propCount !== 2 || typeof val.label !== 'string') return false
 				if (
 					val.key !== null &&
 					typeof val.key !== 'string' &&
@@ -3881,9 +3966,11 @@ export function stableJson(value: unknown): string {
 function serializeStable(value: unknown): string | undefined {
 	if (value === null) return 'null'
 	const type = typeof value
-	if (type === 'string' || type === 'number' || type === 'boolean') {
-		return JSON.stringify(value)
+	if (type === 'boolean') return value ? 'true' : 'false'
+	if (type === 'number') {
+		return Number.isFinite(value as number) ? String(value) : 'null'
 	}
+	if (type === 'string') return JSON.stringify(value)
 	if (type !== 'object') return undefined
 
 	if (
