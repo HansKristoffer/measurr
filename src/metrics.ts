@@ -16,10 +16,17 @@ import {
 	mixedCurrency,
 	scopeKey,
 	sha256,
-	stableJson
+	stableJson,
+	tracingOf
 } from './analytics.js'
 import { type AnyDataset, MONEY_UNITS } from './dataset.js'
 import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
+import {
+	type OtelSpanContextLike,
+	type OtelSpanLike,
+	linkSpan,
+	spanContextOf
+} from './otel.js'
 import {
 	type IsoDate,
 	type PeriodInput,
@@ -845,8 +852,13 @@ export function createMetricRegistry<
 		compare: z.enum(COMPARISON_MODES).optional()
 	})
 
+	const tracing = tracingOf<Ctx>(analytics)
+
 	/** In-flight `resolve` metric runs by cache key, for deduplication when `cache` is set. */
 	const resolveInFlight = new Map<string, Shared<MetricOutput>>()
+	const resolveInFlightSpans = tracing
+		? new WeakMap<Shared<MetricOutput>, OtelSpanContextLike>()
+		: null
 
 	/**
 	 * The cached output, or null; a failing or malformed entry is a miss. With `getMany`, every
@@ -857,21 +869,44 @@ export function createMetricRegistry<
 		key: string,
 		entry: MetricCacheEntry<Ctx, Metric['key']>,
 		batch: BatchPlanner,
-		slot: BatchSlot | undefined
+		slot: BatchSlot | undefined,
+		spanContext?: OtelSpanContextLike
 	): Promise<MetricOutput | null> => {
 		const getMany = options.cache?.getMany
-		try {
-			const pending =
-				getMany && slot
-					? batch.cacheGet(key, entry, getMany, slot)
-					: options.cache?.get(key, entry)
-			// After the read is queued, or the batch's other reads and statements wait for it.
-			slot?.done()
-			const value = await pending
+		const parse = (value: unknown): MetricOutput | null => {
 			if (value === null || value === undefined) return null
 			const parsed = metricOutputSchemas[metric.kind].safeParse(value)
 			return parsed.success ? parsed.data : null
+		}
+		try {
+			if (getMany && slot) {
+				const pending = batch.cacheGet(key, entry, getMany, slot, spanContext)
+				// After the read is queued, or the batch's other reads and statements wait for it.
+				slot.done()
+				return parse(await pending)
+			}
+			slot?.done()
+			if (!tracing) {
+				return parse(await options.cache?.get(key, entry))
+			}
+			return await tracing.inSpan(
+				'measurr.cache.get',
+				{
+					attributes: {
+						'measurr.operation': 'cache_get',
+						'measurr.metric': metric.key
+					}
+				},
+				async (cacheSpan) => {
+					const hit = parse(await options.cache?.get(key, entry))
+					tracing.setAttributes(cacheSpan, {
+						'measurr.cache': hit ? 'hit' : 'miss'
+					})
+					return hit
+				}
+			)
 		} catch {
+			slot?.done()
 			return null
 		}
 	}
@@ -1112,7 +1147,17 @@ export function createMetricRegistry<
 		const bypassCache = runOptions.bypassCache ?? false
 		const includeExecution = runOptions.includeExecution ?? false
 
-		try {
+		type ChunkBody = (
+			| { key: string; requestKey: string; result: MetricResult }
+			| {
+					key: string
+					requestKey: string
+					error: string
+					code: MetricErrorCode
+			  }
+		) & { execution?: MetricExecution }
+
+		const start = async () => {
 			const planned = await planPeriod(request, ctx)
 			const { timezone, compare } = planned
 			const rowScopeCacheKey =
@@ -1131,15 +1176,6 @@ export function createMetricRegistry<
 			const items = await planMetrics(request, ctx, planned)
 			const batch = analytics.batch()
 
-			type ChunkBody = (
-				| { key: string; requestKey: string; result: MetricResult }
-				| {
-						key: string
-						requestKey: string
-						error: string
-						code: MetricErrorCode
-				  }
-			) & { execution?: MetricExecution }
 			const failed: ChunkBody[] = []
 			for (const item of items) {
 				if (item.code === undefined) continue
@@ -1225,18 +1261,57 @@ export function createMetricRegistry<
 				)
 			}
 
-			const total = failed.length + tasks.size
-			let yielded = 0
-			const next = (chunk: ChunkBody) =>
-				({ ...chunk, done: ++yielded === total }) as Chunk
+			return { failed, tasks }
+		}
+
+		let span: OtelSpanLike | undefined
+		let total = request.metrics.length
+		let yielded = 0
+		let errors = 0
+		let threw = false
+		try {
+			const ready = tracing
+				? (() => {
+						const started = tracing.startSync(
+							'measurr.metrics',
+							{
+								attributes: {
+									'measurr.operation': 'metrics',
+									'measurr.metrics.count': request.metrics.length
+								}
+							},
+							start
+						)
+						span = started.span
+						return started.value
+					})()
+				: start()
+
+			const { failed, tasks } = await ready
+			total = failed.length + tasks.size
+			const next = (chunk: ChunkBody) => {
+				if ('error' in chunk && chunk.error !== undefined) errors++
+				return { ...chunk, done: ++yielded === total } as Chunk
+			}
 
 			for (const chunk of failed) yield next(chunk)
 
 			for await (const chunk of streamSettled([...tasks.values()], signal)) {
 				yield next(chunk)
 			}
+		} catch (error) {
+			threw = true
+			tracing?.recordError(span, error, signal)
+			throw error
 		} finally {
 			dispose()
+			if (tracing && span) {
+				tracing.setAttributes(span, {
+					...(errors > 0 && { 'measurr.metrics.errors': errors }),
+					...(!threw && yielded < total && { 'measurr.cancelled': true })
+				})
+				tracing.end(span)
+			}
 		}
 	}
 
@@ -1257,73 +1332,121 @@ export function createMetricRegistry<
 	): Promise<{ current: MetricOutput; previous?: MetricOutput }> => {
 		if (metric.resolve) {
 			const resolve = metric.resolve
-			const tenant = analytics.scope(metricRun.ctx)
-			const call = (target: ResolvedPeriod | null, callSignal: AbortSignal) =>
-				resolve({
-					...metricRun,
-					period: target,
-					tenant,
-					signal: callSignal,
-					batch
-				})
-			const runOne = async (
-				target: ResolvedPeriod | null
-			): Promise<MetricOutput> => {
-				if (!options.cache) return call(target, signal)
-				const planner = batch as unknown as BatchPlanner
-				// Joined before hashing, so every read of the run goes in one `getMany`.
-				const slot =
-					options.cache.getMany && !bypassCache ? planner.join() : undefined
-				let cacheKey: string
-				try {
-					const text = stableJson({
-						metric: metric.key,
-						kind: metric.kind,
-						tenant: scopeKey(tenant),
-						timezone,
-						granularity: metricRun.granularity,
-						filters: metricRun.filters,
-						period: target ? [target.from, target.to] : null,
-						...(rowScopeCacheKey !== null && { rowScope: rowScopeCacheKey }),
-						...(currencyCacheKey !== null && { currency: currencyCacheKey })
+			const runResolve = async (metricSpan: OtelSpanLike | undefined) => {
+				const tenant = analytics.scope(metricRun.ctx)
+				const call = (target: ResolvedPeriod | null, callSignal: AbortSignal) =>
+					resolve({
+						...metricRun,
+						period: target,
+						tenant,
+						signal: callSignal,
+						batch
 					})
-					cacheKey = `measurr:metric:${metric.key}:${await sha256(text)}`
-				} catch (error) {
-					slot?.done()
-					throw error
+				let sawCache = false
+				let allCached = true
+				const runOne = async (
+					target: ResolvedPeriod | null
+				): Promise<MetricOutput> => {
+					if (!options.cache) return call(target, signal)
+					const planner = batch as unknown as BatchPlanner
+					// Joined before hashing, so every read of the run goes in one `getMany`.
+					const slot =
+						options.cache.getMany && !bypassCache ? planner.join() : undefined
+					let cacheKey: string
+					try {
+						const text = stableJson({
+							metric: metric.key,
+							kind: metric.kind,
+							tenant: scopeKey(tenant),
+							timezone,
+							granularity: metricRun.granularity,
+							filters: metricRun.filters,
+							period: target ? [target.from, target.to] : null,
+							...(rowScopeCacheKey !== null && { rowScope: rowScopeCacheKey }),
+							...(currencyCacheKey !== null && { currency: currencyCacheKey })
+						})
+						cacheKey = `measurr:metric:${metric.key}:${await sha256(text)}`
+					} catch (error) {
+						slot?.done()
+						throw error
+					}
+					const entry: MetricCacheEntry<Ctx, Metric['key']> = {
+						metric: metric.key,
+						ctx: metricRun.ctx,
+						period: target
+							? { from: target.from, to: target.to, timezone: target.timezone }
+							: { all: true, timezone },
+						historical: Boolean(target && target.end.getTime() <= todayStartMs)
+					}
+					const cached = bypassCache
+						? null
+						: await cachedResolve(
+								metric,
+								cacheKey,
+								entry,
+								planner,
+								slot,
+								spanContextOf(metricSpan)
+							)
+					sawCache = true
+					if (cached === null) allCached = false
+					onCache(cached !== null)
+					if (cached) return cached
+					const fresh = async (freshSignal: AbortSignal) => {
+						const output = await call(target, freshSignal)
+						storeResolve(cacheKey, output, entry)
+						return output
+					}
+					if (bypassCache) return fresh(signal)
+					const existing = resolveInFlight.get(cacheKey)
+					if (existing && metricSpan && tracing) {
+						tracing.setAttributes(metricSpan, { 'measurr.deduplicated': true })
+						linkSpan(metricSpan, resolveInFlightSpans?.get(existing))
+					}
+					const running = share(resolveInFlight, cacheKey, fresh, signal)
+					if (!existing && metricSpan && resolveInFlightSpans) {
+						const created = resolveInFlight.get(cacheKey)
+						const spanCtx = spanContextOf(metricSpan)
+						if (created && spanCtx) resolveInFlightSpans.set(created, spanCtx)
+					}
+					return running
 				}
-				const entry: MetricCacheEntry<Ctx, Metric['key']> = {
-					metric: metric.key,
-					ctx: metricRun.ctx,
-					period: target
-						? { from: target.from, to: target.to, timezone: target.timezone }
-						: { all: true, timezone },
-					historical: Boolean(target && target.end.getTime() <= todayStartMs)
-				}
-				const cached = bypassCache
-					? null
-					: await cachedResolve(metric, cacheKey, entry, planner, slot)
-				onCache(cached !== null)
-				if (cached) return cached
-				const fresh = async (freshSignal: AbortSignal) => {
-					const output = await call(target, freshSignal)
-					storeResolve(cacheKey, output, entry)
-					return output
-				}
-				return bypassCache
-					? fresh(signal)
-					: share(resolveInFlight, cacheKey, fresh, signal)
-			}
 
-			const previousPeriod =
-				compare && period ? comparisonPeriod(period, compare) : null
-			const [current, previous] = await Promise.all([
-				runOne(period),
-				previousPeriod ? runOne(previousPeriod) : undefined
-			])
-			return previous
-				? { current, previous: alignPrevious(previous, current) }
-				: { current }
+				const previousPeriod =
+					compare && period ? comparisonPeriod(period, compare) : null
+				try {
+					const [current, previous] = await Promise.all([
+						runOne(period),
+						previousPeriod ? runOne(previousPeriod) : undefined
+					])
+					return previous
+						? { current, previous: alignPrevious(previous, current) }
+						: { current }
+				} finally {
+					if (sawCache && metricSpan && tracing) {
+						tracing.setAttributes(metricSpan, {
+							'measurr.cache': allCached ? 'hit' : 'miss'
+						})
+					}
+				}
+			}
+			if (!tracing) return runResolve(undefined)
+			return tracing.inSpan(
+				`measurr.metric ${metric.key}`,
+				{
+					attributes: {
+						'measurr.operation': 'metric',
+						'measurr.metric': metric.key,
+						'measurr.metric.kind': metric.kind,
+						...tracing.callAttributes(
+							{ operation: 'metric', metric: metric.key },
+							metricRun.ctx
+						)
+					}
+				},
+				runResolve,
+				signal
+			)
 		}
 
 		// Built here, so `query` checks it when it runs: `never` skips the rules for a query

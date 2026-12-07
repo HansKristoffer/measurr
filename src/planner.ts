@@ -57,6 +57,20 @@ import {
 	timeFieldOf,
 	withComment
 } from './plan.js'
+import {
+	type AnalyticsTracing,
+	type ContextDispatcher,
+	type OtelSpanContextLike,
+	type OtelSpanLike,
+	type OtelSpanLinkLike,
+	type StatementStrategy,
+	type StatementTraceMeta,
+	createContextDispatcher,
+	dedupeLinks,
+	linkSpan,
+	spanContextOf,
+	spanLink
+} from './otel.js'
 import { MAX_GROUPING_SET_COLUMNS } from './query.js'
 import { type Shared, pushTo, share } from './share.js'
 
@@ -67,7 +81,8 @@ export type BatchRequest = {
 	dialect: Dialect
 	execute: (
 		statement: SelectStatement,
-		signal: AbortSignal | undefined
+		signal: AbortSignal | undefined,
+		trace?: StatementTraceMeta
 	) => Promise<readonly Row[]>
 	/**
 	 * The query this statement reads, with its filters' resolved keys, and its resolved sort and
@@ -98,6 +113,12 @@ export type BatchRequest = {
 	metric?: string | undefined
 	commentTags?: boolean | undefined
 	signal: AbortSignal | undefined
+	/** Active query span context, when tracing is enabled. */
+	spanContext?: OtelSpanContextLike | undefined
+	/** Per-query identity token for counting distinct queries in a coalesced statement. */
+	queryId?: object | undefined
+	/** Context dispatcher captured in the owning query's span (for solo runs and solo retries). */
+	dispatch?: ContextDispatcher | undefined
 	/** Builds the standalone statement (used when uncoalesced or on shared failure retry). */
 	alone: () => SelectStatement
 }
@@ -349,12 +370,68 @@ function sortedFilterKey(filterKeys: readonly string[]): string {
 /** Runs `req`'s own statement, as when nothing shares it. */
 function runAlone(
 	req: BatchRequest,
-	signal: AbortSignal | undefined
+	signal: AbortSignal | undefined,
+	retrySolo = false
 ): Promise<readonly Row[]> {
+	const trace: StatementTraceMeta | undefined =
+		req.spanContext || req.dispatch || retrySolo
+			? {
+					kind: 'query',
+					...(req.rollupKey && { rollup: req.rollupKey }),
+					...(req.metric !== undefined && { metrics: [req.metric] }),
+					...(retrySolo && { retrySolo: true })
+				}
+			: undefined
 	return req.execute(
 		withComment(req.alone(), req.commentTags, req.dataset.key, [req.metric]),
-		signal
+		signal,
+		trace
 	)
+}
+
+/** Runs `work` in `dispatch`'s async context when given, settling with its result. */
+function onDispatch<T>(
+	dispatch: ContextDispatcher | null | undefined,
+	work: () => Promise<T>
+): Promise<T> {
+	if (!dispatch) return work()
+	return new Promise<T>((resolve, reject) => {
+		dispatch(() => {
+			try {
+				work().then(resolve, reject)
+			} catch (error) {
+				reject(error)
+			}
+		})
+	})
+}
+
+function buildSharedTraceMeta(
+	entries: readonly PendingEntry[],
+	strategy: StatementStrategy,
+	shared: boolean,
+	queryCount: number
+): StatementTraceMeta {
+	const first = entries[0]?.request
+	const metrics: string[] = []
+	const links: OtelSpanLinkLike[] = []
+	for (const { request } of entries) {
+		if (request.metric !== undefined) metrics.push(request.metric)
+		if (shared && request.spanContext) {
+			links.push(
+				spanLink(request.spanContext, { 'measurr.metric': request.metric })
+			)
+		}
+	}
+	const uniqueLinks = shared ? dedupeLinks(links) : []
+	return {
+		kind: 'query',
+		...(first?.rollupKey && { rollup: first.rollupKey }),
+		...(shared && { shared: true, queryCount }),
+		strategy,
+		...(metrics.length > 0 && { metrics }),
+		...(uniqueLinks.length > 0 && { links: uniqueLinks })
+	}
 }
 
 /** Stops `entry` hearing its signal's abort while queued: what runs it listens from then on. */
@@ -369,8 +446,13 @@ function detach(entry: PendingEntry): void {
 /** Runs `statement` for a group of callers with shared abort & isolated retry on error. */
 function runShared(
 	entries: readonly PendingEntry[],
-	executeShared: (signal: AbortSignal) => Promise<readonly Row[]>,
-	demux: (entry: PendingEntry, rows: readonly Row[]) => readonly Row[]
+	executeShared: (
+		signal: AbortSignal,
+		trace: StatementTraceMeta | undefined
+	) => Promise<readonly Row[]>,
+	demux: (entry: PendingEntry, rows: readonly Row[]) => readonly Row[],
+	dispatchOrigin: ContextDispatcher | null = null,
+	strategy?: StatementStrategy
 ): void {
 	const active = entries.filter((entry) => !entry.aborted)
 	if (active.length === 0) return
@@ -403,8 +485,27 @@ function runShared(
 		return
 	}
 
+	const live = active.filter((entry) => !entry.aborted)
+	const queryIds = new Set<object>()
+	for (const entry of live) {
+		queryIds.add(entry.request.queryId ?? entry.request)
+	}
+	const queryCount = queryIds.size
+	const shared = queryCount > 1
+	const trace =
+		strategy && (dispatchOrigin || live[0]?.request.dispatch)
+			? buildSharedTraceMeta(live, strategy, shared, queryCount)
+			: undefined
+	const dispatch = shared
+		? dispatchOrigin
+		: (live[0]?.request.dispatch ?? dispatchOrigin)
+
 	const canRetryAlone = active.length > 1
-	executeShared(controller.signal).then(
+	const pending = onDispatch(dispatch, () =>
+		executeShared(controller.signal, trace)
+	)
+
+	pending.then(
 		(rows) => {
 			for (const cleanup of cleanups) cleanup()
 			for (const entry of active) {
@@ -425,10 +526,9 @@ function runShared(
 					continue
 				}
 				// Retry solo so one failing measure never fails sibling queries in the batch.
-				runAlone(entry.request, entry.request.signal).then(
-					entry.resolve,
-					entry.reject
-				)
+				onDispatch(entry.request.dispatch, () =>
+					runAlone(entry.request, entry.request.signal, true)
+				).then(entry.resolve, entry.reject)
 			}
 		}
 	)
@@ -451,6 +551,7 @@ type PendingCacheGet = {
 	key: string
 	entry: unknown
 	resolve: (value: unknown) => void
+	spanContext?: OtelSpanContextLike | undefined
 }
 
 export type BatchSlot = {
@@ -472,12 +573,20 @@ export class BatchPlanner {
 	private pending: PendingEntry[] = []
 	private readonly lookups = new Map<string, Shared<readonly Row[]>>()
 	private readonly lookupCache = new Map<string, readonly Row[]>()
+	private readonly lookupSpans = new Map<string, OtelSpanContextLike>()
 	private readonly memos = new WeakMap<object, Map<string, Promise<unknown>>>()
 	private readonly pendingCacheGets = new Map<
 		CacheGetMany<never>,
 		PendingCacheGet[]
 	>()
 	private cacheFlushScheduled = false
+	private readonly tracing: AnalyticsTracing | null
+	private readonly dispatchOrigin: ContextDispatcher | null
+
+	constructor(tracing?: AnalyticsTracing | null) {
+		this.tracing = tracing ?? null
+		this.dispatchOrigin = this.tracing ? createContextDispatcher() : null
+	}
 
 	/**
 	 * Memoizes an async hook (`timezone`, `authorize`, `rowScope`, `canUseField`) per `ctx` object
@@ -506,11 +615,12 @@ export class BatchPlanner {
 		key: string,
 		entry: E,
 		getMany: CacheGetMany<E>,
-		slot?: BatchSlot
+		slot?: BatchSlot,
+		spanContext?: OtelSpanContextLike
 	): Promise<unknown> {
 		return new Promise<unknown>((resolve) => {
 			const fn = getMany as unknown as CacheGetMany<never>
-			pushTo(this.pendingCacheGets, fn, { key, entry, resolve })
+			pushTo(this.pendingCacheGets, fn, { key, entry, resolve, spanContext })
 			if (slot) {
 				slot.reachedCache()
 			} else if (this.preCache === 0 && !this.cacheFlushScheduled) {
@@ -527,21 +637,61 @@ export class BatchPlanner {
 		if (this.pendingCacheGets.size === 0) return
 		const groups = [...this.pendingCacheGets.entries()]
 		this.pendingCacheGets.clear()
+		const tracing = this.tracing
+		const dispatchOrigin = this.dispatchOrigin
 		for (const [fn, items] of groups) {
 			const keys = items.map((item) => item.key)
 			const entries = items.map((item) => item.entry)
-			Promise.resolve()
-				.then(() => (fn as unknown as CacheGetMany<unknown>)(keys, entries))
-				.then(
-					(values) => {
-						for (let i = 0; i < items.length; i++) {
-							items[i]?.resolve(Array.isArray(values) ? values[i] : null)
-						}
-					},
-					() => {
-						for (const item of items) item.resolve(null)
-					}
+			const deliver = (values: unknown) => {
+				for (let i = 0; i < items.length; i++) {
+					items[i]?.resolve(Array.isArray(values) ? values[i] : null)
+				}
+			}
+			const missAll = () => {
+				for (const item of items) item.resolve(null)
+			}
+			if (!tracing || !dispatchOrigin) {
+				Promise.resolve()
+					.then(() => (fn as unknown as CacheGetMany<unknown>)(keys, entries))
+					.then(deliver, missAll)
+				continue
+			}
+			const links = dedupeLinks(
+				items.map((item) =>
+					item.spanContext ? { context: item.spanContext } : undefined
 				)
+			)
+			dispatchOrigin(() => {
+				void tracing
+					.inSpan(
+						'measurr.cache.get_many',
+						{
+							attributes: {
+								'measurr.operation': 'cache_get_many',
+								'measurr.cache.keys': keys.length
+							},
+							...(links.length > 0 && { links })
+						},
+						async (span) => {
+							const values = await (fn as unknown as CacheGetMany<unknown>)(
+								keys,
+								entries
+							)
+							let hits = 0
+							if (Array.isArray(values)) {
+								for (let i = 0; i < items.length; i++) {
+									if (values[i] !== null && values[i] !== undefined) hits++
+								}
+							}
+							tracing.setAttributes(span, {
+								'measurr.cache.hits': hits,
+								'measurr.cache.misses': items.length - hits
+							})
+							return values
+						}
+					)
+					.then(deliver, missAll)
+			})
 		}
 	}
 
@@ -569,12 +719,34 @@ export class BatchPlanner {
 	lookup(
 		key: string,
 		start: (signal: AbortSignal) => Promise<readonly Row[]>,
-		signal: AbortSignal | undefined
+		signal: AbortSignal | undefined,
+		querySpan?: OtelSpanLike
 	): Promise<readonly Row[]> {
+		const linkLeader = () => {
+			if (!this.tracing || !querySpan) return
+			const leaderCtx = this.lookupSpans.get(key)
+			const ownCtx = spanContextOf(querySpan)
+			if (
+				leaderCtx &&
+				(!ownCtx ||
+					leaderCtx.traceId !== ownCtx.traceId ||
+					leaderCtx.spanId !== ownCtx.spanId)
+			) {
+				linkSpan(querySpan, leaderCtx)
+			}
+		}
 		const cached = this.lookupCache.get(key)
 		if (cached) {
 			signal?.throwIfAborted()
+			linkLeader()
 			return Promise.resolve(cached)
+		}
+		const joining = this.lookups.has(key)
+		if (joining) {
+			linkLeader()
+		} else if (this.tracing && querySpan) {
+			const ctx = spanContextOf(querySpan)
+			if (ctx) this.lookupSpans.set(key, ctx)
 		}
 		return share(
 			this.lookups,
@@ -873,9 +1045,9 @@ export class BatchPlanner {
 
 			runShared(
 				[cuEntry, ...absorbed],
-				(signal) =>
+				(signal, trace) =>
 					cu
-						.execute(statement, signal)
+						.execute(statement, signal, trace)
 						.then((rows) =>
 							expandCurrencyAliases(cu.dataset, mergedMeasures, rows, true)
 						),
@@ -912,7 +1084,9 @@ export class BatchPlanner {
 						}
 					}
 					return [out]
-				}
+				},
+				this.dispatchOrigin,
+				'comparison_union'
 			)
 		}
 	}
@@ -968,8 +1142,10 @@ export class BatchPlanner {
 			)
 			runShared(
 				bucket,
-				(signal) => first.execute(statement, signal),
-				(_entry, rows) => rows
+				(signal, trace) => first.execute(statement, signal, trace),
+				(_entry, rows) => rows,
+				this.dispatchOrigin,
+				'multi_pass'
 			)
 		}
 	}
@@ -1009,9 +1185,9 @@ export class BatchPlanner {
 		)
 		runShared(
 			entries,
-			(signal) =>
+			(signal, trace) =>
 				first
-					.execute(statement, signal)
+					.execute(statement, signal, trace)
 					.then((rows) =>
 						expandCurrencyAliases(
 							first.dataset,
@@ -1031,7 +1207,9 @@ export class BatchPlanner {
 					).slice(0, entry.request.query.limit + 1)
 				}
 				return rows.slice(0, entry.request.query.limit + 1)
-			}
+			},
+			this.dispatchOrigin,
+			'grouped'
 		)
 	}
 
@@ -1349,9 +1527,9 @@ export class BatchPlanner {
 
 			runShared(
 				allEntries,
-				(signal) =>
+				(signal, trace) =>
 					lead
-						.execute(statement, signal)
+						.execute(statement, signal, trace)
 						.then((rows) =>
 							expandCurrencyAliases(
 								lead.dataset,
@@ -1422,7 +1600,9 @@ export class BatchPlanner {
 						matched,
 						req.dialect
 					).slice(0, req.query.limit + 1)
-				}
+				},
+				this.dispatchOrigin,
+				'grouping_sets'
 			)
 		}
 	}
@@ -1649,7 +1829,7 @@ export class BatchPlanner {
 
 		runShared(
 			allEntries,
-			(signal) => anchor.execute(statement, signal),
+			(signal, trace) => anchor.execute(statement, signal, trace),
 			(entry, rows) => {
 				const meta = entryMeta.get(entry)
 				if (!meta) return [{}]
@@ -1660,7 +1840,9 @@ export class BatchPlanner {
 						String(r[PIVOT_ALIAS]) === meta.pivotValue
 				)
 				return [project(matched ?? {}, meta.projection)]
-			}
+			},
+			this.dispatchOrigin,
+			'exists_pivot'
 		)
 	}
 
@@ -1737,10 +1919,12 @@ export class BatchPlanner {
 
 		runShared(
 			entries,
-			(signal) => anchor.execute(statement, signal),
+			(signal, trace) => anchor.execute(statement, signal, trace),
 			(entry, rows) => [
 				project(rows[0] ?? {}, projections[entries.indexOf(entry)] ?? new Map())
-			]
+			],
+			this.dispatchOrigin,
+			'ungrouped'
 		)
 	}
 }

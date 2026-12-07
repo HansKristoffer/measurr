@@ -4,10 +4,12 @@
  * without `undefined`, which the library's own strict config never sees.
  */
 import { describe, expect, test } from 'bun:test'
+import { type Tracer, trace } from '@opentelemetry/api'
 import { postgresDialect } from './dialects/postgres.js'
 import { entry, ledger } from './fixtures/ledger.js'
 import { orders } from './fixtures/orders.js'
 import {
+	type AnalyticsTracer,
 	type MinorUnits,
 	allRows,
 	createAnalytics,
@@ -20,11 +22,14 @@ import { createMetricRegistry, metricDefiner } from './metrics.js'
 import { rowSource } from './rows.js'
 import { formatMoney, presentKpi, presentTimeseries } from './shapes.js'
 
+const otelTracer: Tracer = trace.getTracer('consumer-test')
+
 const analytics = createAnalytics({
 	datasets: [orders],
 	sources: { main: { dialect: postgresDialect(), execute: async () => [] } },
 	tenant: () => 't1',
-	now: () => new Date('2026-10-07T10:00:00Z')
+	now: () => new Date('2026-10-07T10:00:00Z'),
+	tracer: otelTracer
 })
 
 // Both have closed keys: an open dimension's `string` keys would admit the measure anyway.
@@ -51,6 +56,16 @@ async function volumeTrend(groupBy: keyof typeof SERIES | undefined) {
 	})
 }
 
+const consumerTracer: AnalyticsTracer<{ tenantId: string; scope?: string }> = {
+	tracer: otelTracer,
+	includeSql: true,
+	attributes: (info, ctx) => ({
+		'tenant.id': ctx.tenantId,
+		'measurr.op': info.operation,
+		'optional.scope': ctx.scope
+	})
+}
+
 const consumerAnalytics = createAnalytics({
 	datasets: [ledger],
 	sources: { main: { dialect: postgresDialect(), execute: async () => [] } },
@@ -58,6 +73,7 @@ const consumerAnalytics = createAnalytics({
 	rowScope: (_ds, ctx) =>
 		ctx.scope ? eq(entry.col('status'), 'paid') : allRows,
 	currency: () => mixedCurrency,
+	tracer: consumerTracer,
 	maxMeasures: 6,
 	maxGroupBy: 3,
 	maxPeriodDays: 1096,

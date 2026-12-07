@@ -211,6 +211,51 @@ dashboard's warehouse cost shows. It is swallowed like `onQuery`.
 onStatement: (event) => metrics.record('bytes', event.stats?.bytesProcessed ?? 0, { dataset: event.dataset })
 ```
 
+`tracer` adds OpenTelemetry spans with no OpenTelemetry dependency: pass any object shaped like
+an `@opentelemetry/api` `Tracer` (`trace.getTracer('measurr')`), or `{ tracer, attributes?,
+includeSql? }`. Every span runs as an active `INTERNAL` span so downstream driver, Prisma,
+BigQuery, cache, or `hanzio/api-wrapper` spans nest underneath it. Telemetry errors are
+swallowed like `onQuery`.
+
+```ts
+import { trace } from '@opentelemetry/api'
+
+const analytics = createAnalytics({
+	datasets: [orders],
+	sources: { main },
+	tenant: (ctx) => ctx.organizationId,
+	tracer: {
+		tracer: trace.getTracer('measurr'),
+		attributes: (info, ctx) => ({ 'tenant.id': ctx.organizationId }),
+		includeSql: true // parameterized `db.query.text` on SQL statements, never parameter values
+	}
+})
+```
+
+Spans emitted:
+
+- `measurr.query <metric | dataset>`, `measurr.rows <dataset>`, `measurr.list_values <dataset>.<dim>`:
+  carry `measurr.dataset`, `measurr.metric`, `measurr.measures`, `measurr.group_by`,
+  `measurr.rollup`, `measurr.cache`, `measurr.deduplicated` (with a link to the in-flight leader
+  span when `addLink` is available), `measurr.rows`, and any `attributes(info, ctx)` entries.
+- `measurr.statement <source>.<dataset>`: covers concurrency queue wait (`measurr.queue_wait_ms`)
+  and `source.execute`, carrying `measurr.source`, `measurr.dialect`, `measurr.statement.kind`
+  (`query`, `lookup`, `rows`, `rows_count`), `measurr.rows`, and `StatementStats`
+  (`measurr.db.bytes_processed`, `measurr.db.cached`, `measurr.db.job_id`). With `includeSql:
+  true`, SQL statements also attach parameterized `db.query.text` (skipped for `rowSource` and
+  `memorySource`).
+- `measurr.cache.get`, `measurr.cache.get_many`, and `measurr.resolver <dataset>.<measure>`:
+  record cache hits/misses (including swallowed cache errors as `ERROR` on the cache span) and
+  `measure.resolved` execution.
+- `measurr.batch` (`queryBatch` / `streamBatch`) and `measurr.metrics` / `measurr.metric <key>`
+  (`createMetricRegistry`, picking up `analytics`'s tracer automatically): solo statements nest
+  under their own `measurr.query`, while batch-coalesced statements and `cache.getMany` nest under
+  the batch/metrics span and carry span links to every query they served.
+- Failures record `error.type`, `measurr.error.code` (for `AnalyticsError` and `MetricError`), an
+  exception event, and `ERROR` status; caller-initiated aborts (`signal.abort()`) and early stream
+  breaks mark `measurr.cancelled: true` with unset status so navigation cancels do not inflate
+  error rates (`timeoutMs` timeouts still record `ERROR`).
+
 Each measure in `listDatasets` has a `valueType`: `count` (a whole number, never null),
 `ratio` (0-1, from `share` and `ratio`), `money` (with its `moneyUnit`) or `number` (sums,
 averages, medians, per-day rates), so a UI knows to format a share as a percentage. A resolved
