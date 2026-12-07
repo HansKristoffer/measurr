@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.0](https://github.com/HansKristoffer/measurr/compare/v1.0.0...v1.1.0) (2026-12-07)
+
+
+### Features
+
+* add OpenTelemetry tracer option for analytics, batches and metrics ([#35](https://github.com/HansKristoffer/measurr/issues/35)) ([c83e3c7](https://github.com/HansKristoffer/measurr/commit/c83e3c73ed3d552581753551d851743505569008))
+
 ## [1.0.0](https://github.com/HansKristoffer/measurr/compare/v0.12.0...v1.0.0) (2026-12-06)
 
 
