@@ -8,9 +8,11 @@ import {
 	AnalyticsError,
 	type AnalyticsErrorCode,
 	type AnalyticsErrorDetails,
-	type QueryOptions
+	type QueryOptions,
+	tracingOf
 } from './analytics.js'
 import type { AnyDataset } from './dataset.js'
+import type { OtelSpanLike } from './otel.js'
 import type {
 	DatasetQuery,
 	DefaultQueryCaps,
@@ -94,10 +96,12 @@ export async function* streamBatch<
 	ctx: Ctx,
 	options: BatchOptions = {}
 ): AsyncGenerator<BatchChunk<DS, Q>, void, undefined> {
+	const tracing = tracingOf(analytics)
 	const { signal, dispose } = createRunSignal(options.signal, options.timeoutMs)
-	try {
+	const entries = Object.entries(queries)
+	const launch = () => {
 		const batch = analytics.batch()
-		const tasks = Object.entries(queries).map(([key, query]) =>
+		return entries.map(([key, query]) =>
 			// `never` skips the rules for a query written in place, which cannot be shown for a
 			// generic `DS`; `query` checks every query when it runs.
 			analytics
@@ -114,12 +118,43 @@ export async function* streamBatch<
 						({ key, error: batchError(error) }) as unknown as BatchChunk<DS, Q>
 				)
 		)
+	}
+	let span: OtelSpanLike | undefined
+	let errors = 0
+	let yielded = 0
+	let threw = false
+	try {
+		const started = tracing?.startSync(
+			'measurr.batch',
+			{
+				attributes: {
+					'measurr.operation': 'batch',
+					'measurr.batch.size': entries.length
+				}
+			},
+			launch
+		)
+		span = started?.span
+		const tasks = started ? started.value : launch()
 
 		for await (const chunk of streamSettled(tasks, signal)) {
+			yielded++
+			if (chunk.error !== undefined) errors++
 			yield chunk
 		}
+	} catch (error) {
+		threw = true
+		tracing?.recordError(span, error, signal)
+		throw error
 	} finally {
 		dispose()
+		if (tracing && span) {
+			tracing.setAttributes(span, {
+				...(errors > 0 && { 'measurr.batch.errors': errors }),
+				...(!threw && yielded < entries.length && { 'measurr.cancelled': true })
+			})
+			tracing.end(span)
+		}
 	}
 }
 

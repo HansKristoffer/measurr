@@ -153,6 +153,18 @@ export {
 } from './expr.js'
 export { analyticsToolGuidance } from './guidance.js'
 export type {
+	AnalyticsTraceContext,
+	AnalyticsTracer,
+	AnalyticsTracerOptions,
+	OtelAttributes,
+	OtelAttributeValue,
+	OtelSpanContextLike,
+	OtelSpanLike,
+	OtelSpanLinkLike,
+	OtelSpanOptionsLike,
+	OtelTracerLike
+} from './otel.js'
+export type {
 	IsoDate,
 	IsoHour,
 	PeriodInput,

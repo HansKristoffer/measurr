@@ -117,12 +117,36 @@ import {
 	datasetResultSchema
 } from './query.js'
 
+import {
+	type AnalyticsTracer,
+	type AnalyticsTracing,
+	type ContextDispatcher,
+	type OtelSpanContextLike,
+	type OtelSpanLike,
+	type StatementTraceMeta,
+	createContextDispatcher,
+	createTracing,
+	linkSpan,
+	spanContextOf
+} from './otel.js'
 import { minorUnitsOf } from './shapes.js'
 import { type Shared, createTimeoutSignal, pushTo, share } from './share.js'
 import { didYouMeanSuffix } from './suggest.js'
 
 /** Internal channel for `metrics.ts` to observe cache hit/miss on `analytics.query`. */
 export const ON_CACHE_STATUS: unique symbol = Symbol('measurr.onCacheStatus')
+
+/** Internal channel for `handler.ts` and `metrics.ts` to reuse `createAnalytics({ tracer })`. */
+export const TRACING: unique symbol = Symbol('measurr.tracing')
+
+export function tracingOf<Ctx = unknown>(
+	analytics: unknown
+): AnalyticsTracing<Ctx> | null {
+	if (typeof analytics !== 'object' || analytics === null) return null
+	return (
+		(analytics as { [TRACING]?: AnalyticsTracing<Ctx> | null })[TRACING] ?? null
+	)
+}
 
 export type Row = Record<string, unknown>
 
@@ -813,6 +837,12 @@ export type AnalyticsOptions<
 	onStatement?:
 		| ((event: AnalyticsStatementEvent<DS[number]['key']>) => unknown)
 		| undefined
+	/**
+	 * Optional OpenTelemetry tracer (e.g. `trace.getTracer('measurr')`) or tracer options.
+	 * Accepts any object shaped like an `@opentelemetry/api` `Tracer`; measurr has no
+	 * OpenTelemetry dependency. Telemetry errors are swallowed so tracing never fails a query.
+	 */
+	tracer?: AnalyticsTracer<Ctx> | undefined
 	/**
 	 * Where finished results are kept and looked up. What it throws or rejects with is
 	 * swallowed: a failing cache is a miss, never a failed query.
@@ -1533,6 +1563,10 @@ export function createAnalytics<
 	}
 	/** Runs in flight by canonical key, so identical queries at the same time share one run. */
 	const inFlight = new Map<string, Shared<ShapedResult>>()
+	const tracing = createTracing(options.tracer)
+	const inFlightSpans = tracing
+		? new WeakMap<Shared<ShapedResult>, OtelSpanContextLike>()
+		: null
 	const deduplicateInFlight = options.deduplicateInFlight ?? true
 	const commentTags = options.commentTags ?? false
 	const lookupCache: LookupTtlConfig | undefined =
@@ -1561,50 +1595,124 @@ export function createAnalytics<
 		signal: AbortSignal | undefined,
 		tenant?: Tenant,
 		batch?: object,
-		bypassCache?: boolean
+		bypassCache?: boolean,
+		traceMeta?: StatementTraceMeta
 	) => {
 		const { name, source } = sourceFor(dataset)
 		const compiled = compileFor(dataset, statement)
 		signal?.throwIfAborted()
-		const release = await limiters.get(source)?.(signal)
-		let stats: StatementStats | undefined
-		const startedAt = performance.now()
-		const heard = (
-			outcome: { rows: number } & (
-				| { outcome: 'success' }
-				| { outcome: 'error'; error: unknown }
-			)
-		) => {
-			if (!options.onStatement) return
-			const event: AnalyticsStatementEvent<DS[number]['key']> = {
-				dataset: dataset.key,
-				source: name,
-				durationMs: Math.round(performance.now() - startedAt),
-				...(stats && { stats }),
-				...outcome
-			}
-			quietly(() => options.onStatement?.(event))
-		}
-		try {
-			signal?.throwIfAborted()
-			const execOptions: SourceExecuteOptions = {
-				...(signal !== undefined && { signal }),
-				...(tenant !== undefined && { tenant }),
-				...(batch !== undefined && { batch }),
-				...(bypassCache && { bypassCache: true }),
-				report: (reported) => {
-					stats = reported
+		const run = async (span: OtelSpanLike | undefined) => {
+			const queueStart = tracing && limiters.has(source) ? performance.now() : 0
+			let release: (() => void) | undefined
+			try {
+				release = await limiters.get(source)?.(signal)
+			} catch (error) {
+				if (queueStart > 0 && span && tracing) {
+					const waited = Math.round(performance.now() - queueStart)
+					if (waited > 0) {
+						tracing.setAttributes(span, { 'measurr.queue_wait_ms': waited })
+					}
 				}
+				throw error
 			}
-			const rows = await source.execute(compiled, execOptions)
-			heard({ outcome: 'success', rows: rows.length })
-			return rows
-		} catch (error) {
-			heard({ outcome: 'error', error, rows: 0 })
-			throw error
-		} finally {
-			release?.()
+			const queueWaitMs =
+				queueStart > 0 ? Math.round(performance.now() - queueStart) : 0
+			let stats: StatementStats | undefined
+			const startedAt = performance.now()
+			const heard = (
+				outcome: { rows: number } & (
+					| { outcome: 'success' }
+					| { outcome: 'error'; error: unknown }
+				)
+			) => {
+				if (!options.onStatement) return
+				const event: AnalyticsStatementEvent<DS[number]['key']> = {
+					dataset: dataset.key,
+					source: name,
+					durationMs: Math.round(performance.now() - startedAt),
+					...(stats && { stats }),
+					...outcome
+				}
+				quietly(() => options.onStatement?.(event))
+			}
+			const recordStats = (rows?: number) => {
+				if (!span || !tracing) return
+				tracing.setAttributes(span, {
+					...(rows !== undefined && { 'measurr.rows': rows }),
+					...(queueWaitMs > 0 && { 'measurr.queue_wait_ms': queueWaitMs }),
+					...(stats?.bytesProcessed !== undefined && {
+						'measurr.db.bytes_processed': stats.bytesProcessed
+					}),
+					...(stats?.cached !== undefined && {
+						'measurr.db.cached': stats.cached
+					}),
+					...(stats?.id !== undefined && { 'measurr.db.job_id': stats.id })
+				})
+			}
+			try {
+				signal?.throwIfAborted()
+				const execOptions: SourceExecuteOptions = {
+					...(signal !== undefined && { signal }),
+					...(tenant !== undefined && { tenant }),
+					...(batch !== undefined && { batch }),
+					...(bypassCache && { bypassCache: true }),
+					report: (reported) => {
+						stats = reported
+					}
+				}
+				const rows = await source.execute(compiled, execOptions)
+				recordStats(rows.length)
+				heard({ outcome: 'success', rows: rows.length })
+				return rows
+			} catch (error) {
+				recordStats()
+				heard({ outcome: 'error', error, rows: 0 })
+				throw error
+			} finally {
+				release?.()
+			}
 		}
+		if (!tracing) return run(undefined)
+		const metrics =
+			traceMeta?.metrics && traceMeta.metrics.length > 0
+				? [...new Set(traceMeta.metrics)]
+				: undefined
+		return tracing.inSpan(
+			`measurr.statement ${name}.${dataset.key}`,
+			{
+				attributes: {
+					'measurr.operation': 'statement',
+					'measurr.dataset': dataset.key,
+					'measurr.source': name,
+					'measurr.dialect': source.dialect.name,
+					'measurr.statement.kind': traceMeta?.kind ?? 'query',
+					...(traceMeta?.rollup && { 'measurr.rollup': traceMeta.rollup }),
+					...(traceMeta?.dimension && {
+						'measurr.dimension': traceMeta.dimension
+					}),
+					...(traceMeta?.shared && { 'measurr.statement.shared': true }),
+					...(traceMeta?.queryCount !== undefined &&
+						traceMeta.queryCount > 1 && {
+							'measurr.statement.query_count': traceMeta.queryCount
+						}),
+					...(traceMeta?.strategy && {
+						'measurr.statement.strategy': traceMeta.strategy
+					}),
+					...(traceMeta?.retrySolo && {
+						'measurr.statement.retry_solo': true
+					}),
+					...(metrics && { 'measurr.metrics': metrics }),
+					...(tracing.includeSql &&
+						source.dialect.name !== 'rows' && {
+							'db.query.text': compiled.text
+						})
+				},
+				...(traceMeta?.links &&
+					traceMeta.links.length > 0 && { links: [...traceMeta.links] })
+			},
+			run,
+			signal
+		)
 	}
 
 	/** `. Did you mean "orders"?` for a dataset key that is not there. */
@@ -2085,7 +2193,8 @@ export function createAnalytics<
 		signal: AbortSignal | undefined,
 		batch: BatchPlanner | undefined,
 		metric: string | undefined,
-		bypassCache: boolean
+		bypassCache: boolean,
+		querySpan?: OtelSpanLike
 	): Promise<ShapedResult> => {
 		const { dataset, effectiveDataset, query, tenant, timezone } = prepared
 		const { period, previous } = prepared
@@ -2093,14 +2202,34 @@ export function createAnalytics<
 		const executionBatch: object = batch ?? {}
 		const runOn =
 			(target: AnyDataset) =>
-			(statement: SelectStatement, sig: AbortSignal | undefined) =>
-				execute(target, statement, sig, tenant, executionBatch, bypassCache)
+			(
+				statement: SelectStatement,
+				sig: AbortSignal | undefined,
+				traceMeta?: StatementTraceMeta
+			) =>
+				execute(
+					target,
+					statement,
+					sig,
+					tenant,
+					executionBatch,
+					bypassCache,
+					traceMeta
+				)
 		// The query's statements read `effectiveDataset`; label lookups read the dataset itself.
 		const runStatement = runOn(effectiveDataset)
+		const soloTraceMeta: StatementTraceMeta | undefined = tracing
+			? {
+					kind: 'query',
+					...(prepared.rollupKey !== null && { rollup: prepared.rollupKey }),
+					...(metric !== undefined && { metrics: [metric] })
+				}
+			: undefined
 		const run = (statement: SelectStatement) =>
 			runStatement(
 				withComment(statement, commentTags, dataset.key, [metric]),
-				signal
+				signal,
+				soloTraceMeta
 			)
 
 		const open = openFilters(dataset, query)
@@ -2110,7 +2239,8 @@ export function createAnalytics<
 						signal,
 						batch,
 						dialect,
-						ttlCache: bypassCache ? undefined : lookupCache
+						ttlCache: bypassCache ? undefined : lookupCache,
+						querySpan
 					})
 				: new Map<string, (string | number)[]>()
 		const filters = resolvedFilters(query, resolvedValues)
@@ -2145,7 +2275,7 @@ export function createAnalytics<
 					shapeMeasures(dataset, entry.uses, raw, dialect)
 				// createAnalytics refuses a resolved measure without a resolver.
 				const resolver = resolvers[dataset.key]?.[key] as AnyResolver
-				const output = await resolver({
+				const resolverInput = {
 					rows: kept.map((raw, index) => ({
 						dimensions: Object.fromEntries(
 							groupBy.map((group) => [group, rows[index]?.[group]])
@@ -2158,7 +2288,22 @@ export function createAnalytics<
 					period: resultPeriod(target, timezone),
 					tenant,
 					ctx
-				})
+				}
+				const output = tracing
+					? await tracing.inSpan(
+							`measurr.resolver ${dataset.key}.${key}`,
+							{
+								attributes: {
+									'measurr.operation': 'resolver',
+									'measurr.dataset': dataset.key,
+									'measurr.measure': key,
+									'measurr.rows': rows.length
+								}
+							},
+							async () => resolver(resolverInput),
+							signal
+						)
+					: await resolver(resolverInput)
 				if (output.rows.length !== rows.length) {
 					throw new Error(
 						`The resolver for ${dataset.key}.${key} returned ${output.rows.length} values for ${rows.length} rows`
@@ -2293,11 +2438,23 @@ export function createAnalytics<
 		}
 
 		const { statements: slots, skip, empty } = plan
+		const batchTrace =
+			batch && tracing
+				? {
+						spanContext: spanContextOf(querySpan),
+						queryId: {},
+						dispatch: createContextDispatcher()
+					}
+				: undefined
 		const runSlot = (name: SlotName): Promise<readonly Row[]> | null => {
 			const slot = slots[name]
 			if (!slot) return null
 			if (skip[name]) return Promise.resolve(slot.grouped ? [] : [{}])
-			const request = slot.toBatchRequest({ execute: runStatement, signal })
+			const request = slot.toBatchRequest({
+				execute: runStatement,
+				signal,
+				...batchTrace
+			})
 			return batch ? batch.submit(request) : run(request.alone())
 		}
 		const [
@@ -2442,16 +2599,10 @@ export function createAnalytics<
 		key: string,
 		entry: CacheEntry<Ctx, DS[number]['key']>,
 		batch: BatchPlanner | undefined,
-		slot: BatchSlot | undefined
+		slot: BatchSlot | undefined,
+		spanContext?: OtelSpanContextLike
 	): Promise<ShapedResult | null> => {
-		try {
-			let value: unknown
-			if (batch && cacheGetMany) {
-				value = await batch.cacheGet(key, entry, cacheGetMany, slot)
-			} else {
-				slot?.reachedCache()
-				value = await options.cache?.get(key, entry)
-			}
+		const validate = (value: unknown): ShapedResult | null => {
 			if (value === null || value === undefined) return null
 			const ds = byKey.get(entry.dataset)
 			if (ds && isValidCachedResult(ds, value)) {
@@ -2459,6 +2610,41 @@ export function createAnalytics<
 			}
 			const parsed = resultSchemaFor(entry.dataset).safeParse(value)
 			return parsed.success ? (parsed.data as ShapedResult) : null
+		}
+		try {
+			if (batch && cacheGetMany) {
+				const value = await batch.cacheGet(
+					key,
+					entry,
+					cacheGetMany,
+					slot,
+					spanContext
+				)
+				return validate(value)
+			}
+			slot?.reachedCache()
+			if (!tracing) {
+				return validate(await options.cache?.get(key, entry))
+			}
+			return await tracing.inSpan(
+				'measurr.cache.get',
+				{
+					attributes: {
+						'measurr.operation': 'cache_get',
+						'measurr.dataset': entry.dataset,
+						...(entry.metric !== undefined && {
+							'measurr.metric': entry.metric
+						})
+					}
+				},
+				async (cacheSpan) => {
+					const hit = validate(await options.cache?.get(key, entry))
+					tracing.setAttributes(cacheSpan, {
+						'measurr.cache': hit ? 'hit' : 'miss'
+					})
+					return hit
+				}
+			)
 		} catch {
 			slot?.reachedCache()
 			return null
@@ -2505,83 +2691,164 @@ export function createAnalytics<
 		let slot: BatchSlot | undefined
 		const { signal, dispose } = createTimeoutSignal(userSignal, timeoutMs)
 
-		try {
-			signal?.throwIfAborted()
-			const batch = batchOf(queryOptions.batch)
-			slot = batch?.join()
-			const prepared = await prepare(input, ctx, batch, useRollups)
-			rollupUsed = prepared.rollupKey ?? undefined
-			const entry: CacheEntry<Ctx, DS[number]['key']> = {
-				dataset: prepared.dataset.key,
-				ctx,
-				...(metric !== undefined && { metric }),
-				period: resultPeriod(prepared.period, prepared.timezone),
-				historical: Boolean(
-					prepared.period &&
-						prepared.period.end.getTime() <= prepared.now.getTime()
-				)
-			}
-			const fingerprint = fingerprints.get(prepared.dataset.key)
-			const key =
-				options.cache && fingerprint && useRollups
-					? await cacheKey(prepared, await fingerprint)
-					: null
-			let result: ShapedResult | null = null
-			if (key && !bypassCache) {
-				result = await cachedResult(key, entry, batch, slot)
-			} else {
-				slot?.reachedCache()
-			}
-			if (key) {
-				cache = result ? 'hit' : 'miss'
-				onCacheStatus?.(cache === 'hit')
-			}
-			if (!result) {
-				const dedupeKey =
-					deduplicateInFlight && !bypassCache
-						? (key ?? inFlightKey(prepared))
-						: null
-				const runAndStore = async (runSignal: AbortSignal | undefined) => {
-					const fresh = await runQuery(
-						prepared,
-						ctx,
-						runSignal,
-						batch,
-						metric,
-						bypassCache
-					)
-					if (key) store(key, fresh, entry)
-					return fresh
+		const runBody = async (
+			span: OtelSpanLike | undefined
+		): Promise<ShapedResult> => {
+			try {
+				signal?.throwIfAborted()
+				const batch = batchOf(queryOptions.batch)
+				slot = batch?.join()
+				const prepared = await prepare(input, ctx, batch, useRollups)
+				rollupUsed = prepared.rollupKey ?? undefined
+				if (span && tracing) {
+					tracing.setAttributes(span, {
+						'measurr.measures': [...prepared.query.measures],
+						...(prepared.query.groupBy.length > 0 && {
+							'measurr.group_by': [...prepared.query.groupBy]
+						}),
+						...(prepared.query.groupingSets !== null && {
+							'measurr.grouping_sets': prepared.query.groupingSets.length
+						}),
+						...(prepared.query.compare !== null && {
+							'measurr.compare': prepared.query.compare
+						}),
+						...(prepared.period
+							? { 'measurr.period.days': prepared.period.days }
+							: { 'measurr.period.all': true }),
+						...(rollupUsed !== undefined && { 'measurr.rollup': rollupUsed })
+					})
 				}
-				const running = dedupeKey
-					? share(inFlight, dedupeKey, runAndStore, signal)
-					: runAndStore(signal)
-				// Its statements are with the batch by now, or come after its label lookups.
-				slot?.done()
-				result = await running
-			}
+				const entry: CacheEntry<Ctx, DS[number]['key']> = {
+					dataset: prepared.dataset.key,
+					ctx,
+					...(metric !== undefined && { metric }),
+					period: resultPeriod(prepared.period, prepared.timezone),
+					historical: Boolean(
+						prepared.period &&
+							prepared.period.end.getTime() <= prepared.now.getTime()
+					)
+				}
+				const fingerprint = fingerprints.get(prepared.dataset.key)
+				const key =
+					options.cache && fingerprint && useRollups
+						? await cacheKey(prepared, await fingerprint)
+						: null
+				let result: ShapedResult | null = null
+				if (key && !bypassCache) {
+					result = await cachedResult(
+						key,
+						entry,
+						batch,
+						slot,
+						spanContextOf(span)
+					)
+				} else {
+					slot?.reachedCache()
+				}
+				if (key) {
+					cache = result ? 'hit' : 'miss'
+					if (span && tracing) {
+						tracing.setAttributes(span, { 'measurr.cache': cache })
+					}
+					onCacheStatus?.(cache === 'hit')
+				}
+				if (!result) {
+					const dedupeKey =
+						deduplicateInFlight && !bypassCache
+							? (key ?? inFlightKey(prepared))
+							: null
+					const runAndStore = async (runSignal: AbortSignal | undefined) => {
+						const fresh = await runQuery(
+							prepared,
+							ctx,
+							runSignal,
+							batch,
+							metric,
+							bypassCache,
+							span
+						)
+						if (key) store(key, fresh, entry)
+						return fresh
+					}
+					const existing = dedupeKey ? inFlight.get(dedupeKey) : undefined
+					if (existing && span && tracing) {
+						tracing.setAttributes(span, { 'measurr.deduplicated': true })
+						linkSpan(span, inFlightSpans?.get(existing))
+					}
+					const running = dedupeKey
+						? share(inFlight, dedupeKey, runAndStore, signal)
+						: runAndStore(signal)
+					if (dedupeKey && !existing && span && inFlightSpans) {
+						const created = inFlight.get(dedupeKey)
+						const spanCtx = spanContextOf(span)
+						if (created && spanCtx) inFlightSpans.set(created, spanCtx)
+					}
+					// Its statements are with the batch by now, or come after its label lookups.
+					slot?.done()
+					result = await running
+				}
 
-			report(
-				{
-					...heard(result.rows.length),
-					outcome: 'success',
-					...(cache && { cache })
-				},
-				ctx
-			)
-			return {
-				...result,
-				fields: result.fields ?? resultFields(prepared.dataset, prepared.query)
+				if (span && tracing) {
+					tracing.setAttributes(span, {
+						'measurr.rows': result.rows.length,
+						...(result.truncated && { 'measurr.truncated': true })
+					})
+				}
+				report(
+					{
+						...heard(result.rows.length),
+						outcome: 'success',
+						...(cache && { cache })
+					},
+					ctx
+				)
+				return {
+					...result,
+					fields:
+						result.fields ?? resultFields(prepared.dataset, prepared.query)
+				}
+			} catch (error) {
+				report(
+					{ ...heard(0), outcome: 'error', ...(cache && { cache }), error },
+					ctx
+				)
+				throw error
+			} finally {
+				// A query that failed or was answered by the cache adds no statement.
+				slot?.done()
 			}
-		} catch (error) {
-			report(
-				{ ...heard(0), outcome: 'error', ...(cache && { cache }), error },
-				ctx
+		}
+
+		try {
+			if (!tracing) return await runBody(undefined)
+			const name = metric
+				? `measurr.query ${metric}`
+				: dataset !== null
+					? `measurr.query ${dataset}`
+					: 'measurr.query'
+			return await tracing.inSpan(
+				name,
+				{
+					attributes: {
+						'measurr.operation': 'query',
+						...(dataset !== null && { 'measurr.dataset': dataset }),
+						...(metric !== undefined && { 'measurr.metric': metric }),
+						...(queryOptions.batch !== undefined && { 'measurr.batch': true }),
+						...(bypassCache && { 'measurr.bypass_cache': true }),
+						...tracing.callAttributes(
+							{
+								operation: 'query',
+								...(dataset !== null && { dataset }),
+								...(metric !== undefined && { metric })
+							},
+							ctx
+						)
+					}
+				},
+				runBody,
+				signal
 			)
-			throw error
 		} finally {
-			// A query that failed or was answered by the cache adds no statement.
-			slot?.done()
 			dispose()
 		}
 	}
@@ -2692,7 +2959,9 @@ export function createAnalytics<
 			listOptions.signal,
 			listOptions.timeoutMs
 		)
-		try {
+		const runBody = async (
+			span: OtelSpanLike | undefined
+		): Promise<DimensionValueOption[]> => {
 			signal?.throwIfAborted()
 			const limit = listOptions.limit ?? 50
 			if (!Number.isInteger(limit) || limit < 1 || limit > 500) {
@@ -2735,6 +3004,12 @@ export function createAnalytics<
 					values.push({ key, label })
 					if (values.length >= limit) break
 				}
+				if (span && tracing) {
+					tracing.setAttributes(span, {
+						'measurr.dimension.category': 'closed',
+						'measurr.rows': values.length
+					})
+				}
 				return values
 			}
 
@@ -2747,12 +3022,61 @@ export function createAnalytics<
 				timezone: await timezoneOf(ctx),
 				semiJoin: dialect.capabilities?.semiJoinLookup
 			})
-			const rows = await execute(dataset, statement, signal, tenant, {})
-			return rows.map((row) => ({
+			const rows = await execute(
+				dataset,
+				statement,
+				signal,
+				tenant,
+				{},
+				false,
+				tracing ? { kind: 'lookup', dimension: dimensionKey } : undefined
+			)
+			const result = rows.map((row) => ({
 				// Lookups read only non-null keys.
 				key: decodeKey(dimension, row.key, dialect) as string | number,
 				label: String(row.label ?? row.key)
 			}))
+			if (span && tracing) {
+				tracing.setAttributes(span, {
+					'measurr.dimension.category': 'open',
+					'measurr.rows': result.length
+				})
+			}
+			return result
+		}
+		try {
+			if (!tracing) return await runBody(undefined)
+			const knownDs = byKey.get(datasetKey)
+			const knownDim =
+				knownDs && Object.hasOwn(knownDs.dimensions, dimensionKey)
+					? dimensionKey
+					: null
+			const name =
+				knownDs && knownDim
+					? `measurr.list_values ${knownDs.key}.${knownDim}`
+					: knownDs
+						? `measurr.list_values ${knownDs.key}`
+						: 'measurr.list_values'
+			return await tracing.inSpan(
+				name,
+				{
+					attributes: {
+						'measurr.operation': 'list_values',
+						...(knownDs && { 'measurr.dataset': knownDs.key }),
+						...(knownDim && { 'measurr.dimension': knownDim }),
+						...tracing.callAttributes(
+							{
+								operation: 'list_values',
+								...(knownDs && { dataset: knownDs.key }),
+								...(knownDim && { dimension: knownDim })
+							},
+							ctx
+						)
+					}
+				},
+				runBody,
+				signal
+			)
 		} finally {
 			dispose()
 		}
@@ -3020,119 +3344,171 @@ export function createAnalytics<
 			rawOptions?.signal,
 			rawOptions?.timeoutMs
 		)
-		try {
-			signal?.throwIfAborted()
-			const prepared = await prepareRows(input, ctx, rawOptions)
-			const { dataset, query, tenant, timezone, period, plan } = prepared
-			const { columns, limit: pageSize } = plan
-			const { dialect } = sourceFor(dataset).source
-			const run = (statement: SelectStatement, sig: AbortSignal | undefined) =>
-				execute(dataset, statement, sig, tenant, {})
-			const open = openFilters(dataset, query)
-			const resolvedValues =
-				open.length > 0
-					? await resolveOpenValues(prepared, open, run, {
-							signal,
-							batch: undefined,
-							dialect,
-							ttlCache: lookupCache
-						})
-					: new Map<string, (string | number)[]>()
-			const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
-			const statements = rowsStatements(prepared, resolvedValues)
-			const [rawRows, countRows] = statements.empty
-				? [[], prepared.includeTotal ? [{ row_count: 0 }] : undefined]
-				: await Promise.all([
-						run(statements.page, signal),
-						statements.count && run(statements.count, signal)
-					])
+		const runBody = async (
+			span: OtelSpanLike | undefined
+		): Promise<RowsResult<Row>> => {
+			try {
+				signal?.throwIfAborted()
+				const prepared = await prepareRows(input, ctx, rawOptions)
+				const { dataset, query, tenant, timezone, period, plan } = prepared
+				const { columns, limit: pageSize } = plan
+				const { dialect } = sourceFor(dataset).source
+				const run = (
+					statement: SelectStatement,
+					sig: AbortSignal | undefined,
+					traceMeta?: StatementTraceMeta
+				) => execute(dataset, statement, sig, tenant, {}, false, traceMeta)
+				const open = openFilters(dataset, query)
+				const resolvedValues =
+					open.length > 0
+						? await resolveOpenValues(prepared, open, run, {
+								signal,
+								batch: undefined,
+								dialect,
+								ttlCache: lookupCache
+							})
+						: new Map<string, (string | number)[]>()
+				const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
+				const statements = rowsStatements(prepared, resolvedValues)
+				const [rawRows, countRows] = statements.empty
+					? [[], prepared.includeTotal ? [{ row_count: 0 }] : undefined]
+					: await Promise.all([
+							run(
+								statements.page,
+								signal,
+								tracing ? { kind: 'rows' } : undefined
+							),
+							statements.count &&
+								run(
+									statements.count,
+									signal,
+									tracing ? { kind: 'rows_count' } : undefined
+								)
+						])
 
-			const hasMore = rawRows.length > pageSize
-			const kept = hasMore ? rawRows.slice(0, pageSize) : rawRows
-			const totalCount =
-				prepared.includeTotal && countRows
-					? (dialect.decodeNumber(countRows[0]?.row_count) ?? 0)
-					: undefined
+				const hasMore = rawRows.length > pageSize
+				const kept = hasMore ? rawRows.slice(0, pageSize) : rawRows
+				const totalCount =
+					prepared.includeTotal && countRows
+						? (dialect.decodeNumber(countRows[0]?.row_count) ?? 0)
+						: undefined
 
-			// Detect uniform currency across returned page when currencyColumn is present.
-			let uniformCurrency: string | null = null
-			if (prepared.hasMoneyColumn) {
-				if (dataset.currencyColumn) {
-					const found = new Set<string>()
-					let sawEmpty = false
-					for (const raw of kept) {
-						const cur = raw[ROW_CURRENCY_ALIAS]
-						const str = cur === null || cur === undefined ? '' : String(cur)
-						if (str === '') sawEmpty = true
-						else found.add(str)
+				// Detect uniform currency across returned page when currencyColumn is present.
+				let uniformCurrency: string | null = null
+				if (prepared.hasMoneyColumn) {
+					if (dataset.currencyColumn) {
+						const found = new Set<string>()
+						let sawEmpty = false
+						for (const raw of kept) {
+							const cur = raw[ROW_CURRENCY_ALIAS]
+							const str = cur === null || cur === undefined ? '' : String(cur)
+							if (str === '') sawEmpty = true
+							else found.add(str)
+						}
+						if (!sawEmpty && found.size === 1) {
+							uniformCurrency = [...found][0] ?? null
+						}
+					} else if (prepared.currencyScope?.kind === 'single') {
+						uniformCurrency = prepared.currencyScope.code
 					}
-					if (!sawEmpty && found.size === 1) {
-						uniformCurrency = [...found][0] ?? null
-					}
-				} else if (prepared.currencyScope?.kind === 'single') {
-					uniformCurrency = prepared.currencyScope.code
 				}
-			}
 
-			const inferredTypes = new Map<string, SqlType>()
-			const outRows = kept.map((raw) => {
-				const out: Row = {}
-				for (const colKey of columns) {
+				const inferredTypes = new Map<string, SqlType>()
+				const outRows = kept.map((raw) => {
+					const out: Row = {}
+					for (const colKey of columns) {
+						const col = rowsConfig.columns[colKey] as AnyRowColumn
+						const val = raw[colKey]
+						if (val === null || val === undefined) {
+							out[colKey] = null
+							continue
+						}
+						if (col.moneyUnit !== undefined || col.sqlType === 'number') {
+							out[colKey] = dialect.decodeNumber(val)
+							inferredTypes.set(colKey, 'number')
+						} else if (col.sqlType === 'timestamp' || val instanceof Date) {
+							out[colKey] = val instanceof Date ? val : new Date(String(val))
+							inferredTypes.set(colKey, 'timestamp')
+						} else if (col.sqlType === 'boolean' || typeof val === 'boolean') {
+							out[colKey] = Boolean(val)
+							inferredTypes.set(colKey, 'boolean')
+						} else if (typeof val === 'number') {
+							out[colKey] = val
+							inferredTypes.set(colKey, 'number')
+						} else {
+							out[colKey] = String(val)
+							inferredTypes.set(colKey, 'string')
+						}
+					}
+					return out
+				})
+
+				const fields: RowsField[] = columns.map((colKey) => {
 					const col = rowsConfig.columns[colKey] as AnyRowColumn
-					const val = raw[colKey]
-					if (val === null || val === undefined) {
-						out[colKey] = null
-						continue
+					const sqlType = col.sqlType ?? inferredTypes.get(colKey) ?? 'string'
+					if (col.moneyUnit !== undefined) {
+						return {
+							key: colKey,
+							label: col.label,
+							sqlType,
+							moneyUnit: col.moneyUnit,
+							...moneyOf(uniformCurrency, options.minorUnits)
+						}
 					}
-					if (col.moneyUnit !== undefined || col.sqlType === 'number') {
-						out[colKey] = dialect.decodeNumber(val)
-						inferredTypes.set(colKey, 'number')
-					} else if (col.sqlType === 'timestamp' || val instanceof Date) {
-						out[colKey] = val instanceof Date ? val : new Date(String(val))
-						inferredTypes.set(colKey, 'timestamp')
-					} else if (col.sqlType === 'boolean' || typeof val === 'boolean') {
-						out[colKey] = Boolean(val)
-						inferredTypes.set(colKey, 'boolean')
-					} else if (typeof val === 'number') {
-						out[colKey] = val
-						inferredTypes.set(colKey, 'number')
-					} else {
-						out[colKey] = String(val)
-						inferredTypes.set(colKey, 'string')
-					}
+					return { key: colKey, label: col.label, sqlType }
+				})
+
+				if (span && tracing) {
+					tracing.setAttributes(span, {
+						'measurr.rows': outRows.length,
+						'measurr.rows.page': prepared.page,
+						'measurr.rows.page_size': pageSize,
+						'measurr.rows.has_more': hasMore,
+						...(totalCount !== undefined && {
+							'measurr.rows.total_count': totalCount
+						})
+					})
 				}
-				return out
-			})
 
-			const fields: RowsField[] = columns.map((colKey) => {
-				const col = rowsConfig.columns[colKey] as AnyRowColumn
-				const sqlType = col.sqlType ?? inferredTypes.get(colKey) ?? 'string'
-				if (col.moneyUnit !== undefined) {
-					return {
-						key: colKey,
-						label: col.label,
-						sqlType,
-						moneyUnit: col.moneyUnit,
-						...moneyOf(uniformCurrency, options.minorUnits)
-					}
+				report({ ...heard(outRows.length), outcome: 'success' }, ctx)
+
+				return {
+					period: resultPeriod(period, timezone),
+					rows: outRows,
+					page: prepared.page,
+					pageSize,
+					hasMore,
+					...(totalCount !== undefined && { totalCount }),
+					fields
 				}
-				return { key: colKey, label: col.label, sqlType }
-			})
-
-			report({ ...heard(outRows.length), outcome: 'success' }, ctx)
-
-			return {
-				period: resultPeriod(period, timezone),
-				rows: outRows,
-				page: prepared.page,
-				pageSize,
-				hasMore,
-				...(totalCount !== undefined && { totalCount }),
-				fields
+			} catch (error) {
+				report({ ...heard(0), outcome: 'error', error }, ctx)
+				throw error
 			}
-		} catch (error) {
-			report({ ...heard(0), outcome: 'error', error }, ctx)
-			throw error
+		}
+
+		try {
+			if (!tracing) return await runBody(undefined)
+			const name =
+				datasetKey !== null ? `measurr.rows ${datasetKey}` : 'measurr.rows'
+			return await tracing.inSpan(
+				name,
+				{
+					attributes: {
+						'measurr.operation': 'rows',
+						...(datasetKey !== null && { 'measurr.dataset': datasetKey }),
+						...tracing.callAttributes(
+							{
+								operation: 'rows',
+								...(datasetKey !== null && { dataset: datasetKey })
+							},
+							ctx
+						)
+					}
+				},
+				runBody,
+				signal
+			)
 		} finally {
 			dispose()
 		}
@@ -3151,12 +3527,12 @@ export function createAnalytics<
 	}
 
 	type Instance = Analytics<DS, Ctx, QueryCaps<MaxM, MaxG>>
-	return {
+	const instance: Instance = {
 		datasets: options.datasets,
 		query: query as unknown as Instance['query'],
 		defineQuery: ((input: unknown) => input) as Instance['defineQuery'],
 		batch: () => {
-			const batch = new BatchPlanner()
+			const batch = new BatchPlanner(tracing)
 			batches.add(batch)
 			return batch as unknown as QueryBatch
 		},
@@ -3200,6 +3576,8 @@ export function createAnalytics<
 		rows: rows as unknown as Instance['rows'],
 		explainRows: explainRows as unknown as Instance['explainRows']
 	}
+	if (tracing) Object.defineProperty(instance, TRACING, { value: tracing })
+	return instance
 }
 
 /**
@@ -4048,9 +4426,13 @@ type PlannedSlot = {
 	toBatchRequest: (runtime: {
 		execute: (
 			statement: SelectStatement,
-			signal: AbortSignal | undefined
+			signal: AbortSignal | undefined,
+			trace?: StatementTraceMeta
 		) => Promise<readonly Row[]>
 		signal: AbortSignal | undefined
+		spanContext?: OtelSpanContextLike | undefined
+		queryId?: object | undefined
+		dispatch?: ContextDispatcher | undefined
 	}) => BatchRequest
 }
 
@@ -4369,7 +4751,7 @@ function queryStatements(
 	}): PlannedSlot => ({
 		grouped: spec.grouped,
 		alone: spec.alone,
-		toBatchRequest: ({ execute, signal }) => ({
+		toBatchRequest: ({ execute, signal, spanContext, queryId, dispatch }) => ({
 			dataset,
 			dialect,
 			execute,
@@ -4395,6 +4777,9 @@ function queryStatements(
 			metric,
 			commentTags,
 			signal,
+			...(spanContext !== undefined && { spanContext }),
+			...(queryId !== undefined && { queryId }),
+			...(dispatch !== undefined && { dispatch }),
 			alone: spec.alone
 		})
 	})
@@ -4711,17 +5096,19 @@ async function resolveOpenValues(
 	open: readonly OpenFilter[],
 	runWithSignal: (
 		statement: SelectStatement,
-		signal: AbortSignal | undefined
+		signal: AbortSignal | undefined,
+		traceMeta?: StatementTraceMeta
 	) => Promise<readonly Row[]>,
 	runtime: {
 		signal: AbortSignal | undefined
 		batch: BatchPlanner | undefined
 		dialect: Dialect
 		ttlCache: LookupTtlConfig | undefined
+		querySpan?: OtelSpanLike | undefined
 	}
 ): Promise<Map<string, (string | number)[]>> {
 	const { dataset, tenant, now, timezone, rowScope, rowScopeKey } = scoped
-	const { signal, batch, dialect, ttlCache } = runtime
+	const { signal, batch, dialect, ttlCache, querySpan } = runtime
 	const tenantKey = scopeKey(tenant)
 	const nowMs = now.getTime()
 	const runLookup = async (
@@ -4750,13 +5137,18 @@ async function resolveOpenValues(
 			timezone,
 			semiJoin: dialect.capabilities?.semiJoinLookup
 		})
+		const lookupMeta: StatementTraceMeta = {
+			kind: 'lookup',
+			dimension: dimensionKey
+		}
 		const rows = batch
 			? await batch.lookup(
 					key,
-					(shared) => runWithSignal(statement, shared),
-					signal
+					(shared) => runWithSignal(statement, shared, lookupMeta),
+					signal,
+					querySpan
 				)
-			: await runWithSignal(statement, signal)
+			: await runWithSignal(statement, signal, lookupMeta)
 		if (ttlCache) {
 			if (ttlCache.store.size >= ttlCache.maxEntries) {
 				const oldest = ttlCache.store.keys().next().value
