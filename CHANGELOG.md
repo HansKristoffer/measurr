@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.1](https://github.com/HansKristoffer/measurr/compare/v1.1.0...v1.1.1) (2026-12-13)
+
+
+### Performance Improvements
+
+* speed up analytics queries and fix grouped results ([#37](https://github.com/HansKristoffer/measurr/issues/37)) ([fc72d2d](https://github.com/HansKristoffer/measurr/commit/fc72d2d52e07d34a768b5c53afe97f46ff24c663))
+
 ## [1.1.0](https://github.com/HansKristoffer/measurr/compare/v1.0.0...v1.1.0) (2026-12-07)
 
 
