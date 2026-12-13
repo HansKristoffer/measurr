@@ -29,6 +29,7 @@ import {
 	hierarchySets,
 	ilike,
 	measure,
+	rowColumn,
 	startsWith,
 	table
 } from './index.js'
@@ -43,7 +44,7 @@ import {
 	rowSource,
 	unwrap
 } from './rows.js'
-import { presentKpi, presentLeaderboard } from './shapes.js'
+import { presentKpi, presentLeaderboard, presentTable } from './shapes.js'
 
 const DAY_MS = 86_400_000
 
@@ -71,6 +72,48 @@ const ordersOfA = (from: Date, to = new Date(NOW.getTime() + DAY_MS)) =>
 
 describe('a source over rows in memory', () => {
 	const analytics = analyticsOn(memorySource(tables))
+
+	test('declared field names survive grouping, totals, table presentation and drilldown', async () => {
+		const item = table<{ tenantId: string; id: number }>('items')
+		const items = defineDataset({
+			key: 'items',
+			label: 'Items',
+			description: 'Items by ID',
+			from: item,
+			tenantColumn: item.col('tenantId'),
+			time: null,
+			measures: { ['__proto__']: measure.count({ label: 'Count' }) },
+			dimensions: {
+				constructor: dimension.number(item.col('id'), { label: 'ID' })
+			},
+			rows: {
+				key: item.col('id'),
+				columns: { ['__proto__']: rowColumn(item.col('id'), { label: 'ID' }) }
+			}
+		})
+		const app = createAnalytics({
+			datasets: [items],
+			sources: { main: memorySource({ items: [{ tenantId: 'A', id: 100 }] }) },
+			tenant: () => 'A'
+		})
+		const result = await app.query(
+			{
+				dataset: 'items',
+				measures: ['__proto__'],
+				groupBy: ['constructor']
+			},
+			{}
+		)
+		expect(result.totals).toEqual({ ['__proto__']: 1 })
+		expect(result.rows).toEqual([
+			{ constructor: { key: 100, label: '100' }, ['__proto__']: 1 }
+		])
+		expect(presentTable(result).rows).toEqual([
+			{ constructor: 100, ['__proto__']: 1 }
+		])
+		const details = await app.rows({ dataset: 'items' }, {}, {})
+		expect(details.rows).toEqual([{ ['__proto__']: 100 }])
+	})
 
 	test('rows are checked against the row types it is given', () => {
 		const typeOnly = () => {
@@ -235,6 +278,25 @@ describe('a source over rows in memory', () => {
 		])
 	})
 
+	test('grouping sets can request subtotals in a different order than groupBy', async () => {
+		const base = { dataset: 'orders', measures: ['orders'] } as const
+		const result = await analytics.query(
+			{
+				...base,
+				groupBy: ['status', 'region'],
+				groupingSets: [['region'], ['status'], []]
+			},
+			tenantA
+		)
+		const [regions, statuses] = result.groupingSets
+		expect(regions.rows).toEqual(
+			(await analytics.query({ ...base, groupBy: ['region'] }, tenantA)).rows
+		)
+		expect(statuses.rows).toEqual(
+			(await analytics.query({ ...base, groupBy: ['status'] }, tenantA)).rows
+		)
+	})
+
 	test('each grouping set keeps its own top rows', async () => {
 		const from = new Date('2026-09-01T00:00:00Z')
 		const revenueBy = (key: (order: Omit<Order, 'metadata'>) => string) => {
@@ -341,9 +403,8 @@ describe('a source over an API', () => {
 		)
 
 		const [fromOrders, fromRegions, fromRefunds] = requests
-		const loaded = tables.orders.filter(
-			(order) => order.tenantId === 'A' && !order.isTest
-		)
+		// The API ignores the date filters. Out-of-period keys must still stay local.
+		const loaded = ordersOfA(new Date('2026-10-06T00:00:00Z'))
 		expect(requests.map((request) => request.table)).toEqual([
 			'orders',
 			'regions',
@@ -365,6 +426,22 @@ describe('a source over an API', () => {
 			{ column: 'orderId', op: 'in', values: loaded.map((order) => order.id) }
 		])
 		expect(result.rows.length).toBeGreaterThan(0)
+	})
+
+	test('an empty root skips secondary loads and still returns SQL aggregates', async () => {
+		const { analytics, requests } = recording()
+		const result = await analytics.query(
+			{
+				dataset: 'orders',
+				measures: ['refunded', 'revenue'],
+				groupBy: ['region'],
+				period: { from: '2000-01-01', to: '2000-01-02' }
+			},
+			tenantA
+		)
+		expect(requests.every((request) => request.table === 'orders')).toBe(true)
+		expect(result.rows).toEqual([])
+		expect(result.totals).toEqual({ refunded: 0, revenue: null })
 	})
 
 	test('a query for its rows and its totals loads the table once', async () => {

@@ -1539,6 +1539,55 @@ describe('query options', () => {
 		expect(keys[0]).not.toBe(keys[1])
 	})
 
+	test('a parameter or a derived calculation changing invalidates persisted results', async () => {
+		const store = new Map<string, unknown>()
+		const order = table<Order>('orders')
+		const read = async (status: Order['status'], invert: boolean) => {
+			const counts = defineDataset({
+				key: 'counts',
+				label: 'Counts',
+				description: 'Orders of the selected status',
+				from: order,
+				tenantColumn: order.col('tenantId'),
+				time: null,
+				measures: {
+					total: measure.count({ label: 'Total' }),
+					selected: measure.countWhere(eq(order.col('status'), status), {
+						label: 'Selected'
+					}),
+					rate: invert
+						? measure.ratio('total', 'selected', { label: 'Rate' })
+						: measure.ratio('selected', 'total', { label: 'Rate' })
+				},
+				dimensions: {}
+			})
+			const analytics = createAnalytics({
+				datasets: [counts],
+				sources: {
+					main: memorySource({
+						orders: ['OPEN', 'PAID', 'PAID'].map((status) => ({
+							status,
+							tenantId: 't1'
+						}))
+					})
+				},
+				tenant: () => 't1',
+				cache: {
+					get: (key) => store.get(key),
+					set: (key, value) => store.set(key, value)
+				}
+			})
+			return (
+				await analytics.query({ dataset: 'counts', measures: ['rate'] }, {})
+			).totals.rate
+		}
+		expect(await read('OPEN', false)).toBeCloseTo(1 / 3)
+		expect(await read('PAID', false)).toBeCloseTo(2 / 3)
+		expect(await read('PAID', true)).toBeCloseTo(3 / 2)
+		expect(await read('OPEN', false)).toBeCloseTo(1 / 3)
+		expect(store.size).toBe(3)
+	})
+
 	test('onQuery and the cache hear the metric a query runs for', async () => {
 		const events: AnalyticsQueryEvent[] = []
 		const entries: unknown[] = []
@@ -2472,6 +2521,20 @@ describe('bypassCache, timeoutMs, rowScope, listValues and formula access', () =
 		// Malformed queries fall back to Zod and reject cleanly with invalid_query
 		for (const bad of [
 			{ dataset: 'orders', measures: ['nonexistent'] },
+			{ dataset: 'orders', measures: ['constructor'] },
+			{ dataset: 'orders', measures: ['orders'], time: 'toString' },
+			...[
+				{ dimension: 'status', op: 'in', values: ['__proto__'] },
+				{ dimension: 'region', op: 'in', values: [Number.NaN] },
+				{ dimension: 'rating', op: 'between', from: -Infinity },
+				{ dimension: 'rating', op: 'lt', value: '3' },
+				{ dimension: 'day', op: 'gte', value: '2026-02-29' },
+				{ dimension: 'status', op: 'gt', value: 'PAID' }
+			].map((filter) => ({
+				dataset: 'orders',
+				measures: ['orders'],
+				filters: [filter]
+			})),
 			{ dataset: 'orders', measures: ['orders'], limit: -5 },
 			{
 				dataset: 'orders',

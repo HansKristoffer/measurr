@@ -3,6 +3,7 @@ import { z } from 'zod'
 import { createAnalytics } from './index.js'
 import { postgresDialect } from './dialects/postgres.js'
 import { orderBook, orders } from './fixtures/orders.js'
+import { ledger } from './fixtures/ledger.js'
 
 const analytics = createAnalytics({
 	datasets: [orders, orderBook],
@@ -62,6 +63,29 @@ describe('query schema', () => {
 				filters: [{ dimension: 'day', op: 'gte', value: '2026-02-30' }]
 			})
 		).toEqual(['Not a calendar date'])
+	})
+
+	test('hour filters reject impossible dates in both the schema and the query parser', async () => {
+		const app = createAnalytics({
+			datasets: [ledger],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: () => 'tenant-1'
+		})
+		const query = (value: '2024-02-29T13:00' | '2026-02-29T13:00') =>
+			({
+				dataset: 'ledger',
+				measures: ['count'],
+				filters: [{ dimension: 'hour', op: 'gte', value }]
+			}) as const
+		const valid = query('2024-02-29T13:00')
+		const invalid = query('2026-02-29T13:00')
+		expect(app.querySchema().safeParse(valid).success).toBe(true)
+		expect(app.querySchema().safeParse(invalid).success).toBe(false)
+		await expect(app.query(invalid, {})).rejects.toMatchObject({
+			code: 'invalid_query'
+		})
 	})
 
 	test('names each dataset default period', () => {

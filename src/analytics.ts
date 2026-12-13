@@ -32,7 +32,6 @@ import {
 	type PeriodInput,
 	PeriodError,
 	type ResolvedPeriod,
-	type TimeBucketKey,
 	comparisonPeriod,
 	isValidTimezone,
 	resolvePeriod
@@ -62,6 +61,7 @@ import {
 	measureOf,
 	moneyLeafMeasures,
 	needsRollupHelpers,
+	needsTotals,
 	normalizeQuery,
 	planComparison,
 	planComparisonUnion,
@@ -99,6 +99,9 @@ import {
 	type GroupableKey,
 	type GroupingSetResult,
 	type IsUnion,
+	type TimeFilterValue,
+	type SkippedFilter,
+	ISO_HOUR_RE,
 	MAX_GROUPING_SETS,
 	MAX_GROUPING_SET_COLUMNS,
 	type QueryCaps,
@@ -129,6 +132,7 @@ import {
 	linkSpan,
 	spanContextOf
 } from './otel.js'
+import { setEntry } from './records.js'
 import { minorUnitsOf } from './shapes.js'
 import { type Shared, createTimeoutSignal, pushTo, share } from './share.js'
 import { didYouMeanSuffix } from './suggest.js'
@@ -436,84 +440,65 @@ type MeasureResultOf<D, K> =
 			: MeasureResult
 		: MeasureResult
 
-type ResolvedTimeKey<Dim> = Dim extends { keyType?: infer K }
-	? NonNullable<K> extends TimeBucketKey
-		? NonNullable<K>
-		: IsoDate
-	: IsoDate
+type ResolvedSet<Name, Key> = {
+	dimension: Name
+	op: 'in' | 'notIn'
+	values: Key[]
+}
+
+type ResolvedRange<Name, Value> =
+	| {
+			dimension: Name
+			op: 'between'
+			from?: Value | undefined
+			to?: Value | undefined
+	  }
+	| { dimension: Name; op: 'gt' | 'gte' | 'lt' | 'lte'; value: Value }
 
 /** Filters after open-dimension labels have been resolved to keys, typed per dimension of `Dm`. */
 export type ResolvedFilter<Dm> = [string] extends [keyof Dm & string]
 	? NormalizedFilter
 	: {
-			[Name in FilterableKey<Dm>]: Dm[Name] extends {
-				category: 'closed'
-				keyType?: infer K
-			}
-				?
-						| { dimension: Name; op: 'in' | 'notIn'; values: NonNullable<K>[] }
-						| { dimension: Name; op: 'isEmpty' | 'isNotEmpty' }
-				: Dm[Name] extends { category: 'open'; keyType?: infer K }
-					?
-							| {
-									dimension: Name
-									op: 'in' | 'notIn'
-									values: (NonNullable<K> extends string | number
+			[Name in FilterableKey<Dm>]:
+				| { dimension: Name; op: 'isEmpty' | 'isNotEmpty' }
+				| (Dm[Name] extends { category: 'closed'; keyType?: infer K }
+						? ResolvedSet<Name, NonNullable<K>>
+						: Dm[Name] extends { category: 'open'; keyType?: infer K }
+							? ResolvedSet<
+									Name,
+									NonNullable<K> extends string | number
 										? NonNullable<K>
-										: string | number)[]
-							  }
-							| { dimension: Name; op: 'isEmpty' | 'isNotEmpty' }
-					: Dm[Name] extends { category: 'numeric' }
-						?
-								| {
-										dimension: Name
-										op: 'between'
-										from?: number | undefined
-										to?: number | undefined
-								  }
-								| {
-										dimension: Name
-										op: 'gt' | 'gte' | 'lt' | 'lte'
-										value: number
-								  }
-								| { dimension: Name; op: 'isEmpty' | 'isNotEmpty' }
-						:
-								| {
-										dimension: Name
-										op: 'between'
-										from?: ResolvedTimeKey<Dm[Name]> | undefined
-										to?: ResolvedTimeKey<Dm[Name]> | undefined
-								  }
-								| {
-										dimension: Name
-										op: 'gt' | 'gte' | 'lt' | 'lte'
-										value: ResolvedTimeKey<Dm[Name]>
-								  }
-								| { dimension: Name; op: 'isEmpty' | 'isNotEmpty' }
+										: string | number
+								>
+							: Dm[Name] extends { category: 'numeric' }
+								? ResolvedRange<Name, number>
+								: ResolvedRange<Name, TimeFilterValue<Dm[Name]>>)
 		}[FilterableKey<Dm>]
+
+type ResolverArgs<Ctx, Values, Dimensions, Group, Filter> = {
+	/** One row per group, or a single row for an ungrouped query. */
+	rows: readonly { dimensions: Dimensions; values: Values }[]
+	/** The used measures over every row of the period, ungrouped. */
+	totals: Values
+	groupBy: readonly Group[]
+	/** The query's filters, open-dimension labels already resolved to keys. */
+	filters: readonly Filter[]
+	/** The period being resolved: the query's, or its previous one. */
+	period: ResultPeriod
+	tenant: Tenant
+	ctx: Ctx
+}
 
 /** What a resolver gets for one period of one query. */
 export type ResolverInput<D, K, Ctx> =
 	D extends Dataset<string, infer _M, infer Dm>
-		? {
-				/**
-				 * The result rows in order: their grouped dimensions and the measures `K` uses. One
-				 * row when the query has no `groupBy`.
-				 */
-				rows: readonly {
-					dimensions: { [G in keyof Dm]?: DimensionValue<Dm[G]> }
-					values: UsedValues<D, K>
-				}[]
-				/** The used measures over every row of the period, ungrouped. */
-				totals: UsedValues<D, K>
-				groupBy: readonly GroupableKey<Dm>[]
-				/** The query's filters, open-dimension labels already resolved to keys. */
-				filters: readonly ResolvedFilter<Dm>[]
-				/** The period being resolved: the query's, or its previous one. */
-				period: ResultPeriod
-				tenant: Tenant
-				ctx: Ctx
-			}
+		? ResolverArgs<
+				Ctx,
+				UsedValues<D, K>,
+				{ [G in keyof Dm]?: DimensionValue<Dm[G]> },
+				GroupableKey<Dm>,
+				ResolvedFilter<Dm>
+			>
 		: never
 
 /** One value per row, in the same order, and one for the totals. Count measures cannot return null. */
@@ -969,8 +954,6 @@ export type DatasetCatalogEntry<Key extends string = string> = {
 	}[]
 }
 
-type SkippedFilter = false | null | undefined | 0 | ''
-
 /** Base scope query passed to `analytics.rows` / `analytics.explainRows`. */
 export type RowsQueryInput<DS> =
 	DS extends Dataset<infer K, Record<string, AnyMeasure>, infer Dm, infer T>
@@ -1299,12 +1282,13 @@ export type AnalyticsQueryFor<
 > = DatasetQuery<AnalyticsDataset<A, K>>
 
 /** Filter union for a single dataset `K` of analytics instance `A` (useful for filter UIs). */
-export type AnalyticsFilterFor<A, K extends AnalyticsDatasetKey<A>> =
-	AnalyticsDataset<A, K> extends Dataset<
-		string,
-		Record<string, AnyMeasure>,
-		infer Dm
-	>
+export type AnalyticsFilterFor<A, K extends AnalyticsDatasetKey<A>> = FiltersOf<
+	AnalyticsDataset<A, K>
+>
+
+// Distribute before indexing the dimensions so a union of datasets keeps each one's filters.
+type FiltersOf<D> =
+	D extends Dataset<string, Record<string, AnyMeasure>, infer Dm>
 		? DatasetFilter<Dm>
 		: never
 
@@ -1374,8 +1358,16 @@ type ShapedResult = {
 	fields?: ResultFields
 }
 
-// biome-ignore lint/suspicious/noExplicitAny: resolvers are typed per dataset where they are declared.
-type AnyResolver = (input: any) => ResolverOutput | Promise<ResolverOutput>
+// The engine knows the caller type, but resolves measure and dimension names at runtime.
+type RuntimeResolver<Ctx> = (
+	input: ResolverArgs<
+		Ctx,
+		Record<string, number | null>,
+		Row,
+		string,
+		NormalizedFilter
+	>
+) => ResolverOutput | Promise<ResolverOutput>
 
 /** A measure, dimension or row column marked with `access`, with every access key it needs. */
 type RestrictedField = {
@@ -1456,11 +1448,30 @@ export function createAnalytics<
 
 		const resolved = resolveSource(dataset, options.sources, sourceNames)
 		sourceOf.set(dataset.key, resolved)
-		const compiled = compileEverything(dataset, resolved.source.dialect)
+		const compiled = compileEverything(
+			dataset,
+			resolved.source.dialect,
+			Boolean(options.cache)
+		)
 		if (options.cache) {
+			// A WHERE parameter or a formula evaluated in JS can change without
+			// changing the SQL text. Both are part of the persisted result.
 			fingerprints.set(
 				dataset.key,
-				sha256(compiled + stableJson(catalogEntry(dataset)))
+				sha256(
+					stableJson({
+						source: resolved.name,
+						dialect: resolved.source.dialect.name,
+						compiled,
+						// These measures can change without altering a single SQL projection.
+						calculations: Object.entries(dataset.measures).filter(
+							([, m]) => m.kind !== 'aggregate' && m.kind !== 'share'
+						),
+						lookupPeriod: dataset.lookupPeriod,
+						catalog: catalogEntry(dataset),
+						minorUnits: options.minorUnits
+					})
+				)
 			)
 		}
 
@@ -1488,7 +1499,7 @@ export function createAnalytics<
 
 	const resolvers = (options.resolvers ?? {}) as Record<
 		string,
-		Record<string, AnyResolver> | undefined
+		Record<string, RuntimeResolver<Ctx>> | undefined
 	>
 	for (const [datasetKey, entries] of Object.entries(resolvers)) {
 		const dataset = byKey.get(datasetKey)
@@ -1508,13 +1519,20 @@ export function createAnalytics<
 			}
 		}
 	}
+	const resolverFor = (dataset: AnyDataset, key: string) => {
+		const entries = resolvers[dataset.key]
+		const resolver =
+			entries && Object.hasOwn(entries, key) ? entries[key] : undefined
+		if (typeof resolver !== 'function') {
+			throw new Error(
+				`Dataset ${dataset.key} resolves ${key} in the app, but createAnalytics has no resolver for it`
+			)
+		}
+		return resolver
+	}
 	for (const dataset of datasets) {
-		for (const [key, entry] of Object.entries<AnyMeasure>(dataset.measures)) {
-			if (entry.kind === 'resolved' && !resolvers[dataset.key]?.[key]) {
-				throw new Error(
-					`Dataset ${dataset.key} resolves ${key} in the app, but createAnalytics has no resolver for it`
-				)
-			}
+		for (const [key, entry] of Object.entries(dataset.measures)) {
+			if (entry.kind === 'resolved') resolverFor(dataset, key)
 		}
 	}
 
@@ -2242,8 +2260,8 @@ export function createAnalytics<
 						ttlCache: bypassCache ? undefined : lookupCache,
 						querySpan
 					})
-				: new Map<string, (string | number)[]>()
-		const filters = resolvedFilters(query, resolvedValues)
+				: new Map<NormalizedFilter, (string | number)[]>()
+		let resolverFilters: NormalizedFilter[] | undefined
 		const plan = planOf(prepared, metric, resolvedValues)
 
 		/**
@@ -2273,9 +2291,9 @@ export function createAnalytics<
 
 				const used = (raw: Row) =>
 					shapeMeasures(dataset, entry.uses, raw, dialect)
-				// createAnalytics refuses a resolved measure without a resolver.
-				const resolver = resolvers[dataset.key]?.[key] as AnyResolver
-				const resolverInput = {
+				const resolver = resolverFor(dataset, key)
+				resolverFilters ??= resolvedFilters(query, resolvedValues)
+				const resolverInput: Parameters<typeof resolver>[0] = {
 					rows: kept.map((raw, index) => ({
 						dimensions: Object.fromEntries(
 							groupBy.map((group) => [group, rows[index]?.[group]])
@@ -2284,7 +2302,7 @@ export function createAnalytics<
 					})),
 					totals: used(rawTotals),
 					groupBy,
-					filters,
+					filters: resolverFilters,
 					period: resultPeriod(target, timezone),
 					tenant,
 					ctx
@@ -2316,9 +2334,9 @@ export function createAnalytics<
 					return entry.result === 'count' ? (finite ?? 0) : finite
 				}
 				rows.forEach((row, index) => {
-					row[key] = value(output.rows[index])
+					setEntry(row, key, value(output.rows[index]))
 				})
-				if (totals) totals[key] = value(output.totals)
+				if (totals) setEntry(totals, key, value(output.totals))
 			}
 		}
 
@@ -2450,12 +2468,13 @@ export function createAnalytics<
 			const slot = slots[name]
 			if (!slot) return null
 			if (skip[name]) return Promise.resolve(slot.grouped ? [] : [{}])
+			if (!batch) return run(slot.alone())
 			const request = slot.toBatchRequest({
 				execute: runStatement,
 				signal,
 				...batchTrace
 			})
-			return batch ? batch.submit(request) : run(request.alone())
+			return batch.submit(request)
 		}
 		const [
 			comparisonRows,
@@ -3149,7 +3168,7 @@ export function createAnalytics<
 			throw invalidQuery('rows requires at least one column')
 		}
 		for (const colKey of columns) {
-			if (!(colKey in rowsConfig.columns)) {
+			if (!Object.hasOwn(rowsConfig.columns, colKey)) {
 				throw invalidQuery(
 					`Dataset ${dataset.key} has no row column ${colKey}${didYouMeanSuffix(colKey, allRowColKeys)}`
 				)
@@ -3174,7 +3193,7 @@ export function createAnalytics<
 		const measureKey = rawOptions?.measure
 		if (measureKey !== undefined) {
 			const entry = dataset.measures[measureKey]
-			if (!entry) {
+			if (!entry || !Object.hasOwn(dataset.measures, measureKey)) {
 				throw invalidQuery(
 					`Dataset ${dataset.key} has no measure ${measureKey}`
 				)
@@ -3188,7 +3207,7 @@ export function createAnalytics<
 
 		const rawSort = rawOptions?.sort ?? rowsConfig.defaultSort
 		const sort = rawSort.map((term) => {
-			if (!(term.by in rowsConfig.columns)) {
+			if (!Object.hasOwn(rowsConfig.columns, term.by)) {
 				throw invalidQuery(
 					`Dataset ${dataset.key} has no row column ${term.by} to sort by${didYouMeanSuffix(term.by, allRowColKeys)}`
 				)
@@ -3367,7 +3386,7 @@ export function createAnalytics<
 								dialect,
 								ttlCache: lookupCache
 							})
-						: new Map<string, (string | number)[]>()
+						: new Map<NormalizedFilter, (string | number)[]>()
 				const rowsConfig = dataset.rows as NonNullable<AnyDataset['rows']>
 				const statements = rowsStatements(prepared, resolvedValues)
 				const [rawRows, countRows] = statements.empty
@@ -3420,23 +3439,27 @@ export function createAnalytics<
 						const col = rowsConfig.columns[colKey] as AnyRowColumn
 						const val = raw[colKey]
 						if (val === null || val === undefined) {
-							out[colKey] = null
+							setEntry(out, colKey, null)
 							continue
 						}
 						if (col.moneyUnit !== undefined || col.sqlType === 'number') {
-							out[colKey] = dialect.decodeNumber(val)
+							setEntry(out, colKey, dialect.decodeNumber(val))
 							inferredTypes.set(colKey, 'number')
 						} else if (col.sqlType === 'timestamp' || val instanceof Date) {
-							out[colKey] = val instanceof Date ? val : new Date(String(val))
+							setEntry(
+								out,
+								colKey,
+								val instanceof Date ? val : new Date(String(val))
+							)
 							inferredTypes.set(colKey, 'timestamp')
 						} else if (col.sqlType === 'boolean' || typeof val === 'boolean') {
-							out[colKey] = Boolean(val)
+							setEntry(out, colKey, Boolean(val))
 							inferredTypes.set(colKey, 'boolean')
 						} else if (typeof val === 'number') {
-							out[colKey] = val
+							setEntry(out, colKey, val)
 							inferredTypes.set(colKey, 'number')
 						} else {
-							out[colKey] = String(val)
+							setEntry(out, colKey, String(val))
 							inferredTypes.set(colKey, 'string')
 						}
 					}
@@ -3685,10 +3708,10 @@ export function scopeKey(tenant: Tenant) {
 /** The query's filters, with the keys the label lookups found in place of the values given. */
 function resolvedFilters(
 	query: NormalizedQuery,
-	resolvedValues: ReadonlyMap<string, readonly (string | number)[]>
+	resolvedValues: PlanContext['resolvedValues']
 ): NormalizedFilter[] {
 	return query.filters.map((filter) => {
-		const resolved = resolvedValues.get(filter.dimension)
+		const resolved = resolvedValues.get(filter)
 		return resolved && 'values' in filter
 			? { ...filter, values: [...resolved] }
 			: filter
@@ -3855,6 +3878,69 @@ function fastParsePeriod(
 	return null
 }
 
+function validBound(dim: AnyDimension, value: unknown): boolean {
+	if (dim.category === 'numeric') return Number.isFinite(value)
+	if (dim.category !== 'time') return false
+	if (dim.kind === 'timeBucket' && dim.unit === 'hour') {
+		return (
+			typeof value === 'string' &&
+			ISO_HOUR_RE.test(value) &&
+			isValidCalendarDate(value.slice(0, 10))
+		)
+	}
+	return isValidCalendarDate(value)
+}
+
+/** A miss delegates to the query schema, including unknown fields that need stripping. */
+function isValidFilter(
+	dataset: AnyDataset,
+	raw: unknown
+): raw is NormalizedFilter {
+	if (!isPlainObject(raw) || typeof raw.dimension !== 'string') return false
+	const dim = dataset.dimensions[raw.dimension]
+	if (!dim?.filterable) return false
+	const keys = Object.keys(raw)
+	switch (raw.op) {
+		case 'isEmpty':
+		case 'isNotEmpty':
+			return keys.length === 2
+		case 'in':
+		case 'notIn': {
+			if (keys.length !== 3 || !Array.isArray(raw.values) || !raw.values.length)
+				return false
+			if (dim.category !== 'closed' && dim.category !== 'open') return false
+			for (const value of raw.values) {
+				if (dim.category === 'closed') {
+					if (typeof value !== 'string' || !Object.hasOwn(dim.values, value))
+						return false
+				} else if (typeof value !== 'string' && !Number.isFinite(value))
+					return false
+			}
+			return true
+		}
+		case 'between':
+			return (
+				keys.every(
+					(key) =>
+						key === 'dimension' ||
+						key === 'op' ||
+						key === 'from' ||
+						key === 'to'
+				) &&
+				(raw.from !== undefined || raw.to !== undefined) &&
+				(raw.from === undefined || validBound(dim, raw.from)) &&
+				(raw.to === undefined || validBound(dim, raw.to))
+			)
+		case 'gt':
+		case 'gte':
+		case 'lt':
+		case 'lte':
+			return keys.length === 3 && validBound(dim, raw.value)
+		default:
+			return false
+	}
+}
+
 function fastParseQuery(
 	input: unknown,
 	byKey: ReadonlyMap<string, AnyDataset>,
@@ -3877,7 +3963,8 @@ function fastParseQuery(
 	}
 	for (let i = 0; i < input.measures.length; i++) {
 		const m = input.measures[i]
-		if (typeof m !== 'string' || !(m in dataset.measures)) return null
+		if (typeof m !== 'string' || !Object.hasOwn(dataset.measures, m))
+			return null
 	}
 
 	let groupBy: string[] | undefined
@@ -3929,7 +4016,7 @@ function fastParseQuery(
 		if (
 			!hasTime ||
 			typeof input.time !== 'string' ||
-			!(input.time in dataset.time)
+			!Object.hasOwn(dataset.time, input.time)
 		) {
 			return null
 		}
@@ -4007,43 +4094,8 @@ function fastParseQuery(
 		for (let i = 0; i < input.filters.length; i++) {
 			const raw = input.filters[i]
 			if (!raw) continue // Matches z.preprocess falsy filter stripping.
-			if (!isPlainObject(raw) || typeof raw.dimension !== 'string') return null
-			const dim = dataset.dimensions[raw.dimension]
-			if (!dim?.filterable) return null
-			const op = raw.op
-			const fk = Object.keys(raw)
-			if (op === 'isEmpty' || op === 'isNotEmpty') {
-				if (fk.length !== 2) return null
-				cleanFilters.push(raw as unknown as NormalizedFilter)
-			} else if (op === 'in' || op === 'notIn') {
-				if (
-					fk.length !== 3 ||
-					!Array.isArray(raw.values) ||
-					raw.values.length < 1
-				) {
-					return null
-				}
-				if (dim.category === 'closed') {
-					const vals =
-						dim.kind === 'enum' || dim.kind === 'computed' ? dim.values : null
-					if (!vals) return null
-					for (let j = 0; j < raw.values.length; j++) {
-						const v = raw.values[j]
-						if (typeof v !== 'string' || !(v in vals)) return null
-					}
-				} else if (dim.category === 'open') {
-					for (let j = 0; j < raw.values.length; j++) {
-						const v = raw.values[j]
-						if (typeof v !== 'string' && typeof v !== 'number') return null
-					}
-				} else {
-					return null
-				}
-				cleanFilters.push(raw as unknown as NormalizedFilter)
-			} else {
-				// Delegate numeric/time range filters to Zod for full refinement parity.
-				return null
-			}
+			if (!isValidFilter(dataset, raw)) return null
+			cleanFilters.push(raw)
 		}
 	}
 
@@ -4090,7 +4142,7 @@ function isValidCachedPeriod(v: unknown, allowAll: boolean): boolean {
 function isValidCachedTotals(dataset: AnyDataset, v: unknown): boolean {
 	if (!isPlainObject(v)) return false
 	for (const key in v) {
-		if (!(key in dataset.measures)) return false
+		if (!Object.hasOwn(dataset.measures, key)) return false
 		if (!isValidCachedMeasureValue(v[key])) return false
 	}
 	return true
@@ -4103,9 +4155,9 @@ function isValidCachedRows(dataset: AnyDataset, v: unknown): boolean {
 		if (!isPlainObject(row)) return false
 		for (const key in row) {
 			const val = row[key]
-			if (key in dataset.measures) {
+			if (Object.hasOwn(dataset.measures, key)) {
 				if (!isValidCachedMeasureValue(val)) return false
-			} else if (key in dataset.dimensions) {
+			} else if (Object.hasOwn(dataset.dimensions, key)) {
 				if (!isPlainObject(val)) return false
 				let propCount = 0
 				for (const dk in val) {
@@ -4455,7 +4507,8 @@ function setQueryFor(
 ): NormalizedQuery {
 	const setSort =
 		query.sort &&
-		(query.sort.by in dataset.measures || dims.includes(query.sort.by))
+		(Object.hasOwn(dataset.measures, query.sort.by) ||
+			dims.includes(query.sort.by))
 			? query.sort
 			: null
 	return { ...query, groupBy: [...dims], sort: setSort }
@@ -4480,13 +4533,7 @@ function planExplicitGroupingSets(
 	dialect: Dialect
 ): ExplicitGroupingSetsPlan {
 	const { dataset, effectiveDataset, query } = prepared
-	// A resolver is handed the totals, so a resolved measure needs them.
-	const includeTotals =
-		query.totals ||
-		query.measures.some(
-			(key) =>
-				(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
-		)
+	const includeTotals = needsTotals(dataset, query)
 	if (dialect.capabilities?.groupingSets) {
 		return {
 			mode: 'native',
@@ -4706,26 +4753,29 @@ function queryStatements(
 		now
 	} = prepared
 	const grouped = query.groupBy.length > 0
-	const resolved = query.measures.some(
-		(key) =>
-			(dataset.measures[key] as AnyMeasure | undefined)?.kind === 'resolved'
-	)
 	const sort = grouped ? resolvedSort(dataset, query) : null
 	const allTimeBucketsOnQueryTime = query.groupBy.every((key) => {
 		const dim = dataset.dimensions[key]
 		return dim?.kind !== 'timeBucket' || dim.time === query.time
 	})
-	const tenantKey = stableJson(scopeKey(tenant))
-	const filters = resolvedFilters(query, context.resolvedValues)
-	const filterKeys = filters.map((filter) => stableJson(filter))
-	const filterNodes = filters.map((filter) =>
-		filterNode(dataset, filter, context)
-	)
-	const needsTotals = !grouped || query.totals || resolved
+	// Only batches compare tenant and filter keys. Share this work across their slots.
+	const batchInputs = () => {
+		const filters = resolvedFilters(query, context.resolvedValues)
+		return {
+			tenantKey: stableJson(scopeKey(tenant)),
+			filters,
+			filterKeys: filters.map(stableJson),
+			filterNodes: query.filters.map((filter) =>
+				filterNode(dataset, filter, context)
+			)
+		}
+	}
+	let shared: ReturnType<typeof batchInputs> | undefined
+	const includeTotals = !grouped || needsTotals(dataset, query)
 	// Bounded additive groups give the totals of every period without a statement for them.
 	const rollupTotals =
 		grouped &&
-		needsTotals &&
+		includeTotals &&
 		canRollupTotals(dataset, query, period) &&
 		(!previous || canRollupTotals(dataset, query, previous))
 
@@ -4751,37 +4801,37 @@ function queryStatements(
 	}): PlannedSlot => ({
 		grouped: spec.grouped,
 		alone: spec.alone,
-		toBatchRequest: ({ execute, signal, spanContext, queryId, dispatch }) => ({
-			dataset,
-			dialect,
-			execute,
-			query: spec.grouped
-				? { ...query, filters: [...filters], sort }
-				: { ...query, filters: [...filters], groupBy: [], sort: null },
-			tenant,
-			tenantKey,
-			timezone,
-			rowScope,
-			rowScopeKey,
-			currencyKey: currencyScopeKey,
-			rollupKey,
-			now,
-			filterKeys,
-			filterNodes,
-			period: spec.period,
-			previous: spec.previous,
-			grouped: spec.grouped,
-			measures: spec.measures,
-			...(spec.rollupHelpers && { rollupHelpers: true }),
-			...(spec.comparisonUnion && { comparisonUnion: true }),
-			metric,
-			commentTags,
-			signal,
-			...(spanContext !== undefined && { spanContext }),
-			...(queryId !== undefined && { queryId }),
-			...(dispatch !== undefined && { dispatch }),
-			alone: spec.alone
-		})
+		toBatchRequest: (runtime) => {
+			shared ??= batchInputs()
+			const { tenantKey, filters, filterKeys, filterNodes } = shared
+			return {
+				...runtime,
+				dataset,
+				dialect,
+				query: spec.grouped
+					? { ...query, filters, sort }
+					: { ...query, filters, groupBy: [], sort: null },
+				tenant,
+				tenantKey,
+				timezone,
+				rowScope,
+				rowScopeKey,
+				currencyKey: currencyScopeKey,
+				rollupKey,
+				now,
+				filterKeys,
+				filterNodes,
+				period: spec.period,
+				previous: spec.previous,
+				grouped: spec.grouped,
+				measures: spec.measures,
+				...(spec.rollupHelpers && { rollupHelpers: true }),
+				...(spec.comparisonUnion && { comparisonUnion: true }),
+				metric,
+				commentTags,
+				alone: spec.alone
+			}
+		}
 	})
 
 	const groupedOf = (target: ResolvedPeriod | null): PlannedSlot =>
@@ -4852,7 +4902,7 @@ function queryStatements(
 	)
 	const comparisonUnionTotals = Boolean(
 		comparisonUnion &&
-			needsTotals &&
+			includeTotals &&
 			!rollupTotals &&
 			query.measures.every((key) => isRollupAdditive(dataset, key))
 	)
@@ -4861,7 +4911,7 @@ function queryStatements(
 	let totalsPrevious: PlannedSlot | null = null
 	let combinedComparison = false
 
-	if (needsTotals && !rollupTotals && !comparisonUnionTotals) {
+	if (includeTotals && !rollupTotals && !comparisonUnionTotals) {
 		if (adjacent && period && previous) {
 			combinedComparison = true
 			totalsCurrent = makeSlot({
@@ -4962,7 +5012,11 @@ const EPOCH_PERIOD: ResolvedPeriod = {
  * Compiles every measure, grouping and filter once, so a definition the dialect cannot render
  * fails when the app starts instead of on the first query.
  */
-function compileEverything(dataset: AnyDataset, dialect: Dialect): string {
+function compileEverything(
+	dataset: AnyDataset,
+	dialect: Dialect,
+	fingerprint: boolean
+): string[] {
 	const context: PlanContext = {
 		tenant: dataset.tenantColumn ? 'tenant' : allTenants,
 		timezone: 'UTC',
@@ -4975,7 +5029,10 @@ function compileEverything(dataset: AnyDataset, dialect: Dialect): string {
 	const base = normalizeQuery(dataset, { dataset: dataset.key, measures })
 	const texts: string[] = []
 	const compile = (statement: SelectStatement) => {
-		texts.push(dialect.compile(withPartitionBounds(dataset, statement)).text)
+		const compiled = dialect.compile(withPartitionBounds(dataset, statement))
+		// Reading text also validates lazy renderers at startup.
+		const text = compiled.text
+		if (fingerprint) texts.push(text, stableJson(compiled.values))
 	}
 
 	try {
@@ -5058,7 +5115,7 @@ function compileEverything(dataset: AnyDataset, dialect: Dialect): string {
 			`Dataset ${dataset.key} does not compile for ${dialect.name}: ${message}`
 		)
 	}
-	return texts.join('\n')
+	return texts
 }
 
 type OpenFilter = {
@@ -5106,7 +5163,7 @@ async function resolveOpenValues(
 		ttlCache: LookupTtlConfig | undefined
 		querySpan?: OtelSpanLike | undefined
 	}
-): Promise<Map<string, (string | number)[]>> {
+): Promise<PlanContext['resolvedValues']> {
 	const { dataset, tenant, now, timezone, rowScope, rowScopeKey } = scoped
 	const { signal, batch, dialect, ttlCache, querySpan } = runtime
 	const tenantKey = scopeKey(tenant)
@@ -5163,7 +5220,7 @@ async function resolveOpenValues(
 	const lookups = await Promise.all(
 		open.map(({ filter, wanted }) => runLookup(filter.dimension, wanted))
 	)
-	const resolved = new Map<string, (string | number)[]>()
+	const resolved = new Map<NormalizedFilter, (string | number)[]>()
 
 	for (const [index, { filter, dimension, wanted }] of open.entries()) {
 		const found = lookups[index] ?? []
@@ -5203,7 +5260,7 @@ async function resolveOpenValues(
 			)
 		}
 
-		resolved.set(filter.dimension, [...keys])
+		resolved.set(filter, [...keys])
 	}
 
 	return resolved
@@ -5285,7 +5342,7 @@ function withoutFields(
 		if (denied.size === 0) return entries as Record<string, Field>
 		const kept: Record<string, Field> = {}
 		for (const [key, entry] of Object.entries(entries)) {
-			if (!denied.has(key)) kept[key] = entry
+			if (!denied.has(key)) setEntry(kept, key, entry)
 		}
 		return kept
 	}

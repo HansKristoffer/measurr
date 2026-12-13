@@ -1055,6 +1055,100 @@ describe('SQL engine compiler optimizations', () => {
 		expect(chGrouped?.text).toContain('uniqExact(')
 	})
 
+	test('a self-join keeps distinct keys, time bounds and deferred foreign keys separate', async () => {
+		const revision = table<{
+			id: string
+			parentId: string | null
+			authorId: string
+			createdAt: Date
+			tenantId: string
+		}>('revisions')
+		const parent = revision.leftJoin(revision, (p) =>
+			eq(p.col('id'), revision.col('parentId'))
+		)
+		const people = table<{ id: string; name: string }>('people')
+		const author = revision.leftJoin(people, (p) =>
+			eq(p.col('id'), revision.col('authorId'))
+		)
+		const parentAuthor = parent.leftJoin(people, (p) =>
+			eq(p.col('id'), parent.col('authorId'))
+		)
+		const revisions = defineDataset({
+			key: 'revisions',
+			label: 'Revisions',
+			description: 'A revision with an optional parent',
+			from: revision,
+			tenantColumn: revision.col('tenantId'),
+			time: {
+				created: { column: revision.col('createdAt'), label: 'Created' },
+				parentCreated: {
+					column: parent.col('createdAt'),
+					label: 'Parent created'
+				}
+			},
+			measures: {
+				count: measure.count({ label: 'Count' }),
+				revisions: measure.countDistinct(revision.col('id'), {
+					label: 'Revisions'
+				}),
+				originals: measure.countDistinct(revision.col('id'), {
+					label: 'Original revisions',
+					where: revision.col('parentId').isNull()
+				}),
+				parents: measure.countDistinct(parent.col('id'), { label: 'Parents' })
+			},
+			dimensions: {
+				month: dimension.timeBucket('created', 'month'),
+				parentMonth: dimension.timeBucket('parentCreated', 'month'),
+				author: dimension.relation({
+					key: author.col('id'),
+					name: author.col('name'),
+					label: 'Author'
+				}),
+				parentAuthor: dimension.relation({
+					key: parentAuthor.col('id'),
+					name: parentAuthor.col('name'),
+					label: 'Parent author'
+				})
+			}
+		})
+		const pg = analyticsFor(postgresDialect(), [revisions])
+		const query = {
+			dataset: 'revisions',
+			time: 'created',
+			period: { from: '2026-10-01', to: '2026-10-31' },
+			measures: ['count'],
+			totals: false
+		} as const
+		const [distinct] = await pg.explain(
+			{ ...query, measures: ['revisions', 'parents'] },
+			ctx
+		)
+		expect(distinct?.text).toContain('count(DISTINCT "revisions"."id")')
+		expect(distinct?.text).toContain('count(DISTINCT "revisions_2"."id")')
+		const [shared] = await pg.explain(
+			{ ...query, measures: ['revisions', 'originals'] },
+			ctx
+		)
+		expect(shared?.text).toContain('"revisions"."id" AS "__dk"')
+		expect(shared?.text).toContain('bool_or(("revisions"."parentId" IS NULL))')
+		// A parent's date may be outside the period, or null when there's no parent.
+		const [months] = await pg.explain(
+			{ ...query, groupBy: ['month', 'parentMonth'] },
+			ctx
+		)
+		expect(months?.text).toContain(`DATE '2026-10-01' AS "g_month"`)
+		expect(months?.text).toContain(
+			`date_trunc('month', (("revisions_2"."createdAt") AT TIME ZONE`
+		)
+		const [authors] = await pg.explain(
+			{ ...query, groupBy: ['author', 'parentAuthor'] },
+			ctx
+		)
+		expect(authors?.text).toContain('"revisions"."authorId" AS "__fk0"')
+		expect(authors?.text).toContain('"revisions_2"."authorId" AS "__fk1"')
+	})
+
 	test('compiles Postgres compact inList: scalar =/<>, small IN, and = ANY($n) / <> ALL($n) for 6+ values', async () => {
 		const pg = analyticsFor(postgresDialect())
 
@@ -1134,6 +1228,7 @@ describe('SQL engine compiler optimizations', () => {
 		)
 		const sql = stmt?.text ?? ''
 		expect(sql).not.toContain("AT TIME ZONE 'UTC' AT TIME ZONE 'UTC'")
+		expect(sql).toContain("AT TIME ZONE INTERVAL '0 minutes'")
 		expect(sql).toContain('::date AS "g_day"')
 		expect(sql).toContain('to_char("_b"."g_day", \'YYYY-MM-DD\') AS "g_day"')
 	})
@@ -1345,8 +1440,7 @@ describe('SQL engine compiler optimizations', () => {
 		expect(singleWeek?.text).toContain("DATE '2026-10-05'")
 		expect(singleWeek?.text).not.toContain('CASE WHEN')
 
-		// Fine day bucket crossing DST transition (Oct 25 in Europe/Copenhagen) compiles piecewise
-		// DST INTERVAL CASE on timestamps: 'utc' (zero AT TIME ZONE), while timestamptz keeps AT TIME ZONE.
+		// Both timestamp modes switch offset at the same instant, on October 25 in Copenhagen.
 		const dstQuery = {
 			dataset: 'orders' as const,
 			measures: ['orders'] as const,
@@ -1360,7 +1454,19 @@ describe('SQL engine compiler optimizations', () => {
 		expect(dstUtc?.text).not.toContain('AT TIME ZONE')
 
 		const [dstTz] = await pgTz.explain(dstQuery, ctx)
-		expect(dstTz?.text).toContain("AT TIME ZONE 'Europe/Copenhagen'")
+		expect(dstTz?.text).toContain('AT TIME ZONE (CASE WHEN')
+		expect(dstTz?.text).toContain(
+			"'2026-10-25T01:00:00.000Z' THEN INTERVAL '120 minutes' ELSE INTERVAL '60 minutes'"
+		)
+		const [summer] = await pgTz.explain(
+			{ ...dstQuery, period: { last: { days: 7 } } },
+			ctx
+		)
+		expect(summer?.text).toContain("AT TIME ZONE INTERVAL '120 minutes'")
+		const [paramDay] = await analyticsFor(
+			postgresDialect({ inlineTimeBounds: false })
+		).explain(dstQuery, ctx)
+		expect(paramDay?.text).toContain("AT TIME ZONE 'Europe/Copenhagen'")
 
 		// Opting out (inlineTimeBounds: false) keeps period bounds parameterized and period-invariant SQL.
 		const [paramWeek] = await pgNoInline.explain(

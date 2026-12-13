@@ -129,6 +129,73 @@ describe('money value type and currency safety', () => {
 		).toThrow(/currency hook/)
 	})
 
+	test('currency checks keep two predicates on different joins to the same table separate', async () => {
+		const transfer = table<{
+			senderId: string
+			recipientId: string
+			tenantId: string
+			currency: string
+			amountMinor: number
+		}>('transfers')
+		const account = table<{ id: string; enabled: boolean }>('accounts')
+		const sender = transfer.leftJoin(account, (row) =>
+			eq(row.col('id'), transfer.col('senderId'))
+		)
+		const recipient = transfer.leftJoin(account, (row) =>
+			eq(row.col('id'), transfer.col('recipientId'))
+		)
+		const transfers = defineDataset({
+			key: 'transfers',
+			label: 'Transfers',
+			description: 'Transfers between accounts',
+			from: transfer,
+			tenantColumn: transfer.col('tenantId'),
+			currencyColumn: transfer.col('currency'),
+			time: null,
+			measures: {
+				sent: measure.sum(transfer.col('amountMinor'), {
+					label: 'Sent',
+					where: eq(sender.col('enabled'), true),
+					money: { unit: 'minor' }
+				}),
+				received: measure.sum(transfer.col('amountMinor'), {
+					label: 'Received',
+					where: eq(recipient.col('enabled'), true),
+					money: { unit: 'minor' }
+				})
+			},
+			dimensions: {}
+		})
+		const common = { tenantId: 't', recipientId: 'a', amountMinor: 100 }
+		const analytics = createAnalytics({
+			datasets: [transfers],
+			sources: {
+				main: rowSource({
+					tables: {
+						accounts: () => [
+							{ id: 'a', enabled: true },
+							{ id: 'b', enabled: false }
+						],
+						transfers: () => [
+							{ ...common, senderId: 'a', currency: 'EUR' },
+							{ ...common, senderId: 'b', currency: 'DKK' }
+						]
+					}
+				})
+			},
+			tenant: () => 't'
+		})
+		await expect(
+			analytics.query(
+				{ dataset: 'transfers', measures: ['sent', 'received'] },
+				{}
+			)
+		).rejects.toMatchObject({
+			code: 'mixed_currency',
+			details: { measure: 'received' }
+		})
+	})
+
 	test('each currency check refuses with its own message and details', async () => {
 		const paid = (tenantId: string, currency: string | null): Payment => ({
 			id: `${tenantId}-${currency}`,

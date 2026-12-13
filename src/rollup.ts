@@ -44,6 +44,7 @@ import {
 	timeFieldOf
 } from './plan.js'
 import type { DatasetTimeKey } from './query.js'
+import { ownValue, setEntry } from './records.js'
 
 export type RollupTimeGrain = 'hour' | 'day' | 'week' | 'month'
 
@@ -261,7 +262,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 			`Rollup ${spec.key} on ${dataset.key}: preScoped must be a boolean`
 		)
 	}
-	const timeField = dataset.time[spec.time.field]
+	const timeField = ownValue(dataset.time, spec.time.field)
 	if (!timeField) {
 		throw new Error(
 			`Rollup ${spec.key} on ${dataset.key}: unknown time field "${spec.time.field}"`
@@ -305,7 +306,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 
 	for (const [dimKey, mapping] of Object.entries(spec.dimensions)) {
 		if (mapping === undefined) continue
-		const baseDim = dataset.dimensions[dimKey]
+		const baseDim = ownValue(dataset.dimensions, dimKey)
 		if (!baseDim) {
 			throw new Error(
 				`Rollup ${spec.key} on ${dataset.key}: unknown dimension "${dimKey}"`
@@ -318,11 +319,11 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 					`Rollup ${spec.key} on ${dataset.key}: relation dimension "${dimKey}" must map { key, name }`
 				)
 			}
-			dimensions[dimKey] = {
+			setEntry(dimensions, dimKey, {
 				kind: 'relation',
 				key: rel.key.node,
 				name: rel.name.node
-			}
+			})
 			addMapping(dimMappings, baseDim.key, rel.key.node)
 			addMapping(dimMappings, baseDim.name, rel.name.node)
 		} else if (baseDim.kind === 'enum' || baseDim.kind === 'number') {
@@ -331,7 +332,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 					`Rollup ${spec.key} on ${dataset.key}: dimension "${dimKey}" must map to an Expr`
 				)
 			}
-			dimensions[dimKey] = { kind: 'column', node: mapping.node }
+			setEntry(dimensions, dimKey, { kind: 'column', node: mapping.node })
 			addMapping(dimMappings, baseDim.expr, mapping.node)
 		} else {
 			throw new Error(
@@ -343,7 +344,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 	const measures: Record<string, CompiledRollupMeasure> = {}
 	for (const [mKey, mapping] of Object.entries(spec.measures)) {
 		if (mapping === undefined) continue
-		const baseMeasure = dataset.measures[mKey]
+		const baseMeasure = ownValue(dataset.measures, mKey)
 		if (!baseMeasure) {
 			throw new Error(
 				`Rollup ${spec.key} on ${dataset.key}: unknown measure "${mKey}"`
@@ -357,7 +358,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 						`Rollup ${spec.key} on ${dataset.key}: measure "${mKey}" (${fn}) must map to an Expr`
 					)
 				}
-				measures[mKey] = { kind: 'column', node: mapping.node }
+				setEntry(measures, mKey, { kind: 'column', node: mapping.node })
 			} else if (fn === 'avg') {
 				const avg = mapping as { sum?: Expr<SqlType>; count?: Expr<SqlType> }
 				if (!(avg?.sum instanceof Expr) || !(avg?.count instanceof Expr)) {
@@ -365,11 +366,11 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 						`Rollup ${spec.key} on ${dataset.key}: avg measure "${mKey}" must map { sum, count }`
 					)
 				}
-				measures[mKey] = {
+				setEntry(measures, mKey, {
 					kind: 'avg',
 					sum: avg.sum.node,
 					count: avg.count.node
-				}
+				})
 			} else if (fn === 'countDistinct' || fn === 'approxCountDistinct') {
 				const key = baseMeasure.node.arg
 				if (!(mapping instanceof Expr) || mapping.node.kind !== 'column') {
@@ -382,7 +383,7 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 						`Rollup ${spec.key} on ${dataset.key}: ${fn} measure "${mKey}" counts an expression, not a column, so no rollup column holds its key`
 					)
 				}
-				measures[mKey] = { kind: 'distinct', key: mapping.node }
+				setEntry(measures, mKey, { kind: 'distinct', key: mapping.node })
 				// The key is a column of the rollup: filters and scopes on it rewrite onto it.
 				addMapping(dimMappings, key, mapping.node)
 			} else {
@@ -403,11 +404,11 @@ export function defineRollup<D extends AnyDataset, const K extends string>(
 					`Rollup ${spec.key} on ${dataset.key}: share measure "${mKey}" must map { numerator, denominator }`
 				)
 			}
-			measures[mKey] = {
+			setEntry(measures, mKey, {
 				kind: 'share',
 				numerator: share.numerator.node,
 				denominator: share.denominator.node
-			}
+			})
 		} else {
 			throw new Error(
 				`Rollup ${spec.key} on ${dataset.key}: measure "${mKey}" (${baseMeasure.kind}) cannot be mapped directly; map its leaf SQL measures`
@@ -620,7 +621,9 @@ export async function selectRollup(
 
 	// Expand all leaf SQL measures needed by the query.
 	const groupedSortBy =
-		query.sort && query.sort.by in dataset.measures ? query.sort.by : undefined
+		query.sort && Object.hasOwn(dataset.measures, query.sort.by)
+			? query.sort.by
+			: undefined
 	// A sorted derived measure is computed from its leaves, which the rollup maps.
 	const leafMeasures = sqlMeasures(
 		dataset,
@@ -705,7 +708,7 @@ export async function selectRollup(
 		// Rule 4c & 6: All grouped/filtered dimensions covered & aligned.
 		const { grain } = rollup.time
 		const dimsOk = [...usedDimKeys].every((dimKey) => {
-			const dim = dataset.dimensions[dimKey]
+			const dim = ownValue(dataset.dimensions, dimKey)
 			if (!dim || unservableDimension(dim)) return false
 			switch (dim.kind) {
 				case 'timeBucket':
@@ -716,7 +719,7 @@ export async function selectRollup(
 						grainNests(grain, dim.part === 'hour' ? 'hour' : 'day')
 					)
 				default:
-					return dimKey in rollup.dimensions
+					return Object.hasOwn(rollup.dimensions, dimKey)
 			}
 		})
 		if (!dimsOk) continue
@@ -742,9 +745,9 @@ export async function selectRollup(
 		// currencyColumn dataset need their `where` rewritable onto rollup group-key
 		// dimensions so currency checks stay sound.
 		const measuresOk = leafMeasures.every((mKey) => {
-			const mapped = rollup.measures[mKey]
+			const mapped = ownValue(rollup.measures, mKey)
 			if (!mapped) return false
-			const baseMeasure = dataset.measures[mKey]
+			const baseMeasure = ownValue(dataset.measures, mKey)
 			// A distinct count re-applies its condition to the rollup's rows.
 			if (
 				mapped.kind === 'distinct' &&
@@ -893,10 +896,10 @@ export function materializeRollupDataset(
 	if (cached) return cached
 	const measures: Record<string, AnyMeasure> = {}
 	for (const [mKey, base] of Object.entries(dataset.measures)) {
-		const mapped = rollup.measures[mKey]
+		const mapped = ownValue(rollup.measures, mKey)
 		// `defineRollup` maps only aggregates and shares.
 		if (!mapped || (base.kind !== 'aggregate' && base.kind !== 'share')) {
-			measures[mKey] = base
+			setEntry(measures, mKey, base)
 		} else if (base.kind === 'aggregate') {
 			const where =
 				base.node.where &&
@@ -906,31 +909,38 @@ export function materializeRollupDataset(
 						? rollup.scopeColMap
 						: rollup.dimensionColMap
 				)
-			measures[mKey] = {
+			setEntry(measures, mKey, {
 				...base,
 				node: { ...base.node, where },
 				rollupNode: rollupNodeOf(base, mapped, where)
-			}
+			})
 		} else {
-			measures[mKey] = { ...base, rollupNode: rollupNodeOf(base, mapped) }
+			setEntry(measures, mKey, {
+				...base,
+				rollupNode: rollupNodeOf(base, mapped)
+			})
 		}
 	}
 
 	const dimensions: Record<string, AnyDimension> = {}
 	for (const [dimKey, base] of Object.entries(dataset.dimensions)) {
-		const mapped = rollup.dimensions[dimKey]
+		const mapped = ownValue(rollup.dimensions, dimKey)
 		if (mapped?.kind === 'relation' && base.kind === 'relation') {
-			dimensions[dimKey] = { ...base, key: mapped.key, name: mapped.name }
+			setEntry(dimensions, dimKey, {
+				...base,
+				key: mapped.key,
+				name: mapped.name
+			})
 		} else if (
 			mapped?.kind === 'column' &&
 			(base.kind === 'enum' || base.kind === 'number')
 		) {
-			dimensions[dimKey] = { ...base, expr: mapped.node }
+			setEntry(dimensions, dimKey, { ...base, expr: mapped.node })
 		} else if (
 			(base.kind === 'timeBucket' || base.kind === 'timePart') &&
 			base.time === rollup.time.field
 		) {
-			dimensions[dimKey] = base
+			setEntry(dimensions, dimKey, base)
 		}
 	}
 

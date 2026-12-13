@@ -678,6 +678,17 @@ describe('result periods', () => {
 	})
 	type PeriodOf<Q> = AnalyticsResult<typeof both, Q>['period']
 
+	test('a union of dataset keys keeps filters exclusive to either dataset', () => {
+		type Filter = AnalyticsFilterFor<typeof both, 'orders' | 'orderBook'>
+		expectTypeOf<Filter>().toEqualTypeOf<
+			| AnalyticsFilterFor<typeof both, 'orders'>
+			| AnalyticsFilterFor<typeof both, 'orderBook'>
+		>()
+		expectTypeOf<
+			Extract<Filter, { dimension: 'rating'; op: 'between' }>['from']
+		>().toEqualTypeOf<number | undefined>()
+	})
+
 	test('follow the query, or the dataset default when it names none', () => {
 		expectTypeOf(orderBook.defaultPeriod).toEqualTypeOf<{
 			readonly all: true
@@ -1635,6 +1646,17 @@ describe('integrations', () => {
 			).toEqualTypeOf<undefined>()
 			expectTypeOf(collected.results['orders.snapshot']?.period).toEqualTypeOf<
 				{ all: true; timezone: string } | undefined
+			>()
+			const requestKey: string = ctx.tenantId
+			const named = await reg.collect(
+				{ metrics: [{ key: 'orders.count', requestKey }] },
+				ctx
+			)
+			expectTypeOf(named.results[requestKey]?.current).toEqualTypeOf<
+				KpiOutput | undefined
+			>()
+			expectTypeOf(named.errors[requestKey]?.message).toEqualTypeOf<
+				string | undefined
 			>()
 
 			// registry.one narrows previous to non-optional for ranged compareToPrevious: true.

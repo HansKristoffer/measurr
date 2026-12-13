@@ -1427,10 +1427,14 @@ export function hasExists(node: ExprNode | null | undefined): boolean {
 const canonicalExprCache = new WeakMap<object, string>()
 const canonicalTableCache = new WeakMap<TableRef, string>()
 
-function canonicalTableRef(ref: TableRef): string {
+// Within a plan, table occurrences are identities. Two unaliased joins to the same
+// table may use different ON clauses. Following join.on recursively would also cycle.
+let nextTableId = 0
+
+export function canonicalTableRef(ref: TableRef): string {
 	let cached = canonicalTableCache.get(ref)
 	if (cached === undefined) {
-		cached = JSON.stringify([ref.schema ?? null, ref.name, ref.alias ?? null])
+		cached = String(nextTableId++)
 		canonicalTableCache.set(ref, cached)
 	}
 	return cached
@@ -1482,7 +1486,7 @@ function canonicalExprNode(node: ExprNode): string | null {
 	}
 }
 
-/** Deterministic JSON with sorted keys, for comparing expressions (a joined table by name). */
+/** Expression equality within this process only. Never use these keys for persisted results. */
 export function canonicalJson(value: unknown): string {
 	if (value === null) return 'null'
 	if (typeof value === 'boolean') return value ? 'true' : 'false'

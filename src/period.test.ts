@@ -69,6 +69,30 @@ describe('periods', () => {
 		expect(period.end.getTime() - period.start.getTime()).toBe(25 * 3_600_000)
 	})
 
+	test('a skipped midnight starts at the transition and a repeated one uses the first instant', () => {
+		const day = '2026-09-06'
+		const zone = 'America/Santiago'
+		const period = resolvePeriod({ from: day, to: day }, zone, NOW)
+		expect(period.start.toISOString()).toBe('2026-09-06T04:00:00.000Z')
+		expect(period.end.getTime() - period.start.getTime()).toBe(23 * 3_600_000)
+		expect(bucketStarts(day, day, 'hour', zone)[0]).toBe('2026-09-06T01:00')
+		expect(bucketCount(day, day, 'hour', zone)).toBe(23)
+		expect(startOfLocalDay('2021-10-29', 'Asia/Amman').toISOString()).toBe(
+			'2021-10-28T21:00:00.000Z'
+		)
+	})
+
+	test('a skipped date has empty bounds and no local hours', () => {
+		const day = '2011-12-30'
+		const zone = 'Pacific/Apia'
+		const period = resolvePeriod({ from: day, to: day }, zone, NOW)
+		expect(period.start).toEqual(period.end)
+		expect(period.start.toISOString()).toBe('2011-12-30T10:00:00.000Z')
+		expect(startOfLocalHour('2011-12-30T17:00', zone)).toEqual(period.end)
+		expect(bucketStarts(day, day, 'hour', zone)).toEqual([])
+		expect(bucketCount(day, day, 'hour', zone)).toBe(0)
+	})
+
 	test('the previous period has the same length and ends the day before', () => {
 		const period = resolvePeriod(
 			{ from: '2026-09-01', to: '2026-09-30' },
@@ -155,6 +179,9 @@ describe('periods', () => {
 			'2026-02-01'
 		])
 		expect(bucketStarts('2026-05-10', '2026-05-01', 'day')).toEqual([])
+		expect(bucketStarts('9999-12-31', '9999-12-31', 'day')).toEqual([
+			'9999-12-31'
+		])
 		// A hand-built result's period may not be zero-padded; it has no buckets, and no hang.
 		expect(bucketStarts('2026-1-5', '2026-2-1', 'month')).toEqual([])
 	})
@@ -366,6 +393,18 @@ describe('periods', () => {
 		expect(hasWholeHourOffsets('Europe/Copenhagen', oct)).toBe(true)
 		expect(hasWholeHourOffsets('Asia/Kolkata', oct)).toBe(false)
 		expect(hasWholeHourOffsets('Pacific/Chatham', oct)).toBe(false)
+	})
+
+	test('local hour keys include partial hours and never repeat on multi-hour clock changes', () => {
+		for (const [day, zone] of [
+			['2026-10-04', 'Australia/Lord_Howe'], // jumps from 01:59 to 02:30
+			['2018-03-11', 'Antarctica/Casey'] // 04:00 goes back to 01:00
+		] as const) {
+			expect(bucketStarts(day, day, 'hour', zone)).toEqual(
+				bucketStarts(day, day, 'hour', 'UTC')
+			)
+			expect(bucketCount(day, day, 'hour', zone)).toBe(24)
+		}
 	})
 
 	test('startOfLocalHour handles normal days, DST spring-forward and DST fall-back exactly', () => {

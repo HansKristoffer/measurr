@@ -14,6 +14,7 @@ import {
 	table
 } from './index.js'
 import { rowSource } from './rows.js'
+import { queryBatch } from './handler.js'
 
 type InvoiceRow = {
 	id: string
@@ -293,6 +294,44 @@ const fullPeriod = {
 } as const
 
 describe('analytics.rows drill-down', () => {
+	test('each filter on the same relation keeps its own resolved keys', async () => {
+		const analytics = makeAnalytics()
+		const base = {
+			dataset: 'invoices',
+			period: fullPeriod,
+			filters: [
+				{ dimension: 'customer', op: 'in', values: ['Acme Co', 'c2'] },
+				{ dimension: 'customer', op: 'notIn', values: ['Nordic Labs'] }
+			]
+		} as const
+		const query = { ...base, measures: ['count'] } as const
+		expect((await analytics.query(query, staffCtx)).totals.count).toBe(2)
+		const page = await analytics.rows(base, staffCtx, {
+			columns: ['id'],
+			includeTotal: true
+		})
+		expect(page.rows).toEqual([{ id: 'inv-1' }, { id: 'inv-2' }])
+		expect(page.totalCount).toBe(2)
+
+		const batch = await queryBatch(
+			analytics,
+			{
+				acme: query,
+				bothTags: {
+					...query,
+					filters: [
+						{ dimension: 'tag', op: 'in', values: ['Recurring'] },
+						{ dimension: 'tag', op: 'in', values: ['Priority'] }
+					]
+				}
+			},
+			staffCtx
+		)
+		expect(batch.errors).toEqual({})
+		expect(batch.results.acme?.totals.count).toBe(2)
+		expect(batch.results.bothTags?.totals.count).toBe(1)
+	})
+
 	test('paginates with deterministic key tiebreak, hasMore, includeTotal, and page/offset caps', async () => {
 		const events: AnalyticsQueryEvent[] = []
 		const analytics = makeAnalytics({

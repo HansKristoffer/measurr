@@ -154,6 +154,17 @@ async function run(
 }
 
 describe('createMetricRegistry', () => {
+	test('collect preserves custom request keys on failures', async () => {
+		const { registry } = registryWith()
+		const { errors } = await registry.collect(
+			{ metrics: [{ key: 'orders.paidShare', requestKey: '__proto__' }] },
+			{ ...owner, role: 'member' }
+		)
+		expect(Object.getPrototypeOf(errors)).toBe(Object.prototype)
+		expect(Object.keys(errors)).toEqual(['__proto__'])
+		expect(Object.values(errors)[0]?.code).toBe('forbidden')
+	})
+
 	test('runs every metric and marks the last chunk done', async () => {
 		const { registry, statements } = registryWith()
 		const chunks = await run(registry, {

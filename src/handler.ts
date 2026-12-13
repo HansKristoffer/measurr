@@ -20,6 +20,7 @@ import type {
 	QueryRules,
 	ResultOf
 } from './query.js'
+import { setEntry } from './records.js'
 import { createRunSignal, streamSettled } from './share.js'
 
 /** Why one query of a batch failed. Errors other than `AnalyticsError` are not described. */
@@ -68,8 +69,8 @@ export async function queryBatch<
 	const errors: Record<string, BatchError> = {}
 
 	for await (const chunk of streamBatch(analytics, queries, ctx, options)) {
-		if (chunk.error !== undefined) errors[chunk.key] = chunk.error
-		else results[chunk.key] = chunk.result
+		if (chunk.error !== undefined) setEntry(errors, chunk.key, chunk.error)
+		else setEntry(results, chunk.key, chunk.result)
 	}
 
 	return { results, errors } as BatchResult<DS, Q>

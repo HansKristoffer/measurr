@@ -82,6 +82,69 @@ const orderCount = { dataset: 'orders', measures: ['orders'] } as const
 const revenue = { dataset: 'orders', measures: ['revenue'] } as const
 
 describe('a batch counts what each query counts alone', () => {
+	test('two joins to the same table can match different rows', async () => {
+		const trip = table<{ tenant: string; origin: number; destination: number }>(
+			'trips'
+		)
+		const stops = table<{ id: number; fare: number }>('stops')
+		const origin = trip.innerJoin(stops, (s) =>
+			eq(s.col('id'), trip.col('origin'))
+		)
+		const destination = trip.innerJoin(stops, (s) =>
+			eq(s.col('id'), trip.col('destination'))
+		)
+		const trips = defineDataset({
+			key: 'trips',
+			label: 'Trips',
+			description: 'Fares by stop',
+			from: trip,
+			tenantColumn: trip.col('tenant'),
+			time: null,
+			measures: {
+				atOrigin: measure.sum(origin.col('fare'), { label: 'Origin fare' }),
+				atDestination: measure.sum(destination.col('fare'), {
+					label: 'Destination fare'
+				})
+			},
+			dimensions: {
+				origin: dimension.number(trip.col('origin'), { label: 'Origin' })
+			}
+		})
+		const analytics = createAnalytics({
+			datasets: [trips],
+			sources: {
+				main: memorySource({
+					trips: [
+						{ tenant: 'A', origin: 1, destination: 3 },
+						{ tenant: 'A', origin: 3, destination: 2 }
+					],
+					stops: [
+						{ id: 1, fare: 10 },
+						{ id: 2, fare: 20 }
+					]
+				})
+			},
+			tenant: () => 'A'
+		})
+		const start = { dataset: 'trips', measures: ['atOrigin'] } as const
+		const end = { dataset: 'trips', measures: ['atDestination'] } as const
+		const { results, errors } = await queryBatch(
+			analytics,
+			{
+				start,
+				end,
+				byStart: { ...start, groupBy: ['origin'], totals: false },
+				byEnd: { ...end, groupBy: ['origin'], totals: false }
+			},
+			{}
+		)
+		expect(errors).toEqual({})
+		expect(results.start?.totals.atOrigin).toBe(10)
+		expect(results.end?.totals.atDestination).toBe(20)
+		expect(results.byStart?.rows.map((r) => r.atOrigin)).toEqual([10])
+		expect(results.byEnd?.rows.map((r) => r.atDestination)).toEqual([20])
+	})
+
 	for (const batch of BATCHES) {
 		test(batch.name, async () => {
 			const { analytics, statements } = counting()

@@ -23,6 +23,7 @@ import {
 	isValidTimezone,
 	resolvePeriod
 } from './period.js'
+import { ownValue } from './records.js'
 import type { AnyRollup } from './rollup.js'
 import { didYouMeanSuffix } from './suggest.js'
 
@@ -1822,7 +1823,7 @@ export function defineDataset(
 
 	if (
 		definition.defaultTime !== undefined &&
-		!(definition.defaultTime in time)
+		!Object.hasOwn(time, definition.defaultTime)
 	) {
 		throw new Error(
 			`Dataset ${definition.key}: defaultTime names unknown time field ${definition.defaultTime}${didYouMeanSuffix(definition.defaultTime, Object.keys(time))}`
@@ -2028,7 +2029,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 		if (entry.kind === 'ratio' || entry.kind === 'formula')
 			checkDerivedRefs(measures, key, [], fail)
 		if (entry.kind === 'perDay') {
-			const of = measures[entry.of]
+			const of = ownValue(measures, entry.of)
 			if (!of)
 				fail(
 					`per-day measure ${key} names unknown measure ${entry.of}${didYouMeanSuffix(entry.of, measureKeys)}`
@@ -2040,7 +2041,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 			if (of?.kind === 'ratio' || of?.kind === 'formula')
 				checkDerivedRefs(measures, entry.of, [key], fail)
 			if (entry.per !== undefined) {
-				const per = measures[entry.per]
+				const per = ownValue(measures, entry.per)
 				if (!per)
 					fail(
 						`per-day measure ${key} divides by unknown measure ${entry.per}${didYouMeanSuffix(entry.per, measureKeys)}`
@@ -2055,7 +2056,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 		}
 		if (entry.kind === 'resolved') {
 			for (const used of entry.uses) {
-				const usedEntry = measures[used]
+				const usedEntry = ownValue(measures, used)
 				if (!usedEntry)
 					fail(
 						`measure ${key} uses unknown measure ${used}${didYouMeanSuffix(used, measureKeys)}`
@@ -2074,7 +2075,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 	for (const [key, entry] of Object.entries(dimensions)) {
 		if (entry.kind === 'computed') {
 			for (const value of plainCaseValues(entry.expr)) {
-				if (!(value in entry.values)) {
+				if (!Object.hasOwn(entry.values, value)) {
 					fail(
 						`dimension ${key} can produce "${value}", which is missing from its values`
 					)
@@ -2082,7 +2083,7 @@ function validateDataset<DS extends AnyDataset>(dataset: DS): DS {
 			}
 		}
 		if (entry.kind === 'timeBucket' || entry.kind === 'timePart') {
-			const field: TimeField | undefined = dataset.time[entry.time]
+			const field: TimeField | undefined = ownValue(dataset.time, entry.time)
 			if (!field) {
 				fail(
 					`dimension ${key} names unknown time field ${entry.time}${didYouMeanSuffix(entry.time, timeKeys)}`
@@ -2125,7 +2126,7 @@ function checkDerivedRefs(
 	if (path.includes(key))
 		fail(`ratio measures form a cycle: ${[...path, key].join(' -> ')}`)
 
-	const entry = measures[key]
+	const entry = ownValue(measures, key)
 	const parent = path.at(-1)
 	const parentEntry = parent ? measures[parent] : undefined
 	const parentKind =

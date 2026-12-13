@@ -9,6 +9,7 @@ import {
 	table
 } from './index.js'
 import { postgresDialect } from './dialects/postgres.js'
+import { memorySource } from './rows.js'
 
 type Visit = {
 	id: string
@@ -51,6 +52,70 @@ const visits = defineDataset({
 type Ctx = { tenantId: string; staff: boolean }
 const ctx: Ctx = { tenantId: 't1', staff: true }
 const NOW = new Date('2026-10-07T10:00:00Z')
+
+test('resolvers still receive weighted averages when callers omit totals', async () => {
+	const stats = defineDataset({
+		key: 'stats',
+		label: 'Stats',
+		description: 'Average visit length',
+		from: visit,
+		tenantColumn: visit.col('tenantId'),
+		time: { created: { column: visit.col('createdAt'), label: 'Created' } },
+		measures: {
+			avg: measure.avg(visit.col('minutes'), { label: 'Average' }),
+			overall: measure.resolved({
+				label: 'Overall',
+				result: 'number',
+				uses: ['avg']
+			})
+		},
+		dimensions: visits.dimensions
+	})
+	const analytics = createAnalytics({
+		datasets: [stats],
+		sources: {
+			main: memorySource({
+				visits: [
+					{ tenantId: 't1', kind: 'A', minutes: 3, createdAt: NOW },
+					{ tenantId: 't1', kind: 'A', minutes: 6, createdAt: NOW },
+					{ tenantId: 't1', kind: 'B', minutes: 12, createdAt: NOW },
+					{
+						tenantId: 't1',
+						kind: 'B',
+						minutes: 42,
+						createdAt: new Date('2026-10-06T10:00Z')
+					}
+				]
+			})
+		},
+		tenant: () => 't1',
+		now: () => NOW,
+		resolvers: {
+			stats: {
+				overall: ({ rows, totals }) => ({
+					rows: rows.map(() => totals.avg),
+					totals: totals.avg
+				})
+			}
+		}
+	})
+	const query = {
+		dataset: 'stats',
+		measures: ['overall'],
+		groupBy: ['kind'],
+		period: { preset: 'today' },
+		totals: false
+	} as const
+	const current = await analytics.query(query, {})
+	expect(current.rows.map((row) => row.overall)).toEqual([7, 7])
+	expect(current).not.toHaveProperty('totals')
+	const comparison = await analytics.query(
+		{ ...query, compare: 'previousPeriod' },
+		{}
+	)
+	expect(comparison.rows).toEqual(current.rows)
+	expect(comparison.previous.rows.map((row) => row.overall)).toEqual([42])
+})
 
 /** Grouped statements get one row per kind; the totals statement gets one row. */
 function setup(

@@ -23,7 +23,7 @@ import {
 	collectJoins
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
-import { type ExprNode, hasExists, walk } from './expr.js'
+import { canonicalTableRef, type ExprNode, hasExists, walk } from './expr.js'
 import type { ResolvedPeriod } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
@@ -175,7 +175,7 @@ function requestJoinList(
 		groups.virtualJoins,
 		where
 	).map((join) => ({
-		key: `${join.table.schema ?? ''}.${join.table.name}:${join.table.alias ?? ''}`,
+		key: canonicalTableRef(join.table),
 		type: join.type
 	}))
 	joinListCache.set(req, list)
@@ -896,6 +896,7 @@ export class BatchPlanner {
 				req.period && [req.period.start.getTime(), req.period.end.getTime()],
 				req.previous?.start.getTime() ?? null,
 				req.query.groupBy,
+				requestJoinSignature(req),
 				bounded
 					? null
 					: req.query.sort && [req.query.sort.by, req.query.sort.direction],

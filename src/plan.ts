@@ -38,6 +38,7 @@ import {
 	resolvePeriod
 } from './period.js'
 import { type ComparisonMode, DEFAULT_LIMIT } from './query.js'
+import { setEntry } from './records.js'
 
 /** A parsed query with every default filled in and duplicates removed. */
 export type NormalizedQuery = {
@@ -145,8 +146,8 @@ export type PlanContext = {
 	period: ResolvedPeriod | null
 	/** The moment the query runs. */
 	now: Date
-	/** Keys for filters on open dimensions, after label resolution, by dimension. */
-	resolvedValues: ReadonlyMap<string, readonly (string | number)[]>
+	/** Key by filter identity. Two filters on the same dimension can name different labels. */
+	resolvedValues: ReadonlyMap<NormalizedFilter, readonly (string | number)[]>
 	/** Optional per-caller row scope predicate from `createAnalytics({ rowScope })`. */
 	rowScope?: ExprNode | null | undefined
 }
@@ -941,13 +942,12 @@ export function filterNode(
 				throw new Error(`${filter.dimension} does not support ${filter.op}`)
 			case 'in':
 			case 'notIn': {
-				const values =
-					context.resolvedValues.get(filter.dimension) ?? filter.values
+				const values = context.resolvedValues.get(filter) ?? filter.values
 				// Prune the target-table join inside EXISTS onto the link table's FK when the
 				// target join is a pure `eq(key, linkFk)` (always safe for `in`, and for `notIn`
 				// when lookup-resolved values are guaranteed to exist in the target table).
 				const target =
-					filter.op === 'in' || context.resolvedValues.has(filter.dimension)
+					filter.op === 'in' || context.resolvedValues.has(filter)
 						? (prunableFkColumn(key) ?? key)
 						: key
 				const matches: ExprNode = {
@@ -1030,14 +1030,13 @@ export function filterNode(
 			}
 		case 'in':
 		case 'notIn': {
-			const values =
-				context.resolvedValues.get(filter.dimension) ?? filter.values
+			const values = context.resolvedValues.get(filter) ?? filter.values
 			// For `in` (or lookup-resolved `notIn`, whose values are guaranteed to exist in the
 			// target table) on a to-one relation whose join is a pure `eq(key, fk)`, filter directly
 			// on the fact table's FK column so unneeded LEFT JOINs are pruned away.
 			const target =
 				entry.kind === 'relation' &&
-				(filter.op === 'in' || context.resolvedValues.has(filter.dimension))
+				(filter.op === 'in' || context.resolvedValues.has(filter))
 					? (prunableFkColumn(key) ?? key)
 					: key
 			const list: ExprNode = {
@@ -1448,6 +1447,17 @@ export function addComparisonColumns(
 	}
 }
 
+/** Resolvers receive totals even when the caller omits them from the result. */
+export function needsTotals(
+	dataset: AnyDataset,
+	query: NormalizedQuery
+): boolean {
+	return (
+		query.totals ||
+		query.measures.some((key) => measureOf(dataset, key).kind === 'resolved')
+	)
+}
+
 /**
  * The statement for a query's rows, or for its totals when `grouped` is false. Totals never
  * group, so a many-to-many grouping cannot inflate them.
@@ -1465,7 +1475,9 @@ export function planQuery(
 	const isGrouped = groupKeys.length > 0
 	const groupedSortBy = isGrouped ? resolvedSort(dataset, query).by : undefined
 	const includeDerivedLeaves =
-		isGrouped && canRollupTotals(dataset, query, context.period)
+		isGrouped &&
+		needsTotals(dataset, query) &&
+		canRollupTotals(dataset, query, context.period)
 	for (const key of sqlMeasures(
 		dataset,
 		query.measures,
@@ -1478,7 +1490,7 @@ export function planQuery(
 		})
 	}
 	select.push(...currencySelectItems(dataset, query.measures))
-	if (includeDerivedLeaves && query.totals) {
+	if (includeDerivedLeaves) {
 		for (const item of rollupHelperItems(dataset, query.measures)) {
 			select.push({ alias: item.alias, node: item.node })
 		}
@@ -1576,7 +1588,7 @@ export function planGroupingSets(
 		query.measures.find((key) => measureOf(dataset, key).kind !== 'resolved') ??
 		sqlMeasures(dataset, query.measures)[0]
 	const groupedSortBy =
-		query.sort && query.sort.by in dataset.measures
+		query.sort && Object.hasOwn(dataset.measures, query.sort.by)
 			? query.sort.by
 			: firstSqlMeasure
 	for (const key of sqlMeasures(dataset, query.measures, groupedSortBy)) {
@@ -1599,7 +1611,7 @@ export function planGroupingSets(
 	}
 
 	const explicitSortIsMeasure = Boolean(
-		query.sort && query.sort.by in dataset.measures
+		query.sort && Object.hasOwn(dataset.measures, query.sort.by)
 	)
 	if (query.sort) {
 		const sortIndex = explicitSortIsMeasure
@@ -1744,16 +1756,14 @@ export function isUnsatisfiable(
 		}
 		if (filter.op === 'in') {
 			state.hasNonEmpty = true
-			const values =
-				context.resolvedValues.get(filter.dimension) ?? filter.values
+			const values = context.resolvedValues.get(filter) ?? filter.values
 			if (values.length === 0) return true
 			state.inSets.push(new Set(values.map((v) => `${typeof v}:${String(v)}`)))
 			continue
 		}
 		if (filter.op === 'notIn') {
 			// For manyToMany, notIn does not conflict with isEmpty. For discrete dims, it excludes values from in.
-			const values =
-				context.resolvedValues.get(filter.dimension) ?? filter.values
+			const values = context.resolvedValues.get(filter) ?? filter.values
 			for (const v of values) state.notIn.add(`${typeof v}:${String(v)}`)
 			continue
 		}
@@ -1876,7 +1886,7 @@ export function planComparison(
 	const isGrouped = query.groupBy.length > 0
 	const includeRollupHelpers =
 		isGrouped &&
-		query.totals &&
+		needsTotals(dataset, query) &&
 		canRollupTotals(dataset, query, context.period) &&
 		canRollupTotals(dataset, query, previous)
 	addComparisonColumns(
@@ -2034,7 +2044,7 @@ export function planComparisonUnion(
 		select.findIndex((item) => item.alias === alias)
 	const buildOrder = (prev: boolean) => {
 		const order: { index: number; direction: 'asc' | 'desc' }[] = []
-		const sortIsMeasure = sort.by in dataset.measures
+		const sortIsMeasure = Object.hasOwn(dataset.measures, sort.by)
 		const sortIndex = sortIsMeasure
 			? indexOf(
 					prev
@@ -2141,7 +2151,7 @@ export function sortRawRows(
 ): Record<string, unknown>[] {
 	if (rawRows.length <= 1 || query.groupBy.length === 0) return rawRows
 	const sort = resolvedSort(dataset, query)
-	const sortIsMeasure = sort.by in dataset.measures
+	const sortIsMeasure = Object.hasOwn(dataset.measures, sort.by)
 	const sortAlias = sortIsMeasure
 		? columnAlias.measure(sort.by)
 		: columnAlias.groupKey(sort.by)
@@ -2222,10 +2232,9 @@ function orderBy(
 
 	const sort = resolvedSort(dataset, query)
 
-	const sortIndex =
-		sort.by in dataset.measures
-			? indexOf(columnAlias.measure(sort.by))
-			: indexOf(columnAlias.groupKey(sort.by))
+	const sortIndex = Object.hasOwn(dataset.measures, sort.by)
+		? indexOf(columnAlias.measure(sort.by))
+		: indexOf(columnAlias.groupKey(sort.by))
 	if (sortIndex >= 0)
 		order.push({ index: sortIndex, direction: sort.direction })
 
@@ -2810,9 +2819,10 @@ function labelOf(
 	switch (dimension.kind) {
 		case 'enum':
 		case 'computed':
-			return key === null
-				? (dimension.empty ?? 'None')
-				: (dimension.values[String(key)] ?? String(key))
+			if (key === null) return dimension.empty ?? 'None'
+			return Object.hasOwn(dimension.values, key)
+				? (dimension.values[String(key)] ?? String(key))
+				: String(key)
 		case 'relation':
 		case 'manyToMany':
 			if (key === null) return dimension.empty ?? 'None'
@@ -2910,14 +2920,23 @@ export function shapeMeasures(
 	dialect: Dialect
 ): Record<string, number | null> {
 	const values: Record<string, number | null> = {}
+	writeMeasures(values, dataset, measures, raw, dialect)
+	return values
+}
+
+function writeMeasures(
+	values: ShapedRow,
+	dataset: AnyDataset,
+	measures: readonly string[],
+	raw: Record<string, unknown>,
+	dialect: Dialect
+): void {
 	const memo = new Map<string, number | null>()
 	for (const key of measures) {
 		const entry = measureOf(dataset, key)
 		if (entry.kind === 'resolved') continue
-		values[key] = evalMeasureValue(dataset, key, raw, dialect, memo)
+		setEntry(values, key, evalMeasureValue(dataset, key, raw, dialect, memo))
 	}
-
-	return values
 }
 
 export function shapeRows(
@@ -2944,15 +2963,13 @@ export function shapeRows(
 		const row: ShapedRow = {}
 		for (const { key, dimension, keyAlias, labelAlias } of groups) {
 			const value = decodeKey(dimension, raw[keyAlias], dialect)
-			row[key] = {
+			setEntry(row, key, {
 				key: value,
 				label: labelOf(dimension, value, raw[labelAlias])
-			}
+			})
 		}
-		return Object.assign(
-			row,
-			shapeMeasures(dataset, query.measures, raw, dialect)
-		)
+		writeMeasures(row, dataset, query.measures, raw, dialect)
+		return row
 	})
 
 	return { rows, kept, truncated }

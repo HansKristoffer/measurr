@@ -67,20 +67,26 @@ export const DEFAULT_PERIOD = {
 	last: { days: 30 }
 } as const satisfies PeriodInput
 
-const DAY_MS = 86_400_000
-/** Six-hour UTC window for caching constant timezone offsets (null when a DST transition falls inside). */
-const OFFSET_WINDOW_MS = 21_600_000
+const HOUR_MS = 3_600_000
+const DAY_MS = 24 * HOUR_MS
+// At most one IANA offset change per window. Two windows a day fit a 731-day query in cache.
+const OFFSET_WINDOW_MS = 12 * HOUR_MS
 const MAX_OFFSET_WINDOWS = 2048
 
 const TWO_DIGITS = Array.from({ length: 100 }, (_, n) =>
 	n < 10 ? `0${n}` : String(n)
 )
 
+type OffsetWindow = number | { before: number; at: number; after: number }
+type CalendarDay = { day: IsoDate } & Partial<
+	Record<Exclude<TimeBucketUnit, 'hour' | 'day'>, IsoDate>
+>
+
 const formatterCache = new Map<string, Intl.DateTimeFormat>()
-const offsetWindowCache = new Map<string, Map<number, number | null>>()
+const offsetWindowCache = new Map<string, Map<number, OffsetWindow>>()
 const validTimezoneCache = new Set<string>(['UTC'])
 const localDayStartCache = new Map<string, Map<string, number>>()
-const dstLocalDateCache = new Map<string, Map<number, IsoDate>>()
+const calendarDays = new Map<number, CalendarDay>()
 const MAX_LOCAL_DAY_CACHE = 4096
 
 function formatter(timezone: string): Intl.DateTimeFormat {
@@ -157,11 +163,23 @@ function offsetAt(instant: Date, timezone: string): number {
 	return asUtc - (instant.getTime() - instant.getUTCMilliseconds())
 }
 
-/**
- * Constant UTC offset for the 6-hour window holding `ms`, or `null` when a DST change occurs
- * inside the window (in which case callers fall back to `Intl.DateTimeFormat`).
- */
-function cachedWindowOffset(ms: number, timezone: string): number | null {
+/** First millisecond in [lo, hi] with a different offset than `before`. */
+function offsetChange(
+	lo: number,
+	hi: number,
+	before: number,
+	timezone: string
+): number {
+	while (lo < hi) {
+		const mid = Math.floor((lo + hi) / 2)
+		if (offsetAt(new Date(mid), timezone) === before) lo = mid + 1
+		else hi = mid
+	}
+	return lo
+}
+
+/** Compute the exact transition once so dense queries on DST days avoid Intl per row. */
+function cachedWindowOffset(ms: number, timezone: string): OffsetWindow {
 	let byWindow = offsetWindowCache.get(timezone)
 	if (!byWindow) {
 		byWindow = new Map()
@@ -172,38 +190,69 @@ function cachedWindowOffset(ms: number, timezone: string): number | null {
 	if (existing !== undefined) return existing
 
 	const startMs = window * OFFSET_WINDOW_MS
-	const startOffset = offsetAt(new Date(startMs), timezone)
-	const endOffset = offsetAt(new Date(startMs + OFFSET_WINDOW_MS), timezone)
-	const stable = startOffset === endOffset ? startOffset : null
+	const endMs = startMs + OFFSET_WINDOW_MS
+	const before = offsetAt(new Date(startMs), timezone)
+	const after = offsetAt(new Date(endMs), timezone)
+	const result =
+		before === after
+			? before
+			: {
+					before,
+					at: offsetChange(startMs, endMs, before, timezone),
+					after
+				}
 	if (byWindow.size >= MAX_OFFSET_WINDOWS) byWindow.clear()
-	byWindow.set(window, stable)
-	return stable
+	byWindow.set(window, result)
+	return result
+}
+
+function utcOffset(ms: number, timezone: string): number {
+	const offset = cachedWindowOffset(ms, timezone)
+	return typeof offset === 'number'
+		? offset
+		: ms < offset.at
+			? offset.before
+			: offset.after
+}
+
+/** Maximal constant-offset intervals in [start, end), shared by the planner and SQL renderer. */
+function* offsetSpans(start: number, end: number, timezone: string) {
+	if (start >= end) return
+	let offset = 0
+	const first = Math.floor(start / OFFSET_WINDOW_MS)
+	const last = Math.floor((end - 1) / OFFSET_WINDOW_MS)
+	for (let w = first; w <= last; w++) {
+		const window = cachedWindowOffset(w * OFFSET_WINDOW_MS, timezone)
+		if (typeof window === 'number') {
+			offset = window
+			continue
+		}
+		if (start < window.at && window.at < end) {
+			yield { start, end: window.at, offset: window.before }
+			start = window.at
+		}
+		offset = window.at < end ? window.after : window.before
+	}
+	yield { start, end, offset }
+}
+
+/** Once shifted into local time, a day and its calendar buckets are the same in every zone. */
+function calendarDay(instant: Date, timezone: string): CalendarDay {
+	const ms = instant.getTime()
+	const local = timezone === 'UTC' ? ms : ms + utcOffset(ms, timezone)
+	const day = Math.floor(local / DAY_MS)
+	const cached = calendarDays.get(day)
+	if (cached) return cached
+
+	const entry = { day: formatDate(local) }
+	if (calendarDays.size >= MAX_LOCAL_DAY_CACHE) calendarDays.clear()
+	calendarDays.set(day, entry)
+	return entry
 }
 
 /** The local calendar date of `instant` in `timezone`, as `YYYY-MM-DD`. */
 export function localDate(instant: Date, timezone: string): IsoDate {
-	const ms = instant.getTime()
-	if (timezone === 'UTC') return formatDate(ms)
-
-	const offset = cachedWindowOffset(ms, timezone)
-	if (offset !== null) return formatDate(ms + offset)
-
-	// DST transition window: cache by exact minute so repeated calls on transition days
-	// (e.g. a 60-day comparison spanning DST fallback) skip `Intl.DateTimeFormat`.
-	const minute = Math.floor(ms / 60_000)
-	let byMin = dstLocalDateCache.get(timezone)
-	const cached = byMin?.get(minute)
-	if (cached !== undefined) return cached
-
-	const p = localParts(instant, timezone)
-	const date = formatYmd(p.year, p.month, p.day)
-	if (!byMin) {
-		byMin = new Map()
-		dstLocalDateCache.set(timezone, byMin)
-	}
-	if (byMin.size >= MAX_LOCAL_DAY_CACHE) byMin.clear()
-	byMin.set(minute, date)
-	return date
+	return calendarDay(instant, timezone).day
 }
 
 /** The hour of the day (0-23) of `instant` in `timezone`. */
@@ -211,10 +260,25 @@ export function localHour(instant: Date, timezone: string): number {
 	if (timezone === 'UTC') return instant.getUTCHours()
 
 	const ms = instant.getTime()
-	const offset = cachedWindowOffset(ms, timezone)
-	if (offset !== null) return new Date(ms + offset).getUTCHours()
+	return new Date(ms + utcOffset(ms, timezone)).getUTCHours()
+}
 
-	return localParts(instant, timezone).hour
+/**
+ * Search the offsets either side of a local time in chronological order. A repeated time
+ * uses its first occurrence, and a skipped time starts at the transition out of the gap.
+ * All IANA offsets are less than one day in either direction.
+ */
+function firstLocalInstant(wallClock: number, timezone: string): number {
+	if (timezone === 'UTC') return wallClock
+	for (const { start, end, offset } of offsetSpans(
+		wallClock - DAY_MS,
+		wallClock + DAY_MS,
+		timezone
+	)) {
+		const instant = Math.max(start, wallClock - offset)
+		if (instant < end) return instant
+	}
+	throw new PeriodError(`Invalid local time in ${timezone}.`)
 }
 
 /** The instant local midnight starts on `date` in `timezone` (handles DST changes). */
@@ -228,13 +292,11 @@ export function startOfLocalDay(date: string, timezone: string): Date {
 	const cached = byDate.get(date)
 	if (cached !== undefined) return new Date(cached)
 
-	const wallClock = parseDate(date)
-	const firstGuess = wallClock - offsetAt(new Date(wallClock), timezone)
-	const corrected = wallClock - offsetAt(new Date(firstGuess), timezone)
+	const start = firstLocalInstant(parseDate(date), timezone)
 	if (byDate.size >= MAX_LOCAL_DAY_CACHE) byDate.clear()
-	byDate.set(date, corrected)
+	byDate.set(date, start)
 
-	return new Date(corrected)
+	return new Date(start)
 }
 
 function parseDate(date: string): number {
@@ -485,26 +547,32 @@ export function bucketStarts(
 		return []
 	}
 	if (unit === 'hour' && timezone && timezone !== 'UTC') {
-		return [...localHours(from, to, timezone)]
+		const starts: IsoHour[] = []
+		for (const [first, end] of localHourRanges(from, to, timezone)) {
+			for (let hour = first; hour < end; hour++) {
+				starts.push(localHourKey(new Date(hour * HOUR_MS), 'UTC'))
+			}
+		}
+		return starts
 	}
 
 	const hourly = unit === 'hour'
 	const last = hourly ? `${to}T23:00` : to
 	const starts: TimeBucketKey[] = []
-	for (
-		let key = hourly ? `${from}T00:00` : floorBucketKey(from, unit);
-		key <= last;
-		key = nextBucketKey(key, unit)
-	) {
+	let key = hourly ? `${from}T00:00` : floorBucketKey(from, unit)
+	while (key <= last) {
 		starts.push(key as TimeBucketKey)
+		const next = nextBucketKey(key, unit)
+		// Year 10000 sorts before year 9999 as a string.
+		if (next <= key) break
+		key = next
 	}
 	return starts
 }
 
 /**
  * Exact count of `unit` buckets overlapping `from..to` without allocating an array.
- * For `'hour'` in a non-UTC timezone, uses O(1) offset-window checks on normal days and
- * only steps hours on actual DST transition days.
+ * Counts local hours by constant-offset spans without constructing hourly keys.
  */
 export function bucketCount(
 	from: string,
@@ -530,42 +598,29 @@ export function bucketCount(
 			return year(to) - year(from) + 1
 	}
 
-	const days = daysBetween(from, to) + 1
-	if (!timezone || timezone === 'UTC') return days * 24
-	const startMs = startOfLocalDay(from, timezone).getTime()
-	const endMs = startOfLocalDay(addDays(to, 1), timezone).getTime()
-	// Check 6-hour offset windows covering [startMs, endMs): if every window has a constant
-	// offset equal to the first window's offset, zero DST transitions occur in the range.
-	const firstWindow = Math.floor(startMs / OFFSET_WINDOW_MS)
-	const lastWindow = Math.floor((endMs - 1) / OFFSET_WINDOW_MS)
-	const baseOffset = cachedWindowOffset(startMs, timezone)
-	let hasTransition = baseOffset === null
-	for (let w = firstWindow + 1; !hasTransition && w <= lastWindow; w++) {
-		hasTransition =
-			cachedWindowOffset(w * OFFSET_WINDOW_MS, timezone) !== baseOffset
-	}
-	if (!hasTransition) return days * 24
+	if (!timezone || timezone === 'UTC') return (daysBetween(from, to) + 1) * 24
 	let count = 0
-	for (const _ of localHours(from, to, timezone)) count++
+	for (const [start, end] of localHourRanges(from, to, timezone))
+		count += end - start
 	return count
 }
 
 /**
- * The local hours of days `from` to `to` in `timezone` that exist there: each instant's hour
- * once, so a spring-forward hour is skipped and a fall-back hour appears once.
+ * Map each constant-offset span to the local hours it touches. Include partially skipped
+ * hours and emit repeated hours just once, even when the clock moves back by several hours.
  */
-function* localHours(
-	from: string,
-	to: string,
-	timezone: string
-): Generator<IsoHour> {
+function* localHourRanges(from: string, to: string, timezone: string) {
 	const startMs = startOfLocalDay(from, timezone).getTime()
 	const endMs = startOfLocalDay(addDays(to, 1), timezone).getTime()
-	let prev: IsoHour | null = null
-	for (let ms = startMs; ms < endMs; ms += 3_600_000) {
-		const key = localHourKey(new Date(ms), timezone)
-		if (key !== prev) yield key
-		prev = key
+	let next = parseDate(from) / HOUR_MS
+	const until = (parseDate(to) + DAY_MS) / HOUR_MS
+	for (const { start, end, offset } of offsetSpans(startMs, endMs, timezone)) {
+		const first = Math.max(next, Math.floor((start + offset) / HOUR_MS))
+		const last = Math.min(until, Math.ceil((end + offset) / HOUR_MS))
+		if (first < last) {
+			yield [first, last] as const
+			next = last
+		}
 	}
 }
 
@@ -579,28 +634,11 @@ export function hasWholeHourOffsets(
 	period: ResolvedPeriod
 ): boolean {
 	if (timezone === 'UTC') return true
-	const isWholeHour = (ms: number) =>
-		offsetAt(new Date(ms), timezone) % 3_600_000 === 0
-	const startMs = period.start.getTime()
-	const endMs = period.end.getTime()
-	if (!isWholeHour(startMs) || !isWholeHour(endMs - 1)) return false
-	const firstWindow = Math.floor(startMs / OFFSET_WINDOW_MS)
-	const lastWindow = Math.floor((endMs - 1) / OFFSET_WINDOW_MS)
-	for (let w = firstWindow; w <= lastWindow; w++) {
-		const winMs = w * OFFSET_WINDOW_MS
-		const off = cachedWindowOffset(winMs, timezone)
-		if (off !== null) {
-			if (off % 3_600_000 !== 0) return false
-		} else {
-			// Transition inside this 6h window: check every hour boundary in the window.
-			for (
-				let t = Math.max(startMs, winMs);
-				t < Math.min(endMs, winMs + OFFSET_WINDOW_MS);
-				t += 3_600_000
-			) {
-				if (!isWholeHour(t)) return false
-			}
-		}
+	const start = period.start.getTime()
+	const end = period.end.getTime()
+	if (utcOffset(start, timezone) % HOUR_MS !== 0) return false
+	for (const { offset } of offsetSpans(start, end, timezone)) {
+		if (offset % HOUR_MS !== 0) return false
 	}
 	return true
 }
@@ -617,28 +655,9 @@ function localHourKey(instant: Date, timezone: string): IsoHour {
  * and spring-forward (returns the first valid instant after the skipped hour).
  */
 export function startOfLocalHour(isoHour: IsoHour, timezone: string): Date {
-	const day = isoHour.slice(0, 10) as IsoDate
+	const day = parseDate(isoHour.slice(0, 10))
 	const hour = Number(isoHour.slice(11, 13))
-	const dayStartMs = startOfLocalDay(day, timezone).getTime()
-	if (timezone === 'UTC') return new Date(dayStartMs + hour * 3_600_000)
-
-	const guessMs = dayStartMs + hour * 3_600_000
-	if (
-		localHourKey(new Date(guessMs), timezone) === isoHour &&
-		localHourKey(new Date(guessMs - 1), timezone) < isoHour
-	) {
-		return new Date(guessMs)
-	}
-
-	// DST transition day: binary search to the exact millisecond in [guess - 3h, guess + 3h].
-	let lo = guessMs - 3 * 3_600_000
-	let hi = guessMs + 3 * 3_600_000
-	while (lo < hi) {
-		const mid = Math.floor((lo + hi) / 2)
-		if (localHourKey(new Date(mid), timezone) >= isoHour) hi = mid
-		else lo = mid + 1
-	}
-	return new Date(lo)
+	return new Date(firstLocalInstant(day + hour * HOUR_MS, timezone))
 }
 
 /** The key of the `unit` bucket `instant` falls in, in `timezone`: its local hour or the start day of its local day, week, month, quarter or year. */
@@ -647,9 +666,10 @@ export function bucketKeyOf(
 	unit: TimeBucketUnit,
 	timezone: string
 ): TimeBucketKey {
-	return unit === 'hour'
-		? localHourKey(instant, timezone)
-		: (floorBucketKey(localDate(instant, timezone), unit) as IsoDate)
+	if (unit === 'hour') return localHourKey(instant, timezone)
+	const day = calendarDay(instant, timezone)
+	day[unit] ??= floorBucketKey(day.day, unit) as IsoDate
+	return day[unit]
 }
 
 function floorBucketKey(value: string, unit: TimeBucketUnit): string {
@@ -828,43 +848,19 @@ export function dstOffsetSegments(
 	const cached = dstSegmentCache.get(cacheKey)
 	if (cached !== undefined) return cached
 
-	const STEP_MS = 6 * 3_600_000
 	const segments: { until: Date | null; offsetSeconds: number }[] = []
-	let curMs = startMs
-	let curOffset = offsetAt(new Date(curMs), timezone)
-	if (curOffset % 1000 !== 0) return null
-
-	while (curMs < endMs) {
-		const nextMs = Math.min(curMs + STEP_MS, endMs)
-		const nextOffset = offsetAt(new Date(nextMs), timezone)
-		if (nextOffset !== curOffset) {
-			if (nextOffset % 1000 !== 0) return null
-			// Binary search [curMs, nextMs] for exact transition millisecond.
-			let lo = curMs
-			let hi = nextMs
-			while (lo < hi) {
-				const mid = Math.floor((lo + hi) / 2)
-				if (offsetAt(new Date(mid), timezone) === curOffset) lo = mid + 1
-				else hi = mid
-			}
-			if (lo < endMs) {
-				segments.push({ until: new Date(lo), offsetSeconds: curOffset / 1000 })
-				if (segments.length >= maxSegments) {
-					if (dstSegmentCache.size >= MAX_INTERVAL_CACHE) {
-						dstSegmentCache.clear()
-					}
-					dstSegmentCache.set(cacheKey, null)
-					return null
-				}
-				curOffset = offsetAt(new Date(lo), timezone)
-				if (curOffset % 1000 !== 0) return null
-				curMs = lo
-				continue
-			}
+	for (const { end, offset } of offsetSpans(startMs, endMs, timezone)) {
+		if (offset % 1000 !== 0) return null
+		segments.push({
+			until: end < endMs ? new Date(end) : null,
+			offsetSeconds: offset / 1000
+		})
+		if (end < endMs && segments.length >= maxSegments) {
+			if (dstSegmentCache.size >= MAX_INTERVAL_CACHE) dstSegmentCache.clear()
+			dstSegmentCache.set(cacheKey, null)
+			return null
 		}
-		curMs = nextMs
 	}
-	segments.push({ until: null, offsetSeconds: curOffset / 1000 })
 
 	if (dstSegmentCache.size >= MAX_INTERVAL_CACHE) dstSegmentCache.clear()
 	dstSegmentCache.set(cacheKey, segments)

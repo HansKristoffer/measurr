@@ -7,6 +7,7 @@ import type { MoneyUnit } from './dataset.js'
 import type { TimeBucketUnit } from './expr.js'
 import { type TimeBucketKey, bucketStarts } from './period.js'
 import type { IsUnion, ResultFields } from './query.js'
+import { ownValue, setEntry } from './records.js'
 
 type DimensionValue = { key: string | number | null; label: string }
 type Measures = Record<string, number | null>
@@ -328,6 +329,57 @@ export function toKpi<R extends AnyResult>(
 	return { kind: 'kpi', value, previous, change } as KpiShape<HasPrevious<R>>
 }
 
+/** Index the rows once so all measures can reuse the same buckets and gaps. */
+function indexTimeSeries(
+	result: Pick<AnyResult, 'period' | 'rows'>,
+	bucket: string,
+	unit: TimeBucketUnit,
+	series?: string
+) {
+	const byLane = new Map<Key, Map<string, Record<string, unknown>>>()
+	for (const row of result.rows) {
+		const lane = series ? dimensionValue(row, series).key : null
+		const start = dimensionValue(row, bucket).key
+		if (start === null) continue
+		let rows = byLane.get(lane)
+		if (!rows) {
+			rows = new Map()
+			byLane.set(lane, rows)
+		}
+		rows.set(String(start), row)
+	}
+	const { period } = result
+	const starts =
+		'all' in period
+			? null
+			: bucketStarts(period.from, period.to, unit, period.timezone)
+
+	return function points<T>(
+		lane: Key,
+		point: (bucket: string, row: Record<string, unknown> | undefined) => T
+	): T[] {
+		const rows = byLane.get(series ? lane : null)
+		const buckets = starts ?? (rows ? [...rows.keys()].sort() : [])
+		return buckets.map((bucket) => point(bucket, rows?.get(bucket)))
+	}
+}
+
+function seriesLanes(
+	result: AnyResult,
+	measure: string,
+	series?: string,
+	seriesKeys?: IncludeKeys
+) {
+	return series
+		? withKeys(
+				result,
+				series,
+				distinct(result.rows.map((row) => dimensionValue(row, series))),
+				seriesKeys
+			)
+		: [{ key: measure, label: measure }]
+}
+
 /**
  * One series per value of `series` (or one series named after the measure, even for a period
  * without rows), with a point for every bucket of the period: buckets without rows get `fill`
@@ -360,71 +412,27 @@ export function toTimeseries<
 	const unit = bucketUnit(result, bucket, options.unit)
 	const fill = options.fill === undefined ? 0 : options.fill
 
-	// Each lane's values by bucket start, in one pass over the rows.
-	const indexRows = (rows: readonly Record<string, unknown>[]) => {
-		const byLane = new Map<Key, Map<string, number | null>>()
-		for (const row of rows) {
-			const lane = series ? dimensionValue(row, series).key : measure
-			const start = dimensionValue(row, bucket).key
-			if (start === null) continue
-			let values = byLane.get(lane)
-			if (!values) {
-				values = new Map()
-				byLane.set(lane, values)
-			}
-			values.set(String(start), measureValue(row, measure))
-		}
-		return byLane
-	}
-	// The period's buckets, shared by every lane; null for all time.
-	const startsOf = (period: LoosePeriod) =>
-		'all' in period
-			? null
-			: bucketStarts(period.from, period.to, unit, period.timezone)
+	const current = indexTimeSeries(result, bucket, unit, series)
+	const before =
+		result.previous && indexTimeSeries(result.previous, bucket, unit, series)
+	const point = (
+		bucket: string,
+		row: Record<string, unknown> | undefined
+	): SeriesPoint => ({
+		bucket,
+		value: row ? measureValue(row, measure) : fill
+	})
 
-	const { previous } = result
-	const current = {
-		byLane: indexRows(result.rows),
-		starts: startsOf(result.period)
-	}
-	const before = previous && {
-		byLane: indexRows(previous.rows),
-		starts: startsOf(previous.period)
-	}
-
-	const buildPoints = (
-		starts: readonly string[] | null,
-		values: Map<string, number | null> | undefined
-	): SeriesPoint[] => {
-		const buckets = starts ?? (values ? [...values.keys()].sort() : [])
-		const points = new Array<SeriesPoint>(buckets.length)
-		for (let i = 0; i < buckets.length; i++) {
-			const start = buckets[i] as string
-			points[i] = {
-				bucket: start,
-				value: values?.has(start) ? (values.get(start) ?? null) : fill
-			}
-		}
-		return points
-	}
-
-	const lanes = series
-		? withKeys(
-				result,
-				series,
-				distinct(result.rows.map((row) => dimensionValue(row, series))),
-				options.seriesKeys
-			)
-		: [{ key: measure, label: measure }]
+	const lanes = seriesLanes(result, measure, series, options.seriesKeys)
 	return {
 		kind: 'timeseries',
 		unit,
 		series: lanes.map(({ key, label }) => ({
 			key,
 			label,
-			points: buildPoints(current.starts, current.byLane.get(key)),
+			points: current(key, point),
 			...(before && {
-				previous: buildPoints(before.starts, before.byLane.get(key))
+				previous: before(key, point)
 			})
 		})),
 		truncated: result.truncated
@@ -664,7 +672,8 @@ export function minorUnitsOf(
 	currency: string,
 	overrides?: Readonly<Record<string, number>>
 ): number {
-	const override = overrides?.[currency] ?? overrides?.[currency.toUpperCase()]
+	const override =
+		ownValue(overrides, currency) ?? ownValue(overrides, currency.toUpperCase())
 	if (override !== undefined) {
 		if (!Number.isInteger(override) || override < 0) {
 			throw new Error(
@@ -974,11 +983,10 @@ export const isLeaderboard = (
 export const isPivot = (output: MetricOutput): output is PivotOutput =>
 	output.kind === 'pivot'
 
-/** Wire keys by key (`String(key)`, so `'null'` names the empty group). */
-type Renames = Readonly<Record<string, string>>
-
-const rename = (renames: Renames | undefined, key: string | number | null) =>
-	renames?.[String(key)] ?? String(key)
+const rename = (
+	renames: Readonly<Partial<Record<string, string>>> | undefined,
+	key: Key
+) => ownValue(renames, String(key)) ?? String(key)
 
 const truncation = (result: AnyResult) =>
 	result.truncated ? { truncated: true as const } : {}
@@ -1047,6 +1055,12 @@ export type TimeseriesMeasure<M extends string = string> =
 			axis?: 'left' | 'right' | undefined
 			chartType?: 'line' | 'bar' | undefined
 	  }
+
+/** Interpret a local day or hour key as UTC for chart points. */
+function bucketTime(bucket: string): number {
+	// A date-only ISO string is UTC. A local hour needs the explicit suffix.
+	return Date.parse(bucket.length === 10 ? bucket : `${bucket}Z`)
+}
 
 /**
  * One series per measure, in order, each with its own axis and chart type: a bar of sprays
@@ -1118,98 +1132,85 @@ export function presentTimeseries(
 		scale?: MoneyUnit | undefined
 	}
 ): TimeSeriesOutput {
-	// The previous period is drawn by its own call, as `shape` is in a metric.
-	const { previous: _, ...current } = result
-	// Each bucket date or hour parsed once across all series.
-	const bucketMs = new Map<string, number>()
-	const tsOf = (bucket: string) => {
-		let ms = bucketMs.get(bucket)
-		if (ms === undefined) {
-			// `YYYY-MM-DD` or `YYYY-MM-DDTHH:MM`, as UTC.
-			ms = Date.UTC(
-				Number(bucket.slice(0, 4)),
-				Number(bucket.slice(5, 7)) - 1,
-				Number(bucket.slice(8, 10)),
-				Number(bucket.slice(11, 13)),
-				Number(bucket.slice(14, 16))
-			)
-			bucketMs.set(bucket, ms)
-		}
-		return new Date(ms)
-	}
-
+	const { bucket } = options
+	const unit = bucketUnit(result, bucket, undefined)
 	if (options.measures) {
-		const drawn = options.measures.map((entry) => {
+		if (options.measures.length === 0) {
+			return {
+				kind: 'timeseries',
+				granularity: unit,
+				series: [],
+				...truncation(result)
+			}
+		}
+		const points = indexTimeSeries(result, bucket, unit)
+		const timeline = points(null, (bucket, row) => ({
+			bucket,
+			ms: bucketTime(bucket),
+			row
+		}))
+		const series: TimeSeriesSeries[] = []
+		let money: MoneyMeta | undefined
+		for (const entry of options.measures) {
 			const spec = typeof entry === 'string' ? { measure: entry } : entry
 			const { divisor, meta } = moneyScaling(
 				result,
 				spec.measure,
 				options.scale
 			)
-			const [lane] = toTimeseries(
-				current as AnyResult,
-				{
-					bucket: options.bucket,
-					measure: spec.measure
-				} as never
-			).series
-			return {
-				meta,
-				unit: bucketUnit(result, options.bucket, undefined),
-				series: {
-					key: spec.key ?? spec.measure,
-					label: spec.label ?? fieldLabel(result, spec.measure),
-					points: (lane?.points ?? []).map((point) => ({
-						ts: tsOf(point.bucket),
-						bucket: point.bucket,
-						value: (point.value ?? 0) / divisor
-					})),
-					...(spec.chartType && { chartType: spec.chartType }),
-					...(spec.axis && { axis: spec.axis })
-				}
+			// Only attach currency metadata when every measure shares it.
+			if (series.length === 0) {
+				money = meta
+			} else if (
+				money?.currency !== meta?.currency ||
+				money?.minorUnits !== meta?.minorUnits ||
+				money?.unit !== meta?.unit
+			) {
+				money = undefined
 			}
-		})
-		// One currency for the chart only when every measure is money in the same one.
-		const [first] = drawn
-		const shared =
-			first?.meta &&
-			drawn.every(
-				({ meta }) => JSON.stringify(meta) === JSON.stringify(first.meta)
-			)
-				? first.meta
-				: undefined
+			series.push({
+				key: spec.key ?? spec.measure,
+				label: spec.label ?? fieldLabel(result, spec.measure),
+				points: timeline.map(({ bucket, ms, row }) => ({
+					ts: new Date(ms),
+					bucket,
+					value: row ? (measureValue(row, spec.measure) ?? 0) / divisor : 0
+				})),
+				...(spec.chartType && { chartType: spec.chartType }),
+				...(spec.axis && { axis: spec.axis })
+			})
+		}
 		return {
 			kind: 'timeseries',
-			granularity: first?.unit ?? bucketUnit(result, options.bucket, undefined),
-			series: drawn.map((entry) => entry.series),
-			...(shared && { money: shared }),
+			granularity: unit,
+			series,
+			...(money && { money }),
 			...truncation(result)
 		}
 	}
 
 	const measure = options.measure ?? soleMeasure(result)
 	const { divisor, meta } = moneyScaling(result, measure, options.scale)
-	const shape = toTimeseries(
-		current as AnyResult,
-		{
-			bucket: options.bucket,
-			measure,
-			series: options.series,
-			seriesKeys: options.seriesKeys
-		} as never
-	)
-	const keys = options.keys as Renames | undefined
-	const labels = options.labels as Renames | undefined
-	let seriesList = shape.series.map((series) => {
-		const key = rename(keys, series.key)
+	const points = indexTimeSeries(result, bucket, unit, options.series)
+	const lanes = seriesLanes(result, measure, options.series, options.seriesKeys)
+	const times = lanes.length > 1 ? new Map<string, number>() : undefined
+	let seriesList = lanes.map((series) => {
+		const key = rename(options.keys, series.key)
 		return {
 			key,
-			label: labels?.[key] ?? series.label,
-			points: series.points.map((point) => ({
-				ts: tsOf(point.bucket),
-				bucket: point.bucket,
-				value: (point.value ?? 0) / divisor
-			})),
+			label: ownValue<string>(options.labels, key) ?? series.label,
+			points: points(series.key, (bucket, row) => {
+				let ms = times?.get(bucket)
+				if (ms === undefined) {
+					ms = bucketTime(bucket)
+					times?.set(bucket, ms)
+				}
+				return {
+					ts: new Date(ms),
+					bucket,
+					value: row ? (measureValue(row, measure) ?? 0) / divisor : 0
+				}
+			}),
 			...(options.chartType && { chartType: options.chartType })
 		}
 	})
@@ -1229,7 +1230,7 @@ export function presentTimeseries(
 				.map((entry, index) => ({
 					entry,
 					index,
-					pinned: pinnedKeys.has(shape.series[index]?.key ?? null),
+					pinned: pinnedKeys.has(lanes[index]?.key ?? null),
 					total: entry.points.reduce((sum, point) => sum + point.value, 0)
 				}))
 				.sort(
@@ -1267,7 +1268,7 @@ export function presentTimeseries(
 
 	return {
 		kind: 'timeseries',
-		granularity: shape.unit,
+		granularity: unit,
 		series: seriesList,
 		...(meta && { money: meta }),
 		...truncation(result)
@@ -1317,8 +1318,6 @@ export function presentDistribution<
 			scale?: MoneyUnit | undefined
 		}
 ): DistributionOutput {
-	const keys = options.keys as Renames | undefined
-	const labels = options.labels as Renames | undefined
 	const measure = options.measure ?? soleMeasure(result)
 	const by = options.by ?? soleDimension(result, measure)
 	const { divisor, meta } = moneyScaling(result, measure, options.scale)
@@ -1327,20 +1326,24 @@ export function presentDistribution<
 		by: by as By,
 		measure: measure as MeasureOf<R>
 	}).segments.map((segment) => {
-		const key = rename(keys, segment.key)
+		const key = rename(options.keys, segment.key)
 		return {
 			key,
-			label: labels?.[key] ?? segment.label,
+			label: ownValue<string>(options.labels, key) ?? segment.label,
 			value: (segment.value ?? 0) / divisor
 		}
 	})
 	const { order } = options
-	if (order) {
-		const rank = (key: string) => {
-			const index = (order as readonly string[]).indexOf(key)
-			return index < 0 ? order.length : index
-		}
-		segments.sort((a, b) => rank(a.key) - rank(b.key))
+	if (order?.length && segments.length > 1) {
+		const ranks = new Map<string, number>()
+		// The first mention wins. Equal ranks retain query order.
+		order.forEach((key, index) => {
+			if (!ranks.has(key)) ranks.set(key, index)
+		})
+		segments.sort(
+			(a, b) =>
+				(ranks.get(a.key) ?? order.length) - (ranks.get(b.key) ?? order.length)
+		)
 	}
 	if (options.maxSegments !== undefined) {
 		if (!Number.isInteger(options.maxSegments) || options.maxSegments < 1) {
@@ -1596,7 +1599,7 @@ function measureValues(row: Record<string, unknown>): Measures {
 	for (const key in row) {
 		const raw = row[key]
 		if (typeof raw !== 'object' || raw === null) {
-			values[key] = typeof raw === 'number' ? raw : null
+			setEntry(values, key, typeof raw === 'number' ? raw : null)
 		}
 	}
 	return values
@@ -1634,7 +1637,6 @@ export function presentTable<
 		scale?: MoneyUnit | undefined
 	} = {}
 ): TableOutput<TableRowOf<R, ColumnKeyOf<R, Cols>>, ColumnKeyOf<R, Cols>> {
-	const labels = options.labels as Renames | undefined
 	const [first] = result.rows
 	const fields = result.fields
 	const columnDivisors = new Map<string, number>()
@@ -1677,7 +1679,7 @@ export function presentTable<
 		: all
 	const columns = picked.map((column) => ({
 		...column,
-		label: labels?.[column.key] ?? column.label
+		label: ownValue<string>(options.labels, column.key) ?? column.label
 	}))
 
 	return {
@@ -1692,10 +1694,14 @@ export function presentTable<
 				const value = row[key]
 				if (typeof value !== 'object' || value === null) {
 					const divisor = columnDivisors.get(key) ?? 1
-					record[key] = typeof value === 'number' ? value / divisor : null
+					setEntry(
+						record,
+						key,
+						typeof value === 'number' ? value / divisor : null
+					)
 				} else {
 					const { key: groupKey, label } = value as DimensionValue
-					record[key] = type === 'string' ? label : groupKey
+					setEntry(record, key, type === 'string' ? label : groupKey)
 				}
 			}
 			return record
