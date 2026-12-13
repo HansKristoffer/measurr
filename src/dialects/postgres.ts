@@ -61,7 +61,8 @@ export type PostgresDialectOptions = {
 	/**
 	 * Inline internally-resolved period and partition time bounds as SQL string literals so
 	 * Postgres always uses exact column histograms and plan-time partition pruning even on
-	 * generic prepared plans. Defaults to `true`.
+	 * generic prepared plans. Bounded time buckets can then use the runtime's timezone offsets
+	 * directly. Set to `false` to keep parameterized bounds and named zones in SQL. Defaults to `true`.
 	 */
 	inlineTimeBounds?: boolean
 }
@@ -87,31 +88,37 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 		timezone: string,
 		bounds?: { readonly start: Date; readonly end: Date }
 	) => {
-		if (timestamps === 'utc') {
-			if (timezone === 'UTC') return `(${expr})`
-			if (inlineTimeBounds && bounds) {
-				const segments = dstOffsetSegments(bounds.start, bounds.end, timezone)
-				if (segments) {
-					if (segments.length === 1) {
-						const off = segments[0]?.offsetSeconds ?? 0
-						return off === 0
-							? `(${expr})`
-							: `((${expr}) + ${formatInterval(off)})`
+		if (timezone === 'UTC' && timestamps === 'utc') return `(${expr})`
+
+		// With exact bounds, resolve the zone once per constant-offset segment.
+		// AT TIME ZONE with an interval avoids a named-zone lookup on every row
+		// and converts timestamptz directly to a session-independent local timestamp.
+		if (inlineTimeBounds && bounds) {
+			const segments = dstOffsetSegments(bounds.start, bounds.end, timezone)
+			if (segments) {
+				const whens: string[] = []
+				for (const { until, offsetSeconds } of segments) {
+					const interval = formatInterval(offsetSeconds)
+					if (until) {
+						whens.push(`WHEN (${expr}) < ${fmtBoundTs(until)} THEN ${interval}`)
+						continue
 					}
-					const whens = segments
-						.slice(0, -1)
-						.map(
-							(s) =>
-								`WHEN (${expr}) < ${fmtBoundTs(s.until as Date)} THEN ${formatInterval(s.offsetSeconds)}`
-						)
-						.join(' ')
-					const lastOff = segments[segments.length - 1]?.offsetSeconds ?? 0
-					return `((${expr}) + (CASE ${whens} ELSE ${formatInterval(lastOff)} END))`
+					const offset = whens.length
+						? `(CASE ${whens.join(' ')} ELSE ${interval} END)`
+						: interval
+					if (timestamps === 'timestamptz') {
+						return `((${expr}) AT TIME ZONE ${offset})`
+					}
+					return whens.length === 0 && offsetSeconds === 0
+						? `(${expr})`
+						: `((${expr}) + ${offset})`
 				}
 			}
-			return `((${expr}) AT TIME ZONE 'UTC' AT TIME ZONE ${stringLiteral(timezone)})`
 		}
-		return `((${expr}) AT TIME ZONE ${stringLiteral(timezone)})`
+
+		return timestamps === 'utc'
+			? `((${expr}) AT TIME ZONE 'UTC' AT TIME ZONE ${stringLiteral(timezone)})`
+			: `((${expr}) AT TIME ZONE ${stringLiteral(timezone)})`
 	}
 
 	const coarseBucketTree = (

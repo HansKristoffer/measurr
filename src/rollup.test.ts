@@ -88,6 +88,25 @@ function routing(
 }
 
 describe('a query goes to the coarsest rollup that can answer it', () => {
+	test('a dimension inherited from Object.prototype does not count as a rollup mapping', async () => {
+		const dataset = {
+			...ledger,
+			dimensions: {
+				...ledger.dimensions,
+				constructor: ledger.dimensions.status
+			}
+		}
+		const { result, rollup } = await routing({ dataset }).run({
+			measures: ['count'],
+			groupBy: ['constructor']
+		})
+		expect(rollup).toBeUndefined()
+		expect(result.rows).toEqual([
+			{ constructor: { key: 'paid', label: 'Paid' }, count: 2 },
+			{ constructor: { key: 'refunded', label: 'Refunded' }, count: 1 }
+		])
+	})
+
 	test('a whole month: the monthly rollup', async () => {
 		const { result, rollup } = await routing().run({
 			measures: ['count', 'revenue', 'avgAmount', 'paidShare']

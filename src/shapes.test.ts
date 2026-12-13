@@ -537,6 +537,50 @@ describe('presentation', () => {
 		})
 	})
 
+	test('wire keys and labels ignore inherited names and the first order entry wins', () => {
+		const tags = ['constructor', 'toString', 'raw', '__proto__']
+		const result = resultOf(
+			{
+				dataset: 'orders',
+				measures: ['orders'],
+				groupBy: ['tag', 'day'],
+				period: week
+			},
+			{
+				rows: tags.map((key) => ({
+					tag: { key, label: `Tag ${key}` },
+					day: day('2026-10-01'),
+					orders: 1
+				}))
+			}
+		)
+		const names = { keys: { raw: 'named' }, labels: { named: 'Named' } }
+		const dist = presentDistribution(result, {
+			by: 'tag',
+			measure: 'orders',
+			...names,
+			order: ['named', 'constructor', 'named']
+		})
+		expect(dist.segments.map(({ key, label }) => [key, label])).toEqual([
+			['named', 'Named'],
+			['constructor', 'Tag constructor'],
+			['toString', 'Tag toString'],
+			['__proto__', 'Tag __proto__']
+		])
+		const time = presentTimeseries(result, {
+			bucket: 'day',
+			series: 'tag',
+			measure: 'orders',
+			...names
+		})
+		expect(time.series.map(({ key, label }) => [key, label])).toEqual([
+			['constructor', 'Tag constructor'],
+			['toString', 'Tag toString'],
+			['named', 'Named'],
+			['__proto__', 'Tag __proto__']
+		])
+	})
+
 	test('segments add up to their own total, in the given order', () => {
 		// Many-to-many: 7 orders, but tags count 6 + 4 + 2.
 		const result = resultOf(
@@ -905,6 +949,52 @@ describe('presenters a dashboard needs', () => {
 		).toBe('orders')
 		// @ts-expect-error a measure the result does not have
 		presentTimeseries(result, { bucket: 'day', measures: ['refunds'] })
+	})
+
+	test('all-time measures share sorted buckets but scale independently', () => {
+		const euro = { currency: 'EUR', minorUnits: 2, unit: 'minor' } as const
+		const fields: ResultFields = {
+			groupBy: [dimensionFields.day],
+			measures: [
+				{ key: 'net', label: 'Net', valueType: 'money', money: euro },
+				{ key: 'gross', label: 'Gross', valueType: 'money', money: euro },
+				measureFields.orders
+			]
+		}
+		const result = {
+			period: { all: true, timezone: 'UTC' } as const,
+			fields,
+			rows: [
+				{ day: day('2026-10-03'), net: null, gross: 450, orders: 1 },
+				{ day: { key: null, label: 'Unknown' }, net: 5, gross: 6, orders: 2 },
+				{ day: day('2026-10-01'), net: 300, gross: 375, orders: 3 }
+			],
+			truncated: false
+		}
+		const totals = presentTimeseries(result, {
+			bucket: 'day',
+			measures: ['net', 'gross']
+		})
+		expect(totals.money).toEqual({ ...euro, unit: 'major' })
+		expect(totals.series[0]?.points[0]?.ts).not.toBe(
+			totals.series[1]?.points[0]?.ts
+		)
+		const mixed = presentTimeseries(result, {
+			bucket: 'day',
+			measures: ['net', 'orders', 'gross']
+		})
+		expect(mixed.money).toBeUndefined()
+		expect(mixed.series[0]?.points.map((point) => point.bucket)).toEqual([
+			'2026-10-01',
+			'2026-10-03'
+		])
+		expect(
+			mixed.series.map(({ points }) => points.map((point) => point.value))
+		).toEqual([
+			[3, 0],
+			[3, 1],
+			[3.75, 4.5]
+		])
 	})
 
 	test('presentPivot reads totals from grouping sets, writes tooltips and lists every row', () => {

@@ -521,6 +521,20 @@ const REGRESSIONS: {
 	ctx?: Ctx
 }[] = [
 	{
+		expected:
+			'subtotal masks follow select order even when the last dimension comes first',
+		query: {
+			dataset: 'orders',
+			measures: ['orders', 'revenue'],
+			groupBy: ['status', 'region'],
+			groupingSets: [['region'], ['status'], []],
+			filters: [
+				{ dimension: 'region', op: 'in', values: ['North', 'South'] },
+				{ dimension: 'region', op: 'notIn', values: ['South'] }
+			]
+		}
+	},
+	{
 		expected: 'rows tied on the sorted measure order an empty group last',
 		// BigQuery sorts NULL first ascending unless ORDER BY says NULLS LAST.
 		query: {

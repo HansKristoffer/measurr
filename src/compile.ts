@@ -33,6 +33,13 @@ export const GROUPING_MASK_ALIAS = '__gid'
 /** Column alias tagging `UNION ALL` branches in single-scan `comparisonUnion` statements. */
 export const COMPARISON_PART_ALIAS = '__part'
 
+/** The planner assigns GROUPING bits in select order, regardless of which set comes first. */
+export function groupingIndexes(
+	sets: readonly (readonly number[])[]
+): Set<number> {
+	return new Set(sets.flat().sort((a, b) => a - b))
+}
+
 /**
  * A planned query, still free of SQL. The planner builds it; a dialect renders it. Joins are
  * not listed: the renderer adds exactly the joins the statement's columns need.
@@ -319,6 +326,11 @@ export function renderStatement(
 	return new RenderContext(renderer, statement.now).render(statement)
 }
 
+type RenderOrderTerm = (
+	term: SelectStatement['orderBy'][number],
+	qualifier?: string
+) => string
+
 class RenderContext {
 	private readonly quotedAliases = new Map<TableRef, string>()
 	private readonly usedAliases = new Set<string>()
@@ -351,17 +363,9 @@ class RenderContext {
 		// Explicit NULLS everywhere, at Postgres' defaults (last ascending, first descending):
 		// ClickHouse and BigQuery default otherwise, and rows sorted in JavaScript (merged scans,
 		// the row source) follow Postgres.
-		const orderTerm = (
-			{
-				index,
-				direction,
-				nulls = direction === 'asc' ? 'last' : 'first'
-			}: {
-				index: number
-				direction: 'asc' | 'desc'
-				nulls?: 'first' | 'last' | undefined
-			},
-			qualifier?: string
+		const orderTerm: RenderOrderTerm = (
+			{ index, direction, nulls = direction === 'asc' ? 'last' : 'first' },
+			qualifier
 		) => {
 			const col = r.quote(itemAt(index, 'ORDER BY').alias)
 			return `${qualifier ? `${qualifier}.${col}` : col} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
@@ -376,11 +380,10 @@ class RenderContext {
 		const hasGroupingSets = Boolean(
 			statement.groupingSets && statement.groupingSets.length > 0
 		)
-		const groupedIndexSet = new Set<number>(
-			hasGroupingSets
-				? (statement.groupingSets?.flat() ?? [])
-				: statement.groupBy
-		)
+		const groupedIndexSet =
+			hasGroupingSets && statement.groupingSets
+				? groupingIndexes(statement.groupingSets)
+				: new Set(statement.groupBy)
 		for (const index of groupedIndexSet) {
 			itemAt(index, hasGroupingSets ? 'GROUPING SETS' : 'GROUP BY')
 		}
@@ -640,6 +643,75 @@ class RenderContext {
 	}
 
 	/**
+	 * Build the outer expressions for both two-stage plans. Register each inner
+	 * aggregate once, so a sum and an average can share the same partial sum.
+	 */
+	private outerMeasureRenderer(
+		innerCols: string[],
+		innerAlias: string,
+		distinctKey?: string
+	): (node: ExprNode) => string {
+		const r = this.renderer
+		const columns = new Map<string, string>()
+		const addInner = (sql: string) => {
+			const existing = columns.get(sql)
+			if (existing) return existing
+			const alias = r.quote(`__a${columns.size}`)
+			innerCols.push(`${sql} AS ${alias}`)
+			const column = `${innerAlias}.${alias}`
+			columns.set(sql, column)
+			return column
+		}
+
+		const outer = (node: ExprNode): string => {
+			switch (node.kind) {
+				case 'param':
+					return this.expr(node)
+				case 'coalesce':
+					return `coalesce(${node.items.map(outer).join(', ')})`
+				case 'arithmetic': {
+					const left = outer(node.left)
+					const right = outer(node.right)
+					return node.op === '/'
+						? r.divide(left, right)
+						: `(${left} ${node.op} ${right})`
+				}
+				case 'aggregate': {
+					const { fn } = node
+					const where = node.where ? this.expr(node.where) : null
+					if (fn === 'countDistinct' || fn === 'approxCountDistinct') {
+						if (!distinctKey)
+							throw new CompileError(
+								'Missing distinct key in two-stage aggregate'
+							)
+						const match = where ? ` AND ${addInner(`bool_or(${where})`)}` : ''
+						return `count(*) FILTER (WHERE ${innerAlias}.${distinctKey} IS NOT NULL${match})`
+					}
+					if (fn === 'count') {
+						const count = addInner(r.aggregate(fn, null, where))
+						return `coalesce(sum(${count}), 0)`
+					}
+					const arg = node.arg ? this.expr(node.arg) : null
+					if (fn === 'avg') {
+						const sum = addInner(r.aggregate('sum', arg, where))
+						const count = addInner(
+							`count(${arg})${where ? ` FILTER (WHERE ${where})` : ''}`
+						)
+						return r.divide(`sum(${sum})`, `sum(${count})`)
+					}
+					const col = addInner(r.aggregate(fn, arg, where))
+					return `${fn}(${col})`
+				}
+				default:
+					throw new CompileError(
+						`Unexpected ${node.kind} inside two-stage aggregate rewrite`
+					)
+			}
+		}
+		return outer
+	}
+
+	/**
 	 * Rewrites a Postgres statement whose distinct counts share one key expression into a
 	 * 2-stage HashAggregate: inner groups by `[groupCols..., distinctKey]`, outer counts
 	 * non-null distinct keys and re-aggregates sibling sums/counts/mins/maxes/avgs.
@@ -651,14 +723,7 @@ class RenderContext {
 		distinctArg: ExprNode,
 		renderSelectNode: (node: ExprNode, index: number) => string,
 		deferredBuckets: Map<number, TimeBucketUnit>,
-		orderTerm: (
-			term: {
-				index: number
-				direction: 'asc' | 'desc'
-				nulls?: 'first' | 'last' | undefined
-			},
-			qualifier?: string
-		) => string
+		orderTerm: RenderOrderTerm
 	): string[] {
 		const r = this.renderer
 		const { select, where } = statement
@@ -682,78 +747,7 @@ class RenderContext {
 		innerCols.push(`${this.expr(distinctArg)} AS ${dk}`)
 		innerGroupPositions.push(innerCols.length)
 
-		const innerAggAliases = new Map<string, string>()
-		let aggIdx = 0
-		const addInnerAgg = (key: string, sql: string): string => {
-			const existing = innerAggAliases.get(key)
-			if (existing) return existing
-			const alias = r.quote(`__a${aggIdx++}`)
-			innerCols.push(`${sql} AS ${alias}`)
-			innerAggAliases.set(key, alias)
-			return alias
-		}
-
-		const rewriteOuter = (node: ExprNode): string => {
-			switch (node.kind) {
-				case 'param':
-					return this.expr(node)
-				case 'coalesce':
-					return `coalesce(${node.items.map(rewriteOuter).join(', ')})`
-				case 'arithmetic': {
-					const left = rewriteOuter(node.left)
-					const right = rewriteOuter(node.right)
-					return node.op === '/'
-						? r.divide(left, right)
-						: `(${left} ${node.op} ${right})`
-				}
-				case 'aggregate': {
-					const whereSql = node.where ? this.expr(node.where) : null
-					if (
-						node.fn === 'countDistinct' ||
-						node.fn === 'approxCountDistinct'
-					) {
-						if (!whereSql) {
-							return `count(*) FILTER (WHERE ${cd}.${dk} IS NOT NULL)`
-						}
-						const flag = addInnerAgg(
-							`bool_or:${whereSql}`,
-							`bool_or(${whereSql})`
-						)
-						return `count(*) FILTER (WHERE ${cd}.${dk} IS NOT NULL AND ${cd}.${flag})`
-					}
-					if (node.fn === 'count') {
-						const col = addInnerAgg(
-							`count:${whereSql ?? ''}`,
-							r.aggregate('count', null, whereSql)
-						)
-						return `coalesce(sum(${cd}.${col}), 0)`
-					}
-					const argSql = node.arg ? this.expr(node.arg) : null
-					if (node.fn === 'avg') {
-						const sumCol = addInnerAgg(
-							`sum:${argSql}:${whereSql ?? ''}`,
-							r.aggregate('sum', argSql, whereSql)
-						)
-						const cntCol = addInnerAgg(
-							`cntArg:${argSql}:${whereSql ?? ''}`,
-							`count(${argSql})${whereSql ? ` FILTER (WHERE ${whereSql})` : ''}`
-						)
-						return r.divide(`sum(${cd}.${sumCol})`, `sum(${cd}.${cntCol})`)
-					}
-					// sum, min, max
-					const col = addInnerAgg(
-						`${node.fn}:${argSql}:${whereSql ?? ''}`,
-						r.aggregate(node.fn, argSql, whereSql)
-					)
-					return `${node.fn}(${cd}.${col})`
-				}
-				default:
-					throw new CompileError(
-						`Unexpected ${node.kind} inside hashCountDistinct rewrite`
-					)
-			}
-		}
-
+		const rewriteOuter = this.outerMeasureRenderer(innerCols, cd, dk)
 		const outerCols: string[] = []
 		for (let i = 0; i < select.length; i++) {
 			const item = select[i] as SelectItem
@@ -874,79 +868,18 @@ class RenderContext {
 		const djFkAlias = new Map<DeferredJoin, string>()
 		let fkIdx = 0
 		for (const dj of deferredJoins) {
-			const fkKey = canonicalJson(dj.fkCol)
+			const fkKey = this.expr(dj.fkCol)
 			let alias = fkAliases.get(fkKey)
 			if (!alias) {
 				alias = r.quote(`__fk${fkIdx++}`)
 				fkAliases.set(fkKey, alias)
-				innerCols.push(`${this.expr(dj.fkCol)} AS ${alias}`)
+				innerCols.push(`${fkKey} AS ${alias}`)
 				innerGroupPositions.push(innerCols.length)
 			}
 			djFkAlias.set(dj, alias)
 		}
 
-		// Register inner aggregates with deduplication (e.g. `sum` shared with `avg`).
-		const innerAggAliases = new Map<string, string>()
-		let aggIdx = 0
-		const addInnerAgg = (key: string, sql: string): string => {
-			const existing = innerAggAliases.get(key)
-			if (existing) return existing
-			const alias = r.quote(`__a${aggIdx++}`)
-			innerCols.push(`${sql} AS ${alias}`)
-			innerAggAliases.set(key, alias)
-			return alias
-		}
-
-		const rewriteOuter = (node: ExprNode): string => {
-			switch (node.kind) {
-				case 'param':
-					return this.expr(node)
-				case 'coalesce':
-					return `coalesce(${node.items.map(rewriteOuter).join(', ')})`
-				case 'arithmetic': {
-					const left = rewriteOuter(node.left)
-					const right = rewriteOuter(node.right)
-					return node.op === '/'
-						? r.divide(left, right)
-						: `(${left} ${node.op} ${right})`
-				}
-				case 'aggregate': {
-					const whereSql = node.where ? this.expr(node.where) : null
-					if (node.fn === 'count') {
-						const col = addInnerAgg(
-							`count:${whereSql ?? ''}`,
-							r.aggregate('count', null, whereSql)
-						)
-						return `coalesce(sum(${innerAlias}.${col}), 0)`
-					}
-					const argSql = node.arg ? this.expr(node.arg) : null
-					if (node.fn === 'avg') {
-						const sumCol = addInnerAgg(
-							`sum:${argSql}:${whereSql ?? ''}`,
-							r.aggregate('sum', argSql, whereSql)
-						)
-						const cntCol = addInnerAgg(
-							`cntArg:${argSql}:${whereSql ?? ''}`,
-							`count(${argSql})${whereSql ? ` FILTER (WHERE ${whereSql})` : ''}`
-						)
-						return r.divide(
-							`sum(${innerAlias}.${sumCol})`,
-							`sum(${innerAlias}.${cntCol})`
-						)
-					}
-					const col = addInnerAgg(
-						`${node.fn}:${argSql}:${whereSql ?? ''}`,
-						r.aggregate(node.fn, argSql, whereSql)
-					)
-					return `${node.fn}(${innerAlias}.${col})`
-				}
-				default:
-					throw new CompileError(
-						`Unexpected ${node.kind} inside two-stage aggregate rewrite`
-					)
-			}
-		}
-
+		const rewriteOuter = this.outerMeasureRenderer(innerCols, innerAlias)
 		const outerMeasureExprs = new Map<number, string>()
 		for (let i = 0; i < select.length; i++) {
 			if (groupedIndexSet.has(i)) continue
@@ -1001,14 +934,7 @@ class RenderContext {
 		groupedIndexSet: ReadonlySet<number>,
 		renderSelectNode: (node: ExprNode, index: number) => string,
 		deferredBuckets: Map<number, TimeBucketUnit>,
-		orderTerm: (
-			term: {
-				index: number
-				direction: 'asc' | 'desc'
-				nulls?: 'first' | 'last' | undefined
-			},
-			qualifier?: string
-		) => string
+		orderTerm: RenderOrderTerm
 	): string[] {
 		const r = this.renderer
 		const { select } = statement
@@ -1111,14 +1037,7 @@ class RenderContext {
 		groupedIndexSet: ReadonlySet<number>,
 		renderSelectNode: (node: ExprNode, index: number) => string,
 		deferredBuckets: Map<number, TimeBucketUnit>,
-		orderTerm: (
-			term: {
-				index: number
-				direction: 'asc' | 'desc'
-				nulls?: 'first' | 'last' | undefined
-			},
-			qualifier?: string
-		) => string
+		orderTerm: RenderOrderTerm
 	): string[] {
 		const r = this.renderer
 		const { select } = statement
@@ -1203,14 +1122,7 @@ class RenderContext {
 		groupedIndexSet: ReadonlySet<number>,
 		renderSelectNode: (node: ExprNode, index: number) => string,
 		deferredBuckets: Map<number, TimeBucketUnit>,
-		orderTerm: (
-			term: {
-				index: number
-				direction: 'asc' | 'desc'
-				nulls?: 'first' | 'last' | undefined
-			},
-			qualifier?: string
-		) => string
+		orderTerm: RenderOrderTerm
 	): string[] {
 		const r = this.renderer
 		const { select, where } = statement

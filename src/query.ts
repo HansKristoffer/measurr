@@ -59,7 +59,7 @@ type RangeFilter<Name extends string, T> =
 	| { dimension: Name; op: 'between'; from?: T | undefined; to: T }
 	| { dimension: Name; op: 'gt' | 'gte' | 'lt' | 'lte'; value: T }
 
-type TimeFilterValue<Dim> = Dim extends { keyType?: infer K }
+export type TimeFilterValue<Dim> = Dim extends { keyType?: infer K }
 	? NonNullable<K> extends TimeBucketKey
 		? NonNullable<K>
 		: IsoDate
@@ -114,7 +114,7 @@ export type FilterableKey<Dm> = {
 }[keyof Dm & string]
 
 /** What a conditional filter leaves behind (`status && { ... }`); `query` drops these. */
-type Skipped = false | null | undefined | 0 | ''
+export type SkippedFilter = false | null | undefined | 0 | ''
 
 export type DatasetFilter<Dm> = {
 	[Name in keyof Dm & string]: Dm[Name] extends { filterable: false }
@@ -138,7 +138,7 @@ export type DatasetQuery<DS> =
 					| readonly (readonly NonManyToManyGroupableKey<Dm>[])[]
 					| undefined
 				/** Every filter must match. Falsy entries are skipped, for `condition && { ... }`. */
-				filters?: readonly (DatasetFilter<Dm> | Skipped)[] | undefined
+				filters?: readonly (DatasetFilter<Dm> | SkippedFilter)[] | undefined
 				/** Null or omitted: the default period. */
 				period?:
 					| ([T] extends [never] ? { readonly all: true } : PeriodInput)
@@ -602,9 +602,16 @@ const isoDate = z
 	.refine((date) => addDays(date, 0) === date, 'Not a calendar date')
 	.describe('A date, YYYY-MM-DD.') as unknown as z.ZodType<IsoDate>
 
+export const ISO_HOUR_RE =
+	/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):00$/
+
 const isoHour = z
 	.string()
-	.regex(/^\d{4}-(0[1-9]|1[0-2])-(0[1-9]|[12]\d|3[01])T([01]\d|2[0-3]):00$/)
+	.regex(ISO_HOUR_RE)
+	.refine(
+		(value) => addDays(value.slice(0, 10), 0) === value.slice(0, 10),
+		'Not a calendar date'
+	)
 	.describe(
 		'An hour bucket, YYYY-MM-DDTHH:00.'
 	) as unknown as z.ZodType<IsoHour>

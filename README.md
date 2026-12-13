@@ -335,10 +335,11 @@ createAnalytics({
 ```
 
 A stored value that is not a result of its dataset counts as a miss, and a cache that throws or
-rejects is a miss or a skipped write, never a failed query. The key also hashes the dataset's
-definition (its compiled SQL, labels and values), so a deploy that changes a measure misses the
-cache. Resolver code is not part of it: prefix keys with a build id (as above) if a changed
-resolver's old numbers must not outlive a deploy. A dataset that uses `minutesAgo` is as stale as
+rejects is a miss or a skipped write, never a failed query. The key also covers the source name,
+dialect, compiled SQL and parameters, derived measure definitions, labels and currency settings.
+Changing a filter constant or a formula therefore invalidates old results even when the SQL text
+stays the same. Resolver code is outside the hash. Prefix keys with a build id (as above) to
+invalidate results when resolver code changes. A dataset that uses `minutesAgo` is as stale as
 the time to live.
 
 With a cache, identical queries that run at the same time (two metrics of one dashboard, two
@@ -1408,6 +1409,12 @@ identifiers, `FILTER (WHERE ...)`, `count(DISTINCT ...)`, `percentile_cont`, cor
 `timestamp without time zone` columns that hold UTC (Prisma's `DateTime`); the default
 `'timestamptz'` is for `timestamp with time zone`.
 
+By default, `inlineTimeBounds: true` puts resolved period bounds in the SQL so Postgres can
+prune partitions when it plans the query. For bounded time buckets, measurr can also use
+offsets from the app's `Intl` timezone data, accounting for clock changes within the period.
+If the database and app have different timezone data and you want Postgres to apply its
+own rules to buckets, set `inlineTimeBounds: false`. This also parameterizes the bounds.
+
 ## Rows from an API
 
 `measurr/rows` is a source for data that is not in a database: a CRM, a billing system, any
@@ -1684,6 +1691,12 @@ docker run -d -p 9050:9050 ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test 
 ANALYTICS_TEST_DATABASE_URL=postgres://... ANALYTICS_TEST_CLICKHOUSE_URL=http://user:password@localhost:8123 ANALYTICS_TEST_BIGQUERY_URL=http://localhost:9050 bun test
 bun run build && bun run verify:package
 ```
+
+Run `bun scripts/benchmark.ts` to time seven in-memory queries on 64,000 seeded orders.
+For a comparison, pass the path to another checkout with its dependencies installed, as in
+`bun scripts/benchmark.ts ../measurr-main`. The script alternates run order, checks results
+for equality, and prints the median and p90 of ten samples after warmup. Each sample averages
+five queries. Database execution and chart rendering are outside these timings.
 
 On a machine with Google Cloud credentials, the BigQuery client sends them to the emulator and
 fails; point `CLOUDSDK_CONFIG` at an empty directory for the test run.

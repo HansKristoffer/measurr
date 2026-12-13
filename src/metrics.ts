@@ -51,6 +51,7 @@ import {
 	buildPeriodSchema,
 	periodOutput
 } from './query.js'
+import { setEntry } from './records.js'
 import { type Shared, createRunSignal, share, streamSettled } from './share.js'
 import type {
 	MetricOutput,
@@ -590,17 +591,14 @@ type RequestedEntries<Req> = Req extends {
 	? Items
 	: readonly unknown[]
 
-type RequestKeyOf<Item> = Item extends {
-	readonly requestKey: infer RK extends string
-}
-	? string extends RK
-		? Item extends { readonly key: infer K extends string }
-			? K
-			: string
-		: RK
-	: Item extends { readonly key: infer K extends string }
-		? K
-		: string
+/** A request is returned under `requestKey ?? key`, including a name supplied at runtime. */
+type RequestKeyOf<Item> = Item extends { readonly key: infer K extends string }
+	? 'requestKey' extends keyof Item
+		?
+				| Extract<Item['requestKey'], string>
+				| (undefined extends Item['requestKey'] ? K : never)
+		: K
+	: string
 
 type MetricForItem<M extends readonly AnyMetric[], Item> = Item extends {
 	readonly key: infer K extends M[number]['key']
@@ -1506,9 +1504,12 @@ export function createMetricRegistry<
 		const results: Record<string, MetricResult> = {}
 		const errors: MetricsCollection<M>['errors'] = {}
 		for await (const chunk of run(request, ctx, runOptions)) {
-			if (chunk.error !== undefined)
-				errors[chunk.requestKey] = { code: chunk.code, message: chunk.error }
-			else results[chunk.requestKey] = chunk.result
+			if (chunk.error !== undefined) {
+				setEntry(errors, chunk.requestKey, {
+					code: chunk.code,
+					message: chunk.error
+				})
+			} else setEntry(results, chunk.requestKey, chunk.result)
 		}
 		return { results: results as MetricResults<M>, errors }
 	}

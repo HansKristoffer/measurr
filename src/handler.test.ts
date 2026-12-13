@@ -36,6 +36,20 @@ function analyticsWith(slowMs = 0, signals: AbortSignal[] = []) {
 const ctx: Ctx = { tenantId: 'A' }
 
 describe('queryBatch', () => {
+	test('request names survive JSON even when they match prototype properties', async () => {
+		const { results } = await queryBatch(
+			analyticsWith(),
+			{
+				['__proto__']: { dataset: 'orders', measures: ['orders'] }
+			},
+			ctx
+		)
+		expect(Object.getPrototypeOf(results)).toBe(Object.prototype)
+		expect(Object.keys(results)).toEqual(['__proto__'])
+		expect(JSON.stringify(results)).toContain('"__proto__":')
+		expect(Object.values(results)[0]?.totals.orders).toBeGreaterThan(0)
+	})
+
 	test('runs named queries and keeps failures under their names', async () => {
 		const { results, errors } = await queryBatch(
 			analyticsWith(),

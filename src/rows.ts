@@ -16,7 +16,8 @@ import {
 	type JoinClause,
 	type SelectStatement,
 	collectJoins,
-	decodeNumber
+	decodeNumber,
+	groupingIndexes
 } from './compile.js'
 import { postgresDialect } from './dialects/postgres.js'
 import {
@@ -34,6 +35,7 @@ import {
 } from './expr.js'
 import { bucketKeyOf, isoWeekday, localDate, localHour } from './period.js'
 import { type Tenant, allTenants } from './plan.js'
+import { setEntry } from './records.js'
 import { type Shared, share } from './share.js'
 import { didYouMeanSuffix } from './suggest.js'
 
@@ -2575,13 +2577,37 @@ async function evaluate(
 			filters
 		})
 
-	const rootFilters = statement.where
-		.flatMap((node) => conjuncts(node))
-		.flatMap((node) => plainFilter(node, statement.from, context.nowMs) ?? [])
-	const root = await rowsOf(statement.from, rootFilters)
-
 	const slots = new Map<TableRef, number>([[statement.from, 0]])
-	let scopes = root.map((row): Scope => [row])
+	const rootFilters: RowFilter[] = []
+	const rootTests: Eval[] = []
+	const deferred: ExprNode[] = []
+	// Loaders may return a superset. Check root-only conjuncts before collecting
+	// keys for other tables. An OR that depends on a join must stay intact.
+	for (const node of statement.where.flatMap((item) => conjuncts(item))) {
+		const filter = plainFilter(node, statement.from, context.nowMs)
+		if (filter) rootFilters.push(filter)
+		if (
+			someNode(
+				node,
+				(part) =>
+					part.kind === 'exists' ||
+					(part.kind === 'column' && part.table !== statement.from)
+			)
+		) {
+			deferred.push(node)
+		} else {
+			rootTests.push(compileExpr(node, slots, context))
+		}
+	}
+	const root = await rowsOf(statement.from, rootFilters)
+	let scopes: Scope[] = []
+	nextRow: for (const row of root) {
+		const scope = [row]
+		for (const test of rootTests) {
+			if (!isTrue(test(scope))) continue nextRow
+		}
+		scopes.push(scope)
+	}
 
 	const joins = collectJoins(
 		nodes,
@@ -2589,13 +2615,13 @@ async function evaluate(
 		statement.virtualJoins,
 		statement.where
 	)
-	if (joins.length > 0) {
+	if (scopes.length > 0 && joins.length > 0) {
 		scopes = await applyJoinsInWaves(scopes, slots, joins, rowsOf, context)
 	}
 
 	const topExists: Extract<ExprNode, { kind: 'exists' }>[] = []
 	for (const node of nodes) collectExistsNodes(node, topExists)
-	if (topExists.length > 0) {
+	if (scopes.length > 0 && topExists.length > 0) {
 		await Promise.all(
 			topExists.map((exists) =>
 				prepareExists(exists, scopes, slots, rowsOf, context)
@@ -2603,12 +2629,14 @@ async function evaluate(
 		)
 	}
 
-	const compiledWhere = statement.where.map((node) =>
+	const compiledWhere = deferred.map((node) =>
 		compileExpr(node, slots, context)
 	)
-	const matching = scopes.filter((scope) =>
-		compiledWhere.every((cond) => isTrue(cond(scope)))
-	)
+	const matching = compiledWhere.length
+		? scopes.filter((scope) =>
+				compiledWhere.every((cond) => isTrue(cond(scope)))
+			)
+		: scopes
 
 	const compiledSelect = statement.select.map((item) => ({
 		alias: item.alias,
@@ -2630,14 +2658,17 @@ async function evaluate(
 		rows = matching.map((scope) => {
 			const row: Row = {}
 			for (const item of compiledSelect) {
-				row[item.alias] = item.row(scope)
+				setEntry(row, item.alias, item.row(scope))
 			}
 			return row
 		})
 	} else {
 		// A plain GROUP BY is one grouping set, without the mask that tells sets apart.
 		const sets = groupingSets ?? [statement.groupBy]
-		const grouped = [...new Set(sets.flat())]
+		const groupedSet = groupingSets
+			? groupingIndexes(groupingSets)
+			: new Set(statement.groupBy)
+		const grouped = [...groupedSet]
 		for (const index of grouped) {
 			if (!compiledSelect[index]) {
 				throw new Error(
@@ -2645,7 +2676,6 @@ async function evaluate(
 				)
 			}
 		}
-		const groupedSet = new Set(grouped)
 		rows = []
 		for (const set of sets) {
 			const inSet = new Set(set)
@@ -2665,8 +2695,11 @@ async function evaluate(
 				if (groupingSets && grouped.length > 0) row[GROUPING_MASK_ALIAS] = gid
 				for (let s = 0; s < compiledSelect.length; s++) {
 					const item = compiledSelect[s] as (typeof compiledSelect)[number]
-					row[item.alias] =
+					setEntry(
+						row,
+						item.alias,
 						groupedSet.has(s) && !inSet.has(s) ? null : item.group(group)
+					)
 				}
 				return row
 			})
@@ -3171,24 +3204,30 @@ function compileAggregate(
 	const { fn, percentile } = node
 	const arg = node.arg ? compileExpr(node.arg, slots, context) : null
 	const where = node.where ? compileExpr(node.where, slots, context) : null
-	const counted = (group: readonly Scope[]) =>
-		where ? group.filter((scope) => isTrue(where(scope))) : group
-	if (fn === 'count' || !arg) return (group) => counted(group).length
+	if (fn === 'count' || !arg) {
+		if (!where) return (group) => group.length
+		return (group) => {
+			let count = 0
+			for (const scope of group) {
+				if (isTrue(where(scope))) count++
+			}
+			return count
+		}
+	}
 
-	const valuesOf = (group: readonly Scope[]) =>
-		counted(group)
-			.map(arg)
-			.filter((value) => value !== null)
-	const numbersOf = (group: readonly Scope[]) =>
-		valuesOf(group)
-			.map(decodeNumber)
-			.filter((num) => num !== null)
+	// Aggregates ignore NULL, so a failed FILTER can skip the argument entirely.
+	// Only percentiles need to materialize the group's values.
+	const read: Eval = where
+		? (scope) => (isTrue(where(scope)) ? arg(scope) : null)
+		: arg
 
 	if (fn === 'countDistinct' || fn === 'approxCountDistinct') {
 		return (group) => {
 			const seen = new Set<unknown>()
 			let seenDates: Set<number> | null = null
-			for (const value of valuesOf(group)) {
+			for (const scope of group) {
+				const value = read(scope)
+				if (value === null) continue
 				if (value instanceof Date) {
 					seenDates ??= new Set()
 					seenDates.add(value.getTime())
@@ -3207,11 +3246,16 @@ function compileAggregate(
 
 	if (fn === 'sum' || fn === 'avg') {
 		return (group) => {
-			const numbers = numbersOf(group)
-			// An empty group is null, as in SQL.
-			if (numbers.length === 0) return null
-			const sum = numbers.reduce((total, num) => total + num, 0)
-			return fn === 'sum' ? sum : sum / numbers.length
+			let sum = 0
+			let count = 0
+			for (const scope of group) {
+				const num = decodeNumber(read(scope))
+				if (num === null) continue
+				sum += num
+				count++
+			}
+			if (count === 0) return null
+			return fn === 'sum' ? sum : sum / count
 		}
 	}
 
@@ -3225,7 +3269,9 @@ function compileAggregate(
 			let bestNum: number | null = null
 			let bestStr: string | null = null
 			let isString = textual
-			for (const raw of valuesOf(group)) {
+			for (const scope of group) {
+				const raw = read(scope)
+				if (raw === null) continue
 				if (isString) {
 					const str = String(raw)
 					if (
@@ -3260,8 +3306,13 @@ function compileAggregate(
 	fn satisfies 'median' | 'percentile' | 'approxPercentile'
 	const p = fn === 'median' ? 0.5 : (percentile ?? 0.5)
 	return (group) => {
-		const numbers = numbersOf(group).sort((a, b) => a - b)
+		const numbers: number[] = []
+		for (const scope of group) {
+			const num = decodeNumber(read(scope))
+			if (num !== null) numbers.push(num)
+		}
 		if (numbers.length === 0) return null
+		numbers.sort((a, b) => a - b)
 		const pos = (numbers.length - 1) * p
 		const low = numbers[Math.floor(pos)] ?? 0
 		const high = numbers[Math.ceil(pos)] ?? 0
