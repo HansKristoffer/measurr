@@ -1552,5 +1552,206 @@ describe('SQL engine compiler optimizations', () => {
 		expect(sql).toContain('GROUP BY GROUPING SETS')
 		// date_part('isodow', ...) is deferred onto "_gs_in"."g_weekday" rather than raw inner scan
 		expect(sql).toContain('date_part(\'isodow\', ("_gs_in"."g_weekday"))')
+		// Bounded time-bucket _gs_in carries LIMIT 20001 so Postgres unlocks parallel scans.
+		expect(sql).toContain('LIMIT 20001\n) AS "_gs_in"')
+	})
+
+	test('compiles 2-stage hash count(DISTINCT) for GROUPING SETS and defers functionally-determined to-one joins', async () => {
+		const ev = table<{
+			id: string
+			tenantId: string
+			unitId: string
+			sprays: number
+			day: Date
+		}>('events')
+		const unitTbl = ev.leftJoin(
+			table<{
+				id: string
+				siteId: string
+				placement: 'OFFICE' | 'TOILET'
+			}>('units'),
+			(u) => eq(u.col('id'), ev.col('unitId'))
+		)
+		const siteTbl = unitTbl.leftJoin(
+			table<{ id: string; kind: 'HOTEL' | 'RETAIL' }>('sites'),
+			(s) => eq(s.col('id'), unitTbl.col('siteId'))
+		)
+		const usageDs = defineDataset({
+			key: 'usage',
+			label: 'Usage',
+			description: 'Daily usage by unit',
+			from: ev,
+			tenantColumn: ev.col('tenantId'),
+			time: {
+				day: {
+					column: ev.col('day'),
+					label: 'Day',
+					grain: 'day',
+					timezone: 'UTC'
+				}
+			},
+			measures: {
+				sprays: measure.sum(ev.col('sprays'), { label: 'Sprays' }),
+				units: measure.countDistinct(ev.col('unitId'), { label: 'Units' })
+			},
+			dimensions: {
+				unit: dimension.relation({
+					label: 'Unit',
+					key: unitTbl.col('id'),
+					name: unitTbl.col('id')
+				}),
+				site: dimension.relation({
+					label: 'Site',
+					key: siteTbl.col('id'),
+					name: siteTbl.col('id')
+				}),
+				placement: dimension.enum(unitTbl.col('placement'), {
+					label: 'Placement',
+					labels: { OFFICE: 'Office', TOILET: 'Toilet' }
+				}),
+				siteKind: dimension.enum(siteTbl.col('kind'), {
+					label: 'Site kind',
+					labels: { HOTEL: 'Hotel', RETAIL: 'Retail' }
+				})
+			}
+		})
+		const pg = analyticsFor(postgresDialect({ timestamps: 'utc' }), [usageDs])
+		// Batching adjacent periods of an uncapped explicit groupingSets query + a KPI over the
+		// same distinct key (`events.unitId`) merges into 1 statement that groups the inner scan by
+		// `unitId` alone and joins `units` + `sites` once on `_cd.__dk`.
+		const stmts = await pg.explainBatch(
+			[
+				{
+					dataset: 'usage',
+					measures: ['sprays', 'units'],
+					groupBy: ['placement', 'siteKind'],
+					groupingSets: [
+						['placement', 'siteKind'],
+						['placement'],
+						['siteKind'],
+						[]
+					],
+					period: { from: '2026-10-01', to: '2026-10-07' }
+				},
+				{
+					dataset: 'usage',
+					measures: ['sprays', 'units'],
+					groupBy: ['placement', 'siteKind'],
+					groupingSets: [
+						['placement', 'siteKind'],
+						['placement'],
+						['siteKind'],
+						[]
+					],
+					period: { from: '2026-09-24', to: '2026-09-30' }
+				},
+				{
+					dataset: 'usage',
+					measures: ['units'],
+					period: { from: '2026-10-01', to: '2026-10-07' }
+				}
+			],
+			ctx
+		)
+		expect(stmts).toHaveLength(1)
+		const sql = stmts[0]?.text ?? ''
+		expect(sql).toContain('AS "_cd"')
+		expect(sql).toContain('GROUP BY 1\n) AS "_cd"')
+		expect(sql).toContain(
+			'count(DISTINCT "_cd"."__dk") FILTER (WHERE "_cd"."__a'
+		)
+		expect(sql).toContain('bool_or(')
+		expect(sql).toContain('GROUP BY GROUPING SETS')
+	})
+
+	test('hoists common ungrouped aggregate filters into WHERE, strips redundant FILTER predicates via canonical equivalence, and never hoists on grouped queries', async () => {
+		const booking = table<{
+			id: string
+			tenantId: string
+			type: 'USAGE' | 'DELIVERY'
+			quantity: number
+			createdAt: Date
+		}>('bookings')
+		const bookingsDs = defineDataset({
+			key: 'bookings',
+			label: 'Bookings',
+			description: 'Inventory bookings',
+			from: booking,
+			tenantColumn: booking.col('tenantId'),
+			time: {
+				created: { column: booking.col('createdAt'), label: 'Created' }
+			},
+			measures: {
+				usage: measure.sum(booking.col('quantity'), {
+					label: 'Usage',
+					where: eq(booking.col('type'), 'USAGE')
+				}),
+				total: measure.sum(booking.col('quantity'), { label: 'Total' })
+			},
+			dimensions: (d) => ({
+				type: d.enum(booking.col('type'), {
+					label: 'Type',
+					labels: { USAGE: 'Usage', DELIVERY: 'Delivery' }
+				}),
+				day: d.timeBucket('created', 'day')
+			})
+		})
+		const pg = analyticsFor(postgresDialect({ timestamps: 'utc' }), [
+			bookingsDs
+		])
+
+		// 1. Ungrouped comparison with filtered measure hoists `type = 'USAGE'` into WHERE and strips it from FILTER.
+		const [ungrouped] = await pg.explain(
+			{
+				dataset: 'bookings',
+				measures: ['usage'],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				compareToPrevious: true
+			},
+			ctx
+		)
+		expect(ungrouped?.text).toContain('WHERE')
+		expect(ungrouped?.text).toContain('AND ("bookings"."type" = $')
+		expect(ungrouped?.text).not.toContain('FILTER (WHERE (("bookings"."type"')
+
+		// 2. Ungrouped query mixing filtered + unfiltered measure must NOT hoist `type = 'USAGE'`.
+		const [mixed] = await pg.explain(
+			{
+				dataset: 'bookings',
+				measures: ['usage', 'total'],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			ctx
+		)
+		expect(mixed?.text).not.toContain('AND ("bookings"."type" = $')
+		expect(mixed?.text).toContain('FILTER (WHERE ("bookings"."type" = $')
+
+		// 3. Grouped query without explicit filter must NOT hoist `type = 'USAGE'` (would drop 0-usage groups).
+		const [groupedNoFilter] = await pg.explain(
+			{
+				dataset: 'bookings',
+				measures: ['usage'],
+				groupBy: ['day'],
+				totals: false,
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			ctx
+		)
+		expect(groupedNoFilter?.text).not.toContain('AND ("bookings"."type" = $')
+
+		// 4. Grouped query WITH explicit `type = 'USAGE'` filter strips redundant `type = $n` from FILTER (`in([v]) === eq(v)`).
+		const [groupedFiltered] = await pg.explain(
+			{
+				dataset: 'bookings',
+				measures: ['usage'],
+				groupBy: ['day'],
+				totals: false,
+				filters: [{ dimension: 'type', op: 'in', values: ['USAGE'] }],
+				period: { from: '2026-10-01', to: '2026-10-07' }
+			},
+			ctx
+		)
+		expect(groupedFiltered?.text).toContain('AND ("bookings"."type" = $')
+		expect(groupedFiltered?.text).not.toContain('FILTER (WHERE')
 	})
 })

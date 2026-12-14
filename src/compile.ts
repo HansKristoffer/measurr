@@ -7,6 +7,7 @@ import {
 	type TimeBucketUnit,
 	type TimePartName,
 	canonicalJson,
+	hasExists,
 	rootOf,
 	walk
 } from './expr.js'
@@ -159,6 +160,11 @@ export type DialectCapabilities = {
 	 * statement returning top-N rows for both periods (and optional grand totals) in a single scan.
 	 */
 	readonly comparisonUnion?: boolean | undefined
+	/**
+	 * True when the dialect optimizes single-key `count(DISTINCT ...)` via 2-stage HashAggregate
+	 * (enabling cross-grouping and cross-period `GROUPING SETS` coalescing over shared distinct keys).
+	 */
+	readonly hashCountDistinct?: boolean | undefined
 	/**
 	 * True when open-dimension lookups without an explicit `lookup` table can run as a correlated
 	 * `EXISTS` semi-join from the dimension table instead of scanning and grouping the fact table.
@@ -341,6 +347,7 @@ class RenderContext {
 		string,
 		{ readonly start: Date; readonly end: Date }
 	>()
+	private guaranteedWhere: ReadonlySet<string> = new Set()
 
 	constructor(
 		private readonly renderer: SqlRenderer,
@@ -349,8 +356,28 @@ class RenderContext {
 
 	render(statement: SelectStatement): CompiledStatement {
 		const r = this.renderer
-		const { select, where } = statement
+		const { select } = statement
+		const hasGroupingSets = Boolean(
+			statement.groupingSets && statement.groupingSets.length > 0
+		)
+		const isUngrouped =
+			!hasGroupingSets &&
+			statement.groupBy.length === 0 &&
+			!statement.comparisonUnion
+		// On ungrouped statements where every aggregate requires the same non-EXISTS conjunct(s),
+		// hoist those conjuncts into WHERE so indexes (including partial indexes) can be used and
+		// per-row FILTER checks are eliminated.
+		const hoistedWhere = isUngrouped
+			? collectCommonAggregateFilters(select)
+			: []
+		const where =
+			hoistedWhere.length > 0
+				? appendUniqueWhere(statement.where, hoistedWhere)
+				: statement.where
+		const effectiveStatement =
+			where === statement.where ? statement : { ...statement, where }
 		this.collectColumnTimeBounds(where)
+		this.guaranteedWhere = collectGuaranteedConjuncts(where)
 		const itemAt = (index: number, clause: string): SelectItem => {
 			const item = select[index]
 			if (!item) {
@@ -372,18 +399,15 @@ class RenderContext {
 		}
 		const joins = collectJoins(
 			[...select.map((item) => item.node), ...where],
-			statement.from,
-			statement.virtualJoins,
+			effectiveStatement.from,
+			effectiveStatement.virtualJoins,
 			where
 		)
 
-		const hasGroupingSets = Boolean(
-			statement.groupingSets && statement.groupingSets.length > 0
-		)
 		const groupedIndexSet =
-			hasGroupingSets && statement.groupingSets
-				? groupingIndexes(statement.groupingSets)
-				: new Set(statement.groupBy)
+			hasGroupingSets && effectiveStatement.groupingSets
+				? groupingIndexes(effectiveStatement.groupingSets)
+				: new Set(effectiveStatement.groupBy)
 		for (const index of groupedIndexSet) {
 			itemAt(index, hasGroupingSets ? 'GROUPING SETS' : 'GROUP BY')
 		}
@@ -413,7 +437,7 @@ class RenderContext {
 		}
 
 		const distinctArg =
-			r.hashCountDistinct && !hasGroupingSets && !statement.comparisonUnion
+			r.hashCountDistinct && !statement.comparisonUnion
 				? findSingleDistinctArg(statement, groupedIndexSet)
 				: null
 
@@ -468,7 +492,7 @@ class RenderContext {
 			)
 		} else if (distinctArg) {
 			lines = this.renderHashCountDistinct(
-				statement,
+				effectiveStatement,
 				joins,
 				groupedIndexSet,
 				distinctArg,
@@ -649,7 +673,8 @@ class RenderContext {
 	private outerMeasureRenderer(
 		innerCols: string[],
 		innerAlias: string,
-		distinctKey?: string
+		distinctKey?: string,
+		distinctAcrossGroups = false
 	): (node: ExprNode) => string {
 		const r = this.renderer
 		const columns = new Map<string, string>()
@@ -678,12 +703,22 @@ class RenderContext {
 				}
 				case 'aggregate': {
 					const { fn } = node
-					const where = node.where ? this.expr(node.where) : null
+					const effectiveWhere = stripRedundantFilter(
+						node.where,
+						this.guaranteedWhere
+					)
+					const where = effectiveWhere ? this.expr(effectiveWhere) : null
 					if (fn === 'countDistinct' || fn === 'approxCountDistinct') {
 						if (!distinctKey)
 							throw new CompileError(
 								'Missing distinct key in two-stage aggregate'
 							)
+						if (distinctAcrossGroups) {
+							const match = where ? addInner(`bool_or(${where})`) : null
+							return match
+								? `count(DISTINCT ${innerAlias}.${distinctKey}) FILTER (WHERE ${match})`
+								: `count(DISTINCT ${innerAlias}.${distinctKey})`
+						}
 						const match = where ? ` AND ${addInner(`bool_or(${where})`)}` : ''
 						return `count(*) FILTER (WHERE ${innerAlias}.${distinctKey} IS NOT NULL${match})`
 					}
@@ -713,8 +748,11 @@ class RenderContext {
 
 	/**
 	 * Rewrites a Postgres statement whose distinct counts share one key expression into a
-	 * 2-stage HashAggregate: inner groups by `[groupCols..., distinctKey]`, outer counts
-	 * non-null distinct keys and re-aggregates sibling sums/counts/mins/maxes/avgs.
+	 * 2-stage HashAggregate: inner groups by `[innerGroupCols..., distinctKey]`, outer counts
+	 * distinct keys (supporting both `GROUP BY` and `GROUPING SETS`) and re-aggregates sibling
+	 * sums/counts/mins/maxes/avgs. When proven to-one joins are functionally determined by the
+	 * distinct key, their grouped columns move to the outer query so the inner aggregate keeps
+	 * accurate cardinality estimates and unlocks parallel scans.
 	 */
 	private renderHashCountDistinct(
 		statement: SelectStatement,
@@ -727,47 +765,61 @@ class RenderContext {
 	): string[] {
 		const r = this.renderer
 		const { select, where } = statement
+		const hasGroupingSets = Boolean(
+			statement.groupingSets && statement.groupingSets.length > 0
+		)
 		const cd = r.quote('_cd')
 		const dk = r.quote('__dk')
 
+		const fdPlan =
+			r.deferLeafLeftJoins &&
+			statement.deferrableJoins &&
+			statement.deferrableJoins.length > 0
+				? findDistinctDependentJoins(
+						statement,
+						joins,
+						groupedIndexSet,
+						distinctArg
+					)
+				: null
+
+		const innerJoins = fdPlan ? fdPlan.innerJoins : joins
+		const outerOnlyGroups = fdPlan?.outerOnlyGroups ?? new Set<number>()
+
+		// Register inner table aliases first before building outer joins.
+		const innerFrom = this.tableSource(statement.from, innerJoins)
+
 		const innerCols: string[] = []
 		const innerGroupPositions: number[] = []
-		const outerGroupExprs: string[] = []
+		const outerGroupExprs = new Map<number, string>()
 
 		for (let i = 0; i < select.length; i++) {
-			if (!groupedIndexSet.has(i)) continue
+			if (!groupedIndexSet.has(i) || outerOnlyGroups.has(i)) continue
 			const item = select[i] as SelectItem
 			const alias = r.quote(item.alias)
 			innerCols.push(`${renderSelectNode(item.node, i)} AS ${alias}`)
 			innerGroupPositions.push(innerCols.length)
-			outerGroupExprs.push(`${cd}.${alias}`)
+			outerGroupExprs.set(i, `${cd}.${alias}`)
 		}
 
 		// Add the distinct key column to inner SELECT and GROUP BY.
 		innerCols.push(`${this.expr(distinctArg)} AS ${dk}`)
 		innerGroupPositions.push(innerCols.length)
 
-		const rewriteOuter = this.outerMeasureRenderer(innerCols, cd, dk)
-		const outerCols: string[] = []
+		const rewriteOuter = this.outerMeasureRenderer(
+			innerCols,
+			cd,
+			dk,
+			hasGroupingSets
+		)
+		const outerMeasureExprs = new Map<number, string>()
 		for (let i = 0; i < select.length; i++) {
+			if (groupedIndexSet.has(i)) continue
 			const item = select[i] as SelectItem
-			const col = r.quote(item.alias)
-			if (groupedIndexSet.has(i)) {
-				const unit = deferredBuckets.get(i)
-				outerCols.push(
-					unit && r.formatTimeBucket
-						? `${r.formatTimeBucket(unit, `${cd}.${col}`)} AS ${col}`
-						: `${cd}.${col} AS ${col}`
-				)
-			} else {
-				outerCols.push(`${rewriteOuter(item.node)} AS ${col}`)
-			}
+			outerMeasureExprs.set(i, rewriteOuter(item.node))
 		}
 
-		const innerLines = [
-			`SELECT ${innerCols.join(', ')}`,
-			`FROM ${this.tableSource(statement.from, joins)}`
-		]
+		const innerLines = [`SELECT ${innerCols.join(', ')}`, `FROM ${innerFrom}`]
 		if (where.length > 0) {
 			innerLines.push(
 				`WHERE ${where.map((node) => this.expr(node)).join(' AND ')}`
@@ -775,20 +827,144 @@ class RenderContext {
 		}
 		innerLines.push(`GROUP BY ${innerGroupPositions.join(', ')}`)
 
+		// Build outer join clauses for tables functionally determined by `__dk`.
+		const outerJoinClauses: string[] = []
+		if (fdPlan) {
+			for (const oj of fdPlan.outerJoins) {
+				const keyword = oj.join.type === 'left' ? 'LEFT JOIN' : 'INNER JOIN'
+				const tableAlias = this.quotedAlias(oj.join.table)
+				const finalSuffix =
+					oj.join.table.final && r.supportsFinal ? ' FINAL' : ''
+				const rightSql = oj.fromDistinctKey
+					? `${cd}.${dk}`
+					: this.expr(oj.fkCol)
+				outerJoinClauses.push(
+					`${keyword} ${this.tableName(oj.join.table)} AS ${tableAlias}${finalSuffix} ON (${tableAlias}.${r.quote(oj.targetKeyCol)} = ${rightSql})`
+				)
+			}
+		}
+
+		for (let i = 0; i < select.length; i++) {
+			if (!groupedIndexSet.has(i) || outerGroupExprs.has(i)) continue
+			const item = select[i] as SelectItem
+			outerGroupExprs.set(i, renderSelectNode(item.node, i))
+		}
+
+		const outerJoinTail =
+			outerJoinClauses.length > 0 ? ` ${outerJoinClauses.join(' ')}` : ''
+
+		if (hasGroupingSets && statement.groupingSets) {
+			const gid = r.quote(GROUPING_MASK_ALIAS)
+			const perSet = statement.perGroupingSetLimit
+			const formatInline = !perSet && deferredBuckets.size > 0
+			const format = r.formatTimeBucket
+
+			const indexes = [...groupedIndexSet]
+			const groupedRaw = indexes.map(
+				(index) => outerGroupExprs.get(index) as string
+			)
+			const mask =
+				r.groupingMask?.(groupedRaw) ?? `GROUPING(${groupedRaw.join(', ')})`
+			const outerCols: string[] = [`${mask} AS ${gid}`]
+
+			for (let i = 0; i < select.length; i++) {
+				const item = select[i] as SelectItem
+				const col = r.quote(item.alias)
+				if (groupedIndexSet.has(i)) {
+					const rawExpr = outerGroupExprs.get(i) as string
+					const unit = deferredBuckets.get(i)
+					outerCols.push(
+						formatInline && unit && format
+							? `${format(unit, rawExpr)} AS ${col}`
+							: `${rawExpr} AS ${col}`
+					)
+				} else {
+					outerCols.push(`${outerMeasureExprs.get(i)} AS ${col}`)
+				}
+			}
+
+			const sets = statement.groupingSets.map(
+				(set) =>
+					`(${set.map((index) => outerGroupExprs.get(index)).join(', ')})`
+			)
+			let lines = [
+				`SELECT ${outerCols.join(', ')}`,
+				'FROM (',
+				...innerLines,
+				`) AS ${cd}${outerJoinTail}`,
+				`GROUP BY GROUPING SETS (${sets.join(', ')})`
+			]
+
+			if (perSet) {
+				const cap = Math.trunc(perSet.limit)
+				const order = perSet.orderBy.map((t) => orderTerm(t))
+				const [gs, lim, rn] = ['_gs', '_lim', '__rn'].map((name) =>
+					r.quote(name)
+				)
+				const outer = [`${lim}.${gid}`]
+				for (let i = 0; i < select.length; i++) {
+					const item = select[i] as SelectItem
+					const col = r.quote(item.alias)
+					const unit = deferredBuckets.get(i)
+					outer.push(
+						unit && format
+							? `${format(unit, `${lim}.${col}`)} AS ${col}`
+							: `${lim}.${col}`
+					)
+				}
+				const partOrder =
+					order.length > 0
+						? ` ORDER BY ${order.map((o) => `${gs}.${o}`).join(', ')}`
+						: ''
+				lines = [
+					`SELECT ${outer.join(', ')}`,
+					'FROM (',
+					`SELECT ${gs}.*, row_number() OVER (PARTITION BY ${gs}.${gid}${partOrder}) AS ${rn}`,
+					'FROM (',
+					...lines,
+					`) AS ${gs}`,
+					`) AS ${lim}`,
+					`WHERE ${lim}.${rn} <= ${cap}`
+				]
+			}
+			return lines
+		}
+
+		const outerCols: string[] = []
+		const outerGroupList: string[] = []
+		for (let i = 0; i < select.length; i++) {
+			const item = select[i] as SelectItem
+			const col = r.quote(item.alias)
+			if (groupedIndexSet.has(i)) {
+				const rawExpr = outerGroupExprs.get(i) as string
+				outerGroupList.push(rawExpr)
+				const unit = deferredBuckets.get(i)
+				outerCols.push(
+					unit && r.formatTimeBucket
+						? `${r.formatTimeBucket(unit, rawExpr)} AS ${col}`
+						: `${rawExpr} AS ${col}`
+				)
+			} else {
+				outerCols.push(`${outerMeasureExprs.get(i)} AS ${col}`)
+			}
+		}
+
 		const lines = [
 			`SELECT ${outerCols.join(', ')}`,
 			'FROM (',
 			...innerLines,
-			`) AS ${cd}`
+			`) AS ${cd}${outerJoinTail}`
 		]
-		if (outerGroupExprs.length > 0) {
-			lines.push(`GROUP BY ${outerGroupExprs.join(', ')}`)
+		if (outerGroupList.length > 0) {
+			lines.push(`GROUP BY ${outerGroupList.join(', ')}`)
 		}
 		if (statement.orderBy.length > 0) {
 			lines.push(
 				`ORDER BY ${statement.orderBy
 					.map((t) =>
-						deferredBuckets.has(t.index) ? orderTerm(t, cd) : orderTerm(t)
+						deferredBuckets.has(t.index) && !outerOnlyGroups.has(t.index)
+							? orderTerm(t, cd)
+							: orderTerm(t)
 					)
 					.join(', ')}`
 			)
@@ -985,10 +1161,14 @@ class RenderContext {
 			stage.deferredJoinClauses.length > 0
 				? ` ${stage.deferredJoinClauses.join(' ')}`
 				: ''
+		const innerLines =
+			statement.parallelGroupingSets && deferredBuckets.size > 0
+				? [...stage.innerLines, 'LIMIT 20001']
+				: stage.innerLines
 		let lines = [
 			`SELECT ${outerCols.join(', ')}`,
 			'FROM (',
-			...stage.innerLines,
+			...innerLines,
 			`) AS ${stage.innerAlias}${fromTail}`,
 			`GROUP BY GROUPING SETS (${sets.join(', ')})`
 		]
@@ -1022,6 +1202,8 @@ class RenderContext {
 				`) AS ${lim}`,
 				`WHERE ${lim}.${rn} <= ${cap}`
 			]
+		} else if (statement.limit !== null) {
+			lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
 		}
 		return lines
 	}
@@ -1471,13 +1653,18 @@ class RenderContext {
 				return `lower(${this.expr(node.item)})`
 			case 'toText':
 				return r.toText(this.expr(node.item))
-			case 'aggregate':
+			case 'aggregate': {
+				const effectiveWhere = stripRedundantFilter(
+					node.where,
+					this.guaranteedWhere
+				)
 				return r.aggregate(
 					node.fn,
 					node.arg ? this.expr(node.arg) : null,
-					node.where ? this.expr(node.where) : null,
+					effectiveWhere ? this.expr(effectiveWhere) : null,
 					node.percentile
 				)
+			}
 			case 'duration': {
 				if (!r.duration) {
 					throw new CompileError(
@@ -1533,6 +1720,396 @@ class RenderContext {
 				)
 		}
 	}
+}
+
+/**
+ * Returns the set of proven to-one joined tables (from `deferrableJoins`) functionally
+ * determined by `distinctArg` (directly on its FK/PK or transitively through child to-one joins).
+ */
+export function distinctDependentTableSet(
+	joins: readonly JoinClause[],
+	deferrableJoins: readonly TableRef[],
+	distinctArg: ExprNode
+): Set<TableRef> {
+	if (
+		distinctArg.kind !== 'column' ||
+		joins.length === 0 ||
+		deferrableJoins.length === 0
+	) {
+		return new Set()
+	}
+	const allowed = new Set(deferrableJoins)
+	type ParsedToOne = {
+		readonly join: JoinClause
+		readonly parent: TableRef
+		readonly targetKeyCol: string
+		readonly fkCol: {
+			readonly kind: 'column'
+			readonly table: TableRef
+			readonly column: string
+		}
+	}
+	const parsed: ParsedToOne[] = []
+	for (const join of joins) {
+		if (!allowed.has(join.table) || !join.table.join) continue
+		const parent = join.table.join.parent
+		const on = join.on
+		if (on.kind !== 'compare' || on.op !== '=') continue
+		if (
+			on.left.kind === 'column' &&
+			on.left.table === join.table &&
+			on.right.kind === 'column' &&
+			on.right.table === parent
+		) {
+			parsed.push({
+				join,
+				parent,
+				targetKeyCol: on.left.column,
+				fkCol: on.right
+			})
+		} else if (
+			on.right.kind === 'column' &&
+			on.right.table === join.table &&
+			on.left.kind === 'column' &&
+			on.left.table === parent
+		) {
+			parsed.push({
+				join,
+				parent,
+				targetKeyCol: on.right.column,
+				fkCol: on.left
+			})
+		}
+	}
+	const determined = new Set<TableRef>()
+	for (const item of parsed) {
+		const matchesFk =
+			item.fkCol.table === distinctArg.table &&
+			item.fkCol.column === distinctArg.column
+		const matchesTarget =
+			item.join.table === distinctArg.table &&
+			item.targetKeyCol === distinctArg.column
+		if (matchesFk || matchesTarget) determined.add(item.join.table)
+	}
+	let changed = determined.size > 0
+	while (changed) {
+		changed = false
+		for (const item of parsed) {
+			if (determined.has(item.join.table) || !determined.has(item.parent)) {
+				continue
+			}
+			determined.add(item.join.table)
+			changed = true
+		}
+	}
+	return determined
+}
+
+type DistinctOuterJoin = {
+	readonly join: JoinClause
+	readonly targetKeyCol: string
+	readonly fkCol: ExprNode
+	readonly fromDistinctKey: boolean
+}
+
+/**
+ * Finds proven to-one joins (listed in `statement.deferrableJoins`) functionally determined by
+ * `distinctArg` so their grouped expressions move to the outer query of a 2-stage distinct
+ * aggregate. Grouping the inner scan on fewer columns (often just the distinct key) gives
+ * Postgres exact cardinality estimates and unlocks parallel scans.
+ */
+function findDistinctDependentJoins(
+	statement: SelectStatement,
+	joins: readonly JoinClause[],
+	groupedIndexSet: ReadonlySet<number>,
+	distinctArg: ExprNode
+): {
+	innerJoins: JoinClause[]
+	outerJoins: DistinctOuterJoin[]
+	outerOnlyGroups: Set<number>
+} | null {
+	if (distinctArg.kind !== 'column' || joins.length === 0) return null
+	const allowed = new Set(statement.deferrableJoins ?? [])
+	if (allowed.size === 0) return null
+
+	type ParsedToOne = {
+		readonly join: JoinClause
+		readonly parent: TableRef
+		readonly targetKeyCol: string
+		readonly fkCol: {
+			readonly kind: 'column'
+			readonly table: TableRef
+			readonly column: string
+		}
+	}
+	const parsed: ParsedToOne[] = []
+	for (const join of joins) {
+		if (!allowed.has(join.table) || !join.table.join) continue
+		const parent = join.table.join.parent
+		const on = join.on
+		if (on.kind !== 'compare' || on.op !== '=') continue
+		if (
+			on.left.kind === 'column' &&
+			on.left.table === join.table &&
+			on.right.kind === 'column' &&
+			on.right.table === parent
+		) {
+			parsed.push({
+				join,
+				parent,
+				targetKeyCol: on.left.column,
+				fkCol: on.right
+			})
+		} else if (
+			on.right.kind === 'column' &&
+			on.right.table === join.table &&
+			on.left.kind === 'column' &&
+			on.left.table === parent
+		) {
+			parsed.push({
+				join,
+				parent,
+				targetKeyCol: on.right.column,
+				fkCol: on.left
+			})
+		}
+	}
+	if (parsed.length === 0) return null
+
+	const fdMap = new Map<TableRef, DistinctOuterJoin>()
+	// Seed with tables whose unique key directly equals `distinctArg` (either via parent FK or own PK).
+	for (const item of parsed) {
+		const matchesFk =
+			item.fkCol.table === distinctArg.table &&
+			item.fkCol.column === distinctArg.column
+		const matchesTarget =
+			item.join.table === distinctArg.table &&
+			item.targetKeyCol === distinctArg.column
+		if (matchesFk || matchesTarget) {
+			fdMap.set(item.join.table, {
+				join: item.join,
+				targetKeyCol: item.targetKeyCol,
+				fkCol: item.fkCol,
+				fromDistinctKey: true
+			})
+		}
+	}
+	if (fdMap.size === 0) return null
+
+	// Transitively include to-one children of already-determined tables (e.g. Unit -> Organization).
+	let changed = true
+	while (changed) {
+		changed = false
+		for (const item of parsed) {
+			if (fdMap.has(item.join.table) || !fdMap.has(item.parent)) continue
+			fdMap.set(item.join.table, {
+				join: item.join,
+				targetKeyCol: item.targetKeyCol,
+				fkCol: item.fkCol,
+				fromDistinctKey: false
+			})
+			changed = true
+		}
+	}
+
+	const fdTables = new Set(fdMap.keys())
+	const outerOnlyGroups = new Set<number>()
+	const outerNeededTables = new Set<TableRef>()
+	for (let i = 0; i < statement.select.length; i++) {
+		if (!groupedIndexSet.has(i)) continue
+		const item = statement.select[i]
+		if (!item) continue
+		let hasFdCol = false
+		let allFd = true
+		const referenced = new Set<TableRef>()
+		walk(item.node, (inner) => {
+			if (inner.kind === 'exists') {
+				allFd = false
+				return
+			}
+			if (inner.kind !== 'column') return
+			if (fdTables.has(inner.table)) {
+				hasFdCol = true
+				referenced.add(inner.table)
+			} else {
+				allFd = false
+			}
+		})
+		if (hasFdCol && allFd) {
+			outerOnlyGroups.add(i)
+			for (const t of referenced) outerNeededTables.add(t)
+		}
+	}
+	if (outerOnlyGroups.size === 0) return null
+
+	// Include transitive fd ancestors needed to join every outer-referenced table from `__dk`.
+	for (const table of [...outerNeededTables]) {
+		let cur: TableRef | undefined = table
+		while (cur) {
+			const entry = fdMap.get(cur)
+			if (!entry || entry.fromDistinctKey) break
+			const parent = entry.join.table.join?.parent
+			if (parent && fdMap.has(parent)) {
+				outerNeededTables.add(parent)
+				cur = parent
+			} else {
+				break
+			}
+		}
+	}
+
+	const outerJoins: DistinctOuterJoin[] = []
+	for (const join of joins) {
+		if (!outerNeededTables.has(join.table)) continue
+		const entry = fdMap.get(join.table)
+		if (entry) outerJoins.push(entry)
+	}
+
+	// Determine which joins must remain in the inner query: every INNER JOIN, every join referenced
+	// by WHERE / non-grouped select items / non-deferred grouped items / distinctArg, plus ancestors.
+	const innerNeededTables = new Set<TableRef>()
+	const markReferenced = (node: ExprNode) => {
+		walk(node, (inner) => {
+			if (inner.kind === 'column') innerNeededTables.add(inner.table)
+		})
+	}
+	markReferenced(distinctArg)
+	for (const w of statement.where) markReferenced(w)
+	for (let i = 0; i < statement.select.length; i++) {
+		if (outerOnlyGroups.has(i)) continue
+		const item = statement.select[i]
+		if (item) markReferenced(item.node)
+	}
+	for (const join of joins) {
+		if (join.type === 'inner') innerNeededTables.add(join.table)
+	}
+	// Close over join dependencies (parent and ON references).
+	let innerChanged = true
+	while (innerChanged) {
+		innerChanged = false
+		for (const join of joins) {
+			if (!innerNeededTables.has(join.table)) continue
+			const beforeSize = innerNeededTables.size
+			if (join.table.join?.parent) {
+				innerNeededTables.add(join.table.join.parent)
+			}
+			markReferenced(join.on)
+			if (innerNeededTables.size > beforeSize) innerChanged = true
+		}
+	}
+
+	const innerJoins = joins.filter((join) => innerNeededTables.has(join.table))
+	return { innerJoins, outerJoins, outerOnlyGroups }
+}
+
+/**
+ * Canonical key for a predicate conjunct, normalizing single-element `IN` / `NOT IN` to `=` / `<>`
+ * so query filters (`in(col, [v])`) match measure `where` predicates (`eq(col, v)`).
+ */
+export function canonicalPredicateKey(node: ExprNode): string {
+	if (node.kind === 'in' && node.values.length === 1) {
+		const only = node.values[0] as ExprNode
+		return canonicalJson({
+			kind: 'compare',
+			op: node.negated ? '<>' : '=',
+			left: node.item,
+			right: only
+		})
+	}
+	return canonicalJson(node)
+}
+
+/**
+ * Extracts top-level `AND` conjuncts (without `EXISTS`) that appear in EVERY aggregate's `where`
+ * clause across an ungrouped `select` list. Hoisting them into `WHERE` preserves exact ungrouped
+ * semantics (a 0-row ungrouped aggregate still returns 1 row with NULL/0) while enabling index use.
+ */
+function collectCommonAggregateFilters(
+	select: readonly SelectItem[]
+): ExprNode[] {
+	let common: Map<string, ExprNode> | null = null
+	let sawAggregate = false
+	for (const item of select) {
+		walk(item.node, (node) => {
+			if (node.kind !== 'aggregate') return
+			sawAggregate = true
+			if (!node.where) {
+				common = new Map()
+				return
+			}
+			const mine = new Map<string, ExprNode>()
+			for (const c of flattenAndConjuncts([node.where])) {
+				if (hasExists(c)) continue
+				mine.set(canonicalPredicateKey(c), c)
+			}
+			if (common === null) {
+				common = mine
+			} else {
+				for (const key of [...common.keys()]) {
+					if (!mine.has(key)) common.delete(key)
+				}
+			}
+		})
+	}
+	if (
+		!sawAggregate ||
+		!common ||
+		(common as Map<string, ExprNode>).size === 0
+	) {
+		return []
+	}
+	return [...(common as Map<string, ExprNode>).values()]
+}
+
+function appendUniqueWhere(
+	base: readonly ExprNode[],
+	extra: readonly ExprNode[]
+): ExprNode[] {
+	const existing = collectGuaranteedConjuncts(base)
+	const added = extra.filter(
+		(node) => !existing.has(canonicalPredicateKey(node))
+	)
+	return added.length > 0 ? [...base, ...added] : [...base]
+}
+
+export function flattenAndConjuncts(nodes: readonly ExprNode[]): ExprNode[] {
+	const out: ExprNode[] = []
+	const visit = (node: ExprNode) => {
+		if (node.kind === 'logical' && node.op === 'and') {
+			for (const item of node.items) visit(item)
+		} else {
+			out.push(node)
+		}
+	}
+	for (const node of nodes) visit(node)
+	return out
+}
+
+function collectGuaranteedConjuncts(where: readonly ExprNode[]): Set<string> {
+	const set = new Set<string>()
+	for (const item of flattenAndConjuncts(where)) {
+		set.add(canonicalPredicateKey(item))
+	}
+	return set
+}
+
+/**
+ * Strips top-level `AND` conjuncts from an aggregate `FILTER (WHERE ...)` that are already
+ * guaranteed by the statement's top-level `WHERE` clause.
+ */
+function stripRedundantFilter(
+	filter: ExprNode | null,
+	guaranteedWhere: ReadonlySet<string>
+): ExprNode | null {
+	if (!filter || guaranteedWhere.size === 0) return filter
+	const conjuncts = flattenAndConjuncts([filter])
+	const remaining = conjuncts.filter(
+		(item) => !guaranteedWhere.has(canonicalPredicateKey(item))
+	)
+	if (remaining.length === conjuncts.length) return filter
+	if (remaining.length === 0) return null
+	if (remaining.length === 1) return remaining[0] ?? null
+	return { kind: 'logical', op: 'and', items: remaining }
 }
 
 type DeferredJoin = {

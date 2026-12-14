@@ -1345,6 +1345,7 @@ export function measureColumns(
 	select: SelectItem[] = []
 ): MeasureColumns {
 	const columns = new Map<string, string>()
+	const byExpr = new Map<string, string>()
 	const usedAliases = new Set<string>(select.map((item) => item.alias))
 	let slices = 0
 	const column = (
@@ -1353,11 +1354,17 @@ export function measureColumns(
 		alias: string | null,
 		dedupePrefix = prefix
 	): string => {
-		const key = `${dedupePrefix}\u0000${canonicalJson(node)}`
+		const exprKey = canonicalJson(node)
+		if (alias === null) {
+			const shared = byExpr.get(exprKey)
+			if (shared) return shared
+		}
+		const key = `${dedupePrefix}\u0000${exprKey}`
 		let name = columns.get(key)
 		if (name) return name
 		name = alias && !usedAliases.has(alias) ? alias : `s${slices++}_${prefix}`
 		columns.set(key, name)
+		if (!byExpr.has(exprKey)) byExpr.set(exprKey, name)
 		usedAliases.add(name)
 		select.push({ alias: name, node })
 		return name

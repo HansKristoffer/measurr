@@ -118,6 +118,11 @@ export function prismaSource(
 	const clientOf = () =>
 		checkClient(typeof prisma === 'function' ? prisma() : prisma)
 
+	const guardSql =
+		timeoutMs !== null
+			? `SELECT set_config('transaction_read_only', 'on', true), set_config('statement_timeout', '${timeoutMs}', true)`
+			: null
+
 	return {
 		dialect: postgresDialect({ timestamps }),
 		execute: ({ text, values }, execution) => {
@@ -129,11 +134,12 @@ export function prismaSource(
 				readOnly && client.$transaction
 					? client.$transaction<Row[]>(
 							async (tx: PrismaTx) => {
-								await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
-								if (timeoutMs !== null) {
-									await tx.$executeRawUnsafe(
-										`SET LOCAL statement_timeout = ${timeoutMs}`
-									)
+								if (guardSql !== null) {
+									// Apply read-only and statement_timeout in one round trip via $queryRawUnsafe
+									// (compatible with both driver adapters and Prisma's classic query engine).
+									await tx.$queryRawUnsafe(guardSql)
+								} else {
+									await tx.$executeRawUnsafe('SET TRANSACTION READ ONLY')
 								}
 								return tx.$queryRawUnsafe<Row[]>(text, ...values)
 							},

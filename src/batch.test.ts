@@ -1174,4 +1174,285 @@ describe('the planner', () => {
 		expect(filtered.totals).toEqual({ orders: 3 })
 		expect(filtered.previous.totals).toEqual({ orders: 1 })
 	})
+
+	test('coalesces contiguous finite periods on open-dimension grouped queries and falls back solo on truncation', async () => {
+		const { analytics, statements } = counting()
+		const batch = analytics.batch()
+		const qCurr = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			groupBy: ['region'] as const,
+			totals: false,
+			period: { from: '2026-10-01', to: '2026-10-07' } as const
+		}
+		const qPrev = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			groupBy: ['region'] as const,
+			totals: false,
+			period: { from: '2026-09-24', to: '2026-09-30' } as const
+		}
+		const [rCurr, rPrev] = await Promise.all([
+			analytics.query(qCurr, ctx, { batch }),
+			analytics.query(qPrev, ctx, { batch })
+		])
+		expect(statements).toHaveLength(1)
+		expect(rCurr.rows).toEqual((await analytics.query(qCurr, ctx)).rows)
+		expect(rPrev.rows).toEqual((await analytics.query(qPrev, ctx)).rows)
+
+		// Force truncation on a merged sliced open-dimension scan (`limit: 1` when >1 group exists):
+		// falls back transparently to solo runs so both callers get exact top-1 + truncated=true.
+		const truncated = counting()
+		const tBatch = truncated.analytics.batch()
+		const tA = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			groupBy: ['region'] as const,
+			totals: false,
+			limit: 1,
+			sort: { by: 'orders' as const, direction: 'desc' as const },
+			period: { from: '2026-10-01', to: '2026-10-07' } as const
+		}
+		const tB = {
+			dataset: 'orders' as const,
+			measures: ['revenue'] as const,
+			groupBy: ['region'] as const,
+			totals: false,
+			limit: 1,
+			sort: { by: 'revenue' as const, direction: 'desc' as const },
+			period: { from: '2026-10-01', to: '2026-10-07' } as const
+		}
+		const [resA, resB] = await Promise.all([
+			truncated.analytics.query(tA, ctx, { batch: tBatch }),
+			truncated.analytics.query(tB, ctx, { batch: tBatch })
+		])
+		expect(resA.rows).toEqual((await analytics.query(tA, ctx)).rows)
+		expect(resB.rows).toEqual((await analytics.query(tB, ctx)).rows)
+		expect(resA.truncated).toBe((await analytics.query(tA, ctx)).truncated)
+		expect(resB.truncated).toBe((await analytics.query(tB, ctx)).truncated)
+	})
+
+	test('absorbs ungrouped KPIs with implied measure filters and overlapping finite spans into a grouped GROUPING SETS scan', async () => {
+		const orderRow = table<(typeof orderTables.orders)[number]>('orders')
+		const paidOrders = defineDataset({
+			key: 'paidOrders',
+			label: 'Paid orders',
+			description: 'Orders with a measure-level PAID filter',
+			from: orderRow,
+			tenantColumn: orderRow.col('tenantId'),
+			time: {
+				created: { column: orderRow.col('createdAt'), label: 'Created' }
+			},
+			measures: {
+				paidRevenue: measure.sum(orderRow.col('amount'), {
+					label: 'Paid revenue',
+					where: eq(orderRow.col('status'), 'PAID')
+				})
+			},
+			dimensions: (d) => ({
+				status: d.enum(orderRow.col('status'), {
+					label: 'Status',
+					labels: { PAID: 'Paid', OPEN: 'Open', REFUNDED: 'Refunded' }
+				}),
+				day: d.timeBucket('created', 'day')
+			})
+		})
+		const statements: string[] = []
+		const base = memorySource(orderTables)
+		const analytics = createAnalytics({
+			datasets: [paidOrders],
+			sources: {
+				main: {
+					dialect: base.dialect,
+					execute: (statement, options) => {
+						statements.push(statement.text)
+						return base.execute(statement, options)
+					}
+				}
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			now: () => NOW
+		})
+		const batch = analytics.batch()
+		// `paidOrders.paidRevenue` has measure `where: eq(status, 'PAID')` (no explicit query filter),
+		// while `qByDay` explicitly filters `status IN ['PAID']`.
+		const qByDay = {
+			dataset: 'paidOrders' as const,
+			measures: ['paidRevenue'] as const,
+			groupBy: ['day'] as const,
+			totals: false,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['PAID' as const]
+				}
+			],
+			period: { from: '2026-09-25', to: '2026-10-04' } as const
+		}
+		// Overlapping finite span (10-01..10-07 overlaps 09-25..10-04, union is 13d <= 1.5x of 10d).
+		const qKpiContained = {
+			dataset: 'paidOrders' as const,
+			measures: ['paidRevenue'] as const,
+			period: { from: '2026-09-28', to: '2026-10-03' } as const
+		}
+		const qKpiOverlap = {
+			dataset: 'paidOrders' as const,
+			measures: ['paidRevenue'] as const,
+			period: { from: '2026-10-01', to: '2026-10-07' } as const
+		}
+		const [rDay, rContained, rOverlap] = await Promise.all([
+			analytics.query(qByDay, ctx, { batch }),
+			analytics.query(qKpiContained, ctx, { batch }),
+			analytics.query(qKpiOverlap, ctx, { batch })
+		])
+		expect(statements).toHaveLength(1)
+		expect(rDay.rows).toEqual((await analytics.query(qByDay, ctx)).rows)
+		expect(rContained.totals).toEqual(
+			(await analytics.query(qKpiContained, ctx)).totals
+		)
+		expect(rOverlap.totals).toEqual(
+			(await analytics.query(qKpiOverlap, ctx)).totals
+		)
+	})
+
+	test('coalesces open-dimension relation groupings with sibling positive-IN bounded groupings via GROUPING SETS', async () => {
+		const { analytics, statements } = counting()
+		const batch = analytics.batch()
+		const qPaidStatus = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			groupBy: ['status'] as const,
+			totals: false,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['PAID' as const]
+				}
+			],
+			period: { all: true } as const
+		}
+		const qOpenStatus = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			groupBy: ['status'] as const,
+			totals: false,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['OPEN' as const]
+				}
+			],
+			period: { all: true } as const
+		}
+		// Joins deferrable to-one `regions` (`dimension.relation`), open dimension, same `OPEN` filter.
+		const qOpenByRegion = {
+			dataset: 'orders' as const,
+			measures: ['orders', 'revenue'] as const,
+			groupBy: ['region'] as const,
+			totals: false,
+			limit: 50,
+			filters: [
+				{
+					dimension: 'status' as const,
+					op: 'in' as const,
+					values: ['OPEN' as const]
+				}
+			],
+			period: { all: true } as const
+		}
+		const [rPaid, rOpen, rRegion] = await Promise.all([
+			analytics.query(qPaidStatus, ctx, { batch }),
+			analytics.query(qOpenStatus, ctx, { batch }),
+			analytics.query(qOpenByRegion, ctx, { batch })
+		])
+		expect(statements).toHaveLength(1)
+		expect(rPaid.rows).toEqual((await analytics.query(qPaidStatus, ctx)).rows)
+		expect(rOpen.rows).toEqual((await analytics.query(qOpenStatus, ctx)).rows)
+		expect(rRegion.rows).toEqual(
+			(await analytics.query(qOpenByRegion, ctx)).rows
+		)
+	})
+
+	test('buffers overflow statements while concurrency slots are busy so staggered arrivals coalesce and heavy scans run first', async () => {
+		const executed: string[] = []
+		const base = memorySource(tables)
+		let releaseFirst!: () => void
+		let firstStarted!: () => void
+		const firstStartedP = new Promise<void>((r) => {
+			firstStarted = r
+		})
+		const firstGate = new Promise<void>((r) => {
+			releaseFirst = r
+		})
+		const analytics = createAnalytics({
+			datasets: [orders, sprays],
+			concurrency: 1,
+			resolvers: {
+				sprays: {
+					spraysPerDay: ({ rows, totals }) => ({
+						rows: rows.map(({ values }) => values.sprays),
+						totals: totals.sprays
+					})
+				}
+			},
+			sources: {
+				main: {
+					dialect: base.dialect,
+					execute: async (stmt, options) => {
+						executed.push(stmt.text)
+						if (executed.length === 1) {
+							firstStarted()
+							await firstGate
+						}
+						return base.execute(stmt, options)
+					}
+				}
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			now: () => NOW
+		})
+
+		const batch = analytics.batch()
+		// Submit 2 unrelated datasets: a wide time-bucketed spray scan (higher LPT priority) and a
+		// lightweight unperioded orders KPI (overflows while concurrency=1 is occupied).
+		const qHeavy = {
+			dataset: 'sprays' as const,
+			measures: ['sprays', 'units'] as const,
+			groupBy: ['day'] as const,
+			totals: false,
+			period: { from: '2026-09-01', to: '2026-10-07' } as const
+		}
+		const qLightA = {
+			dataset: 'orders' as const,
+			measures: ['orders'] as const,
+			period: { all: true } as const
+		}
+		const qLightB = {
+			dataset: 'orders' as const,
+			measures: ['revenue'] as const,
+			period: { all: true } as const
+		}
+
+		const pHeavy = analytics.query(qHeavy, ctx, { batch })
+		const pLightA = analytics.query(qLightA, ctx, { batch })
+		await firstStartedP
+		// LPT launched the heavy `sprays` scan first; `qLightA` stayed un-frozen in pending!
+		expect(executed).toHaveLength(1)
+		expect(executed[0]).toContain('"sprays"')
+
+		// Staggered arrival `qLightB` arrives while `qHeavy` is still executing — it must coalesce
+		// with the un-frozen overflow `qLightA` into 1 single `orders` statement!
+		const pLightB = analytics.query(qLightB, ctx, { batch })
+		await Promise.resolve()
+		releaseFirst()
+
+		const [rHeavy, rA, rB] = await Promise.all([pHeavy, pLightA, pLightB])
+		expect(executed).toHaveLength(2)
+		expect(rHeavy.rows).toEqual((await analytics.query(qHeavy, ctx)).rows)
+		expect(rA.totals).toEqual((await analytics.query(qLightA, ctx)).totals)
+		expect(rB.totals).toEqual((await analytics.query(qLightB, ctx)).totals)
+	})
 })
