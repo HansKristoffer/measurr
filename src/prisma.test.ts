@@ -245,11 +245,38 @@ describe('prismaSource', () => {
 
 		expect(result.totals.count).toBe(7)
 		expect(txOpts).toEqual({ timeout: 6_000, maxWait: 2_000 })
-		expect(calls.map((c) => c.op)).toEqual(['exec', 'exec', 'query'])
-		expect(calls[0]?.sql).toBe('SET TRANSACTION READ ONLY')
-		expect(calls[1]?.sql).toBe('SET LOCAL statement_timeout = 5000')
+		expect(calls.map((c) => c.op)).toEqual(['query', 'query'])
+		expect(calls[0]?.sql).toBe(
+			"SELECT set_config('transaction_read_only', 'on', true), set_config('statement_timeout', '5000', true)"
+		)
 		// Default timestamps: 'utc' strips T/Z for Postgres `timestamp without time zone`
-		expect(calls[2]?.sql).toContain("'2026-10-01 00:00:00.000'")
+		expect(calls[1]?.sql).toContain("'2026-10-01 00:00:00.000'")
+	})
+
+	test('statementTimeoutMs: null sets only SET TRANSACTION READ ONLY', async () => {
+		const calls: { op: string; sql: string }[] = []
+		const fakePrisma: PrismaClientLike = {
+			$queryRawUnsafe: async () => [] as never,
+			$transaction: async (fn) =>
+				fn({
+					$executeRawUnsafe: async (sql: string) => {
+						calls.push({ op: 'exec', sql })
+						return 0
+					},
+					$queryRawUnsafe: async (sql: string) => {
+						calls.push({ op: 'query', sql })
+						return [{ n: 1 }]
+					}
+				})
+		}
+
+		const source = prismaSource(fakePrisma, { statementTimeoutMs: null })
+		const rows = await source.execute({ text: 'SELECT 1 AS n', values: [] })
+		expect(rows).toEqual([{ n: 1 }])
+		expect(calls).toEqual([
+			{ op: 'exec', sql: 'SET TRANSACTION READ ONLY' },
+			{ op: 'query', sql: 'SELECT 1 AS n' }
+		])
 	})
 
 	test('readOnly: false skips $transaction for single round trip on analytics DB roles', async () => {

@@ -300,6 +300,7 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 			coalesceMultiPass: false,
 			pivotExistsFilters: true,
 			comparisonUnion: true,
+			hashCountDistinct: true,
 			semiJoinLookup: true
 		},
 		compile: (statement) => renderStatement(statement, renderer),

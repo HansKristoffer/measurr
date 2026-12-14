@@ -19,6 +19,7 @@ import {
 	stableJson,
 	tracingOf
 } from './analytics.js'
+import { runWithBatchScope } from './context.js'
 import { type AnyDataset, MONEY_UNITS } from './dataset.js'
 import { TIME_BUCKET_UNITS, type TimeBucketUnit } from './expr.js'
 import {
@@ -1193,70 +1194,75 @@ export function createMetricRegistry<
 			}
 
 			const tasks = new Map<string, Promise<ChunkBody>>()
-			for (const item of items) {
-				if (item.code !== undefined) continue
-				const { key, requestKey, metric, metricRun, period } = item
-				const startedAt = performance.now()
-				let sawCache = false
-				let allCached = true
-				const onCache = (hit: boolean) => {
-					sawCache = true
-					if (!hit) allCached = false
-				}
-				const executionOf = (): MetricExecution => ({
-					durationMs: Math.round(performance.now() - startedAt),
-					...(sawCache && { cached: allCached })
-				})
+			const launchSlot = (batch as unknown as BatchPlanner).join()
+			try {
+				for (const item of items) {
+					if (item.code !== undefined) continue
+					const { key, requestKey, metric, metricRun, period } = item
+					const startedAt = performance.now()
+					let sawCache = false
+					let allCached = true
+					const onCache = (hit: boolean) => {
+						sawCache = true
+						if (!hit) allCached = false
+					}
+					const executionOf = (): MetricExecution => ({
+						durationMs: Math.round(performance.now() - startedAt),
+						...(sawCache && { cached: allCached })
+					})
 
-				tasks.set(
-					requestKey,
-					runMetric(
-						metric,
-						metricRun,
-						period,
-						timezone,
-						todayStartMs,
-						compare,
-						signal,
-						batch,
-						bypassCache,
-						onCache,
-						rowScopeCacheKey,
-						currencyCacheKey
-					).then(
-						(result): ChunkBody => ({
-							key,
-							requestKey,
-							result: {
-								...result,
-								supportsTimeRange: metric.supportsTimeRange !== false,
-								period: period
-									? {
-											from: period.from,
-											to: period.to,
-											timezone: period.timezone
-										}
-									: { all: true, timezone }
-							},
-							...(includeExecution && { execution: executionOf() })
-						}),
-						(error: unknown): ChunkBody => {
-							const { code, message } = describe(error)
-							void report(
-								error instanceof ShapeError ? error.cause : error,
-								{ key, requestKey, code, metric },
-								ctx
-							)
-							return {
+					tasks.set(
+						requestKey,
+						runMetric(
+							metric,
+							metricRun,
+							period,
+							timezone,
+							todayStartMs,
+							compare,
+							signal,
+							batch,
+							bypassCache,
+							onCache,
+							rowScopeCacheKey,
+							currencyCacheKey
+						).then(
+							(result): ChunkBody => ({
 								key,
 								requestKey,
-								error: message,
-								code,
+								result: {
+									...result,
+									supportsTimeRange: metric.supportsTimeRange !== false,
+									period: period
+										? {
+												from: period.from,
+												to: period.to,
+												timezone: period.timezone
+											}
+										: { all: true, timezone }
+								},
 								...(includeExecution && { execution: executionOf() })
+							}),
+							(error: unknown): ChunkBody => {
+								const { code, message } = describe(error)
+								void report(
+									error instanceof ShapeError ? error.cause : error,
+									{ key, requestKey, code, metric },
+									ctx
+								)
+								return {
+									key,
+									requestKey,
+									error: message,
+									code,
+									...(includeExecution && { execution: executionOf() })
+								}
 							}
-						}
+						)
 					)
-				)
+				}
+			} finally {
+				launchSlot.done()
 			}
 
 			return { failed, tasks }
@@ -1333,13 +1339,15 @@ export function createMetricRegistry<
 			const runResolve = async (metricSpan: OtelSpanLike | undefined) => {
 				const tenant = analytics.scope(metricRun.ctx)
 				const call = (target: ResolvedPeriod | null, callSignal: AbortSignal) =>
-					resolve({
-						...metricRun,
-						period: target,
-						tenant,
-						signal: callSignal,
-						batch
-					})
+					runWithBatchScope(batch as unknown as BatchPlanner, metric.key, () =>
+						resolve({
+							...metricRun,
+							period: target,
+							tenant,
+							signal: callSignal,
+							batch
+						})
+					)
 				let sawCache = false
 				let allCached = true
 				const runOne = async (

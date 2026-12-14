@@ -187,8 +187,8 @@ describe('createMetricRegistry', () => {
 			false,
 			true
 		])
-		// The KPIs and the series share one scan; the leaderboard reads each period apart.
-		expect(statements).toHaveLength(4)
+		// All order metrics (KPIs, series and leaderboard across both periods) coalesce onto 2 scans.
+		expect(statements).toHaveLength(2)
 	})
 
 	test('counts the local days the instants fall on, in the timezone of ctx', async () => {
@@ -1380,5 +1380,108 @@ describe('resolve cache, includeExecution, compare previousYear and timeoutMs', 
 		)
 		expect(a.current.value).toBe(1)
 		expect(b.current.value).toBe(2)
+	})
+
+	test('propagates the ambient QueryBatch into nested resolve metrics while isolating foreign instances', async () => {
+		const seed = {
+			orders: [
+				order('2026-09-30T12:30:00Z', { amount: 60 }),
+				order('2026-09-30T13:00:00Z', { amount: 40, status: 'OPEN' }),
+				order('2026-09-23T12:30:00Z', { amount: 10 })
+			]
+		}
+		const primary = seededSource(seed)
+		const foreign = seededSource(seed)
+		const analytics = createAnalytics({
+			datasets: [orders],
+			sources: { main: primary.source },
+			tenant: () => 't1',
+			timezone: (c: Ctx) => c.timezone,
+			now: () => new Date('2026-10-07T10:00:00Z')
+		})
+		const foreignAnalytics = createAnalytics({
+			datasets: [orders],
+			sources: { main: foreign.source },
+			tenant: () => 't1',
+			timezone: (c: Ctx) => c.timezone,
+			now: () => new Date('2026-10-07T10:00:00Z')
+		})
+		const def = metricDefiner<typeof analytics>()
+		const datasetKpi = def({
+			key: 'orders.total',
+			kind: 'kpi',
+			description: 'Total orders',
+			query: () => ({
+				dataset: 'orders',
+				measures: ['orders']
+			}),
+			shape: ({ totals }) => ({ kind: 'kpi', value: totals.orders })
+		})
+		const nestedResolve = def({
+			key: 'orders.nestedResolve',
+			kind: 'kpi',
+			description: 'Calls analytics.query without explicit batch',
+			async resolve({ period, ctx }) {
+				// Intentionally omits `{ batch }` — ambient AsyncLocalStorage scope coalesces it!
+				const [res, other] = await Promise.all([
+					analytics.query(
+						{
+							dataset: 'orders',
+							measures: ['revenue'],
+							period
+						},
+						ctx
+					),
+					foreignAnalytics.query(
+						{
+							dataset: 'orders',
+							measures: ['orders'],
+							period
+						},
+						ctx
+					)
+				])
+				return {
+					kind: 'kpi',
+					value: (res.totals.revenue ?? 0) + other.totals.orders
+				}
+			}
+		})
+
+		const registry = createMetricRegistry({
+			analytics,
+			metrics: [datasetKpi, nestedResolve] as const
+		})
+		const { results, errors } = await registry.collect(
+			{
+				metrics: [{ key: 'orders.total' }, { key: 'orders.nestedResolve' }],
+				...week,
+				compareToPrevious: true
+			},
+			owner
+		)
+
+		expect(errors).toEqual({})
+		// Dataset KPI (current+prev) and nested resolve query (current+prev) coalesce into 1 statement!
+		expect(primary.statements).toHaveLength(1)
+		// Foreign analytics instance ignored the ambient batch instead of throwing!
+		expect(foreign.statements).toHaveLength(2)
+		const soloTotal = await analytics.query(
+			{
+				dataset: 'orders',
+				measures: ['orders', 'revenue'],
+				period: { from: '2026-10-01', to: '2026-10-07' },
+				compareToPrevious: true
+			},
+			owner
+		)
+		expect(results['orders.total']?.current.value).toBe(soloTotal.totals.orders)
+		expect(results['orders.nestedResolve']?.current.value).toBe(
+			(soloTotal.totals.revenue ?? 0) + soloTotal.totals.orders
+		)
+		expect(results['orders.nestedResolve']?.previous?.value).toBe(
+			(soloTotal.previous.totals.revenue ?? 0) +
+				soloTotal.previous.totals.orders
+		)
 	})
 })

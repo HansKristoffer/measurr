@@ -6,6 +6,7 @@ import {
 	GROUPING_MASK_ALIAS,
 	type SelectStatement
 } from './compile.js'
+import { currentBatchScope } from './context.js'
 import {
 	type AnyDataset,
 	type AnyDimension,
@@ -84,6 +85,7 @@ import {
 	withPartitionBounds
 } from './plan.js'
 import {
+	type BatchBackpressure,
 	BatchPlanner,
 	type BatchRequest,
 	type BatchSlot,
@@ -1574,11 +1576,31 @@ export function createAnalytics<
 		maxGroupBy,
 		maxPeriodDays
 	})
-	const limiters = new Map<AnalyticsSource, Acquire>()
+	const limiters = new Map<AnalyticsSource, Limiter>()
 	if (options.concurrency !== undefined) {
 		for (const source of new Set(Object.values(options.sources)))
 			limiters.set(source, semaphore(options.concurrency))
 	}
+	const limiterByName = new Map<string, Limiter>()
+	for (const [sourceName, source] of Object.entries(options.sources)) {
+		const limiter = limiters.get(source)
+		if (limiter) limiterByName.set(sourceName, limiter)
+	}
+	const backpressure: BatchBackpressure | undefined =
+		limiterByName.size > 0
+			? {
+					limiterKey: (sourceName) =>
+						limiterByName.get(sourceName) ?? sourceName,
+					available: (sourceName) =>
+						limiterByName.get(sourceName)?.available() ??
+						Number.POSITIVE_INFINITY,
+					onAvailable: (sourceName, cb) => {
+						const limiter = limiterByName.get(sourceName)
+						if (limiter) limiter.onAvailable(cb)
+						else cb()
+					}
+				}
+			: undefined
 	/** Runs in flight by canonical key, so identical queries at the same time share one run. */
 	const inFlight = new Map<string, Shared<ShapedResult>>()
 	const tracing = createTracing(options.tracer)
@@ -1595,9 +1617,15 @@ export function createAnalytics<
 	/** The batches this instance made: a statement is only shared between its own queries. */
 	const batches = new WeakSet<object>()
 	const batchOf = (batch: QueryBatch | undefined) => {
-		if (batch && !batches.has(batch))
-			throw new Error('The batch was made by another analytics instance')
-		return batch as unknown as BatchPlanner | undefined
+		if (batch !== undefined) {
+			if (!batches.has(batch)) {
+				throw new Error('The batch was made by another analytics instance')
+			}
+			return batch as unknown as BatchPlanner
+		}
+		const ambient = currentBatchScope()
+		if (ambient && batches.has(ambient.batch)) return ambient.batch
+		return undefined
 	}
 
 	/** A statement of `dataset` in its source's SQL, with the partition bounds its period implies. */
@@ -1623,7 +1651,7 @@ export function createAnalytics<
 			const queueStart = tracing && limiters.has(source) ? performance.now() : 0
 			let release: (() => void) | undefined
 			try {
-				release = await limiters.get(source)?.(signal)
+				release = await limiters.get(source)?.acquire(signal)
 			} catch (error) {
 				if (queueStart > 0 && span && tracing) {
 					const waited = Math.round(performance.now() - queueStart)
@@ -2216,7 +2244,8 @@ export function createAnalytics<
 	): Promise<ShapedResult> => {
 		const { dataset, effectiveDataset, query, tenant, timezone } = prepared
 		const { period, previous } = prepared
-		const { dialect } = sourceFor(dataset).source
+		const { name: sourceName, source } = sourceFor(dataset)
+		const { dialect } = source
 		const executionBatch: object = batch ?? {}
 		const runOn =
 			(target: AnyDataset) =>
@@ -2361,12 +2390,39 @@ export function createAnalytics<
 
 		if (plan.kind === 'groupingSets') {
 			const sets = query.groupingSets ?? []
+			const batchTrace =
+				batch && tracing
+					? {
+							spanContext: spanContextOf(querySpan),
+							queryId: {},
+							dispatch: createContextDispatcher()
+						}
+					: undefined
 			const runPeriod = async ({
 				period: target,
 				plan: planned,
-				empty
+				empty,
+				toBatchRequest
 			}: GroupingSetsPeriod) => {
-				const raw = await groupingSetRows(planned, sets, empty, run, dialect)
+				const runForPeriod =
+					batch && toBatchRequest
+						? (_statement: SelectStatement) =>
+								batch.submit(
+									toBatchRequest({
+										execute: runStatement,
+										sourceName,
+										signal,
+										...batchTrace
+									})
+								)
+						: run
+				const raw = await groupingSetRows(
+					planned,
+					sets,
+					empty,
+					runForPeriod,
+					dialect
+				)
 				const rawTotals = raw.totals ?? {}
 				const totals = shapeMeasures(
 					dataset,
@@ -2471,6 +2527,7 @@ export function createAnalytics<
 			if (!batch) return run(slot.alone())
 			const request = slot.toBatchRequest({
 				execute: runStatement,
+				sourceName,
 				signal,
 				...batchTrace
 			})
@@ -2689,9 +2746,21 @@ export function createAnalytics<
 			signal: userSignal,
 			timeoutMs,
 			bypassCache: rawBypassCache,
-			metric,
+			metric: explicitMetric,
 			useRollups = true
 		} = queryOptions
+		const rawAmbient = currentBatchScope()
+		const ownAmbient =
+			rawAmbient && batches.has(rawAmbient.batch) ? rawAmbient : undefined
+		const metric =
+			explicitMetric ??
+			(ownAmbient &&
+			(queryOptions.batch === undefined ||
+				(queryOptions.batch as unknown) === ownAmbient.batch)
+				? ownAmbient.metric
+				: undefined)
+		const hasBatch =
+			queryOptions.batch !== undefined || ownAmbient !== undefined
 		const bypassCache = Boolean(rawBypassCache) || !useRollups
 		const onCacheStatus = (
 			queryOptions as { [ON_CACHE_STATUS]?: (cached: boolean) => void }
@@ -2852,7 +2921,7 @@ export function createAnalytics<
 						'measurr.operation': 'query',
 						...(dataset !== null && { 'measurr.dataset': dataset }),
 						...(metric !== undefined && { 'measurr.metric': metric }),
-						...(queryOptions.batch !== undefined && { 'measurr.batch': true }),
+						...(hasBatch && { 'measurr.batch': true }),
 						...(bypassCache && { 'measurr.bypass_cache': true }),
 						...tracing.callAttributes(
 							{
@@ -2945,6 +3014,14 @@ export function createAnalytics<
 			if (plan.kind === 'groupingSets') {
 				for (const planned of [plan.current, plan.previous]) {
 					if (!planned || planned.empty) continue
+					if (planned.toBatchRequest) {
+						submissions.push(
+							planner.submit(
+								planned.toBatchRequest({ execute: record, signal: undefined })
+							)
+						)
+						continue
+					}
 					for (const statement of groupingSetStatements(planned.plan)) {
 						void record(
 							withComment(statement, commentTags, dataset.key, [metric])
@@ -3555,7 +3632,7 @@ export function createAnalytics<
 		query: query as unknown as Instance['query'],
 		defineQuery: ((input: unknown) => input) as Instance['defineQuery'],
 		batch: () => {
-			const batch = new BatchPlanner(tracing)
+			const batch = new BatchPlanner(tracing, backpressure)
 			batches.add(batch)
 			return batch as unknown as QueryBatch
 		},
@@ -4350,13 +4427,19 @@ function checkInteger(
 }
 
 type Acquire = (signal: AbortSignal | undefined) => Promise<() => void>
+type Limiter = {
+	acquire: Acquire
+	available: () => number
+	onAvailable: (cb: () => void) => void
+}
 
 /** At most `max` holders at once; the rest wait in order, and leave the queue on abort. */
-function semaphore(max: number): Acquire {
+function semaphore(max: number): Limiter {
 	checkInteger(max, 1, 'concurrency', 'a whole number of at least 1')
 	let active = 0
 	// Set preserves insertion order with O(1) FIFO dequeue and O(1) removal on abort.
 	const queue = new Set<() => void>()
+	const available = new Set<() => void>()
 	const release = () => {
 		const next = queue.values().next().value
 		if (next) {
@@ -4364,27 +4447,42 @@ function semaphore(max: number): Acquire {
 			next()
 		} else {
 			active--
+			if (active < max && available.size > 0) {
+				const listeners = [...available]
+				available.clear()
+				for (const cb of listeners) cb()
+			}
 		}
 	}
 
-	return async (signal) => {
-		if (active < max) {
-			active++
+	return {
+		acquire: async (signal) => {
+			if (active < max) {
+				active++
+				return release
+			}
+			await new Promise<void>((resolve, reject) => {
+				const onAbort = () => {
+					queue.delete(wake)
+					reject(signal?.reason)
+				}
+				const wake = () => {
+					signal?.removeEventListener('abort', onAbort)
+					resolve()
+				}
+				queue.add(wake)
+				signal?.addEventListener('abort', onAbort, { once: true })
+			})
 			return release
+		},
+		available: () => Math.max(0, max - active - queue.size),
+		onAvailable: (cb) => {
+			if (active < max) {
+				cb()
+				return
+			}
+			available.add(cb)
 		}
-		await new Promise<void>((resolve, reject) => {
-			const onAbort = () => {
-				queue.delete(wake)
-				reject(signal?.reason)
-			}
-			const wake = () => {
-				signal?.removeEventListener('abort', onAbort)
-				resolve()
-			}
-			queue.add(wake)
-			signal?.addEventListener('abort', onAbort, { once: true })
-		})
-		return release
 	}
 }
 
@@ -4481,6 +4579,7 @@ type PlannedSlot = {
 			signal: AbortSignal | undefined,
 			trace?: StatementTraceMeta
 		) => Promise<readonly Row[]>
+		sourceName?: string | undefined
 		signal: AbortSignal | undefined
 		spanContext?: OtelSpanContextLike | undefined
 		queryId?: object | undefined
@@ -4617,6 +4716,8 @@ type GroupingSetsPeriod = {
 	plan: ExplicitGroupingSetsPlan
 	/** True when the period provably matches no rows, so nothing need run. */
 	empty: boolean
+	/** Present when a native uncapped `GROUPING SETS` statement can coalesce in `BatchPlanner`. */
+	toBatchRequest?: PlannedSlot['toBatchRequest'] | undefined
 }
 
 const SLOT_NAMES = [
@@ -4659,15 +4760,95 @@ function planPrepared(
 	}
 
 	if (query.groupingSets !== null) {
-		const plan = (target: ResolvedPeriod | null, isEmpty: boolean) => ({
-			period: target,
-			plan: planExplicitGroupingSets(
+		const requestedSets = query.groupingSets
+		const firstSqlMeasure =
+			query.measures.find(
+				(key) => effectiveDataset.measures[key]?.kind !== 'resolved'
+			) ?? sqlMeasures(effectiveDataset, query.measures)[0]
+		const groupedSortBy =
+			query.sort && Object.hasOwn(effectiveDataset.measures, query.sort.by)
+				? query.sort.by
+				: firstSqlMeasure
+		const gsMeasures = sqlMeasures(
+			effectiveDataset,
+			query.measures,
+			groupedSortBy
+		)
+		let sharedBatchInputs:
+			| {
+					tenantKey: string
+					filters: NormalizedQuery['filters']
+					filterKeys: string[]
+					filterNodes: ExprNode[]
+			  }
+			| undefined
+		const getBatchInputs = () => {
+			if (sharedBatchInputs) return sharedBatchInputs
+			const filters = resolvedFilters(query, context.resolvedValues)
+			sharedBatchInputs = {
+				tenantKey: stableJson(scopeKey(prepared.tenant)),
+				filters,
+				filterKeys: filters.map(stableJson),
+				filterNodes: query.filters.map((filter) =>
+					filterNode(effectiveDataset, filter, context)
+				)
+			}
+			return sharedBatchInputs
+		}
+		const plan = (
+			target: ResolvedPeriod | null,
+			isEmpty: boolean
+		): GroupingSetsPeriod => {
+			const gsPlan = planExplicitGroupingSets(
 				prepared,
 				{ ...context, period: target },
 				dialect
-			),
-			empty: isEmpty
-		})
+			)
+			const canBatch =
+				gsPlan.mode === 'native' &&
+				gsPlan.planned.setGids[0] !== -1 &&
+				!gsPlan.planned.statement.perGroupingSetLimit
+			const toBatchRequest: PlannedSlot['toBatchRequest'] | undefined = canBatch
+				? (runtime) => {
+						const { tenantKey, filters, filterKeys, filterNodes } =
+							getBatchInputs()
+						return {
+							...runtime,
+							dataset: effectiveDataset,
+							dialect,
+							query: { ...query, filters },
+							tenant: prepared.tenant,
+							tenantKey,
+							timezone: prepared.timezone,
+							rowScope: prepared.effectiveRowScope,
+							rowScopeKey: prepared.rowScopeKey,
+							currencyKey: prepared.currencyScopeKey,
+							rollupKey: prepared.rollupKey,
+							now: prepared.now,
+							filterKeys,
+							filterNodes,
+							period: target,
+							previous: null,
+							grouped: true,
+							measures: gsMeasures,
+							explicitGroupingSets: {
+								sets: requestedSets,
+								setGids: gsPlan.planned.setGids,
+								totalsGid: gsPlan.planned.totalsGid
+							},
+							metric,
+							commentTags,
+							alone: () => gsPlan.planned.statement
+						}
+					}
+				: undefined
+			return {
+				period: target,
+				plan: gsPlan,
+				empty: isEmpty,
+				...(toBatchRequest && { toBatchRequest })
+			}
+		}
 		return {
 			kind: 'groupingSets',
 			current: plan(period, empty.current),

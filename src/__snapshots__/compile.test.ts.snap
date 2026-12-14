@@ -8,14 +8,14 @@ WHERE ("units"."organizationId" = $2) AND ("statuses"."createdAt" >= '2026-09-07
 `;
 
 exports[`the statements each dialect compiles postgres: groupedAndFiltered 1`] = `
-"SELECT to_char("_cd"."g_week", 'YYYY-MM-DD') AS "g_week", "_cd"."g_placement" AS "g_placement", sum("_cd"."__a0") AS "m_sprays", count(*) FILTER (WHERE "_cd"."__dk" IS NOT NULL) AS "m_units", ((sum("_cd"."__a1"))::double precision / NULLIF(sum("_cd"."__a2"), 0)) AS "m_averageBattery"
+"SELECT to_char("_cd"."g_week", 'YYYY-MM-DD') AS "g_week", "units"."placementType" AS "g_placement", sum("_cd"."__a0") AS "m_sprays", count(*) FILTER (WHERE "_cd"."__dk" IS NOT NULL) AS "m_units", ((sum("_cd"."__a1"))::double precision / NULLIF(sum("_cd"."__a2"), 0)) AS "m_averageBattery"
 FROM (
-SELECT (CASE WHEN ("statuses"."createdAt") < '2026-09-20 22:00:00.000' THEN (CASE WHEN ("statuses"."createdAt") < '2026-09-13 22:00:00.000' THEN (CASE WHEN ("statuses"."createdAt") < '2026-09-06 22:00:00.000' THEN DATE '2026-08-31' ELSE DATE '2026-09-07' END) ELSE DATE '2026-09-14' END) ELSE (CASE WHEN ("statuses"."createdAt") < '2026-09-27 22:00:00.000' THEN DATE '2026-09-21' ELSE DATE '2026-09-28' END) END) AS "g_week", "units"."placementType" AS "g_placement", "statuses"."unitId" AS "__dk", sum("statuses"."sprays") AS "__a0", sum("statuses"."batteryLevel") AS "__a1", count("statuses"."batteryLevel") AS "__a2"
+SELECT (CASE WHEN ("statuses"."createdAt") < '2026-09-20 22:00:00.000' THEN (CASE WHEN ("statuses"."createdAt") < '2026-09-13 22:00:00.000' THEN (CASE WHEN ("statuses"."createdAt") < '2026-09-06 22:00:00.000' THEN DATE '2026-08-31' ELSE DATE '2026-09-07' END) ELSE DATE '2026-09-14' END) ELSE (CASE WHEN ("statuses"."createdAt") < '2026-09-27 22:00:00.000' THEN DATE '2026-09-21' ELSE DATE '2026-09-28' END) END) AS "g_week", "statuses"."unitId" AS "__dk", sum("statuses"."sprays") AS "__a0", sum("statuses"."batteryLevel") AS "__a1", count("statuses"."batteryLevel") AS "__a2"
 FROM "statuses" AS "statuses" INNER JOIN "units" AS "units" ON ("units"."unitId" = "statuses"."unitId")
 WHERE ("units"."organizationId" = $1) AND ("statuses"."createdAt" >= '2026-08-31 22:00:00.000') AND ("statuses"."createdAt" < '2026-09-30 22:00:00.000') AND (("units"."unitId" <> $2) OR ("units"."unitId" IS NULL)) AND (("statuses"."batteryLevel" >= $3) AND ("statuses"."batteryLevel" <= $4))
-GROUP BY 1, 2, 3
-) AS "_cd"
-GROUP BY "_cd"."g_week", "_cd"."g_placement"
+GROUP BY 1, 2
+) AS "_cd" INNER JOIN "units" AS "units" ON ("units"."unitId" = "_cd"."__dk")
+GROUP BY "_cd"."g_week", "units"."placementType"
 ORDER BY "_cd"."g_week" ASC NULLS LAST, "g_placement" ASC NULLS LAST
 LIMIT 21
 -- values: ["tenant-1","u9",10,90]
