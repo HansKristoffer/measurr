@@ -1552,8 +1552,85 @@ describe('SQL engine compiler optimizations', () => {
 		expect(sql).toContain('GROUP BY GROUPING SETS')
 		// date_part('isodow', ...) is deferred onto "_gs_in"."g_weekday" rather than raw inner scan
 		expect(sql).toContain('date_part(\'isodow\', ("_gs_in"."g_weekday"))')
-		// Bounded time-bucket _gs_in carries LIMIT 20001 so Postgres unlocks parallel scans.
-		expect(sql).toContain('LIMIT 20001\n) AS "_gs_in"')
+		// Inner _gs_in MUST NOT carry LIMIT 20001 when non-timeBucket columns (weekday/placement) are present.
+		expect(sql).not.toContain('LIMIT 20001\n) AS "_gs_in"')
+
+		// Pure calendar time-bucket _gs_in ((day), ()) DOES safely carry LIMIT 20001.
+		const pureCalendarStmts = await pg.explainBatch(
+			[
+				{
+					dataset: 'daily',
+					measures: ['sprays'],
+					groupBy: ['day'],
+					limit: 31,
+					totals: false,
+					period: { from: '2026-10-01', to: '2026-10-30' }
+				},
+				{
+					dataset: 'daily',
+					measures: ['sprays'],
+					period: { from: '2026-10-01', to: '2026-10-30' }
+				}
+			],
+			ctx
+		)
+		expect(pureCalendarStmts).toHaveLength(1)
+		expect(pureCalendarStmts[0]?.text).toContain('LIMIT 20001\n) AS "_gs_in"')
+	})
+
+	test('renderHashCountDistinct handles empty groupingSets: [[]] without invalid GROUPING() and preserves ORDER BY / LIMIT / OFFSET', () => {
+		const ev = table<{ id: string; unitId: string; status: string }>('events')
+		const pg = postgresDialect({ timestamps: 'utc' })
+		const emptyGs = pg.compile({
+			from: ev.ref,
+			virtualJoins: [],
+			where: [],
+			select: [
+				{
+					alias: 'm_units',
+					node: {
+						kind: 'aggregate',
+						fn: 'countDistinct',
+						arg: ev.col('unitId').node,
+						where: null
+					}
+				}
+			],
+			groupBy: [],
+			groupingSets: [[]],
+			orderBy: [],
+			limit: null,
+			now: NOW
+		})
+		expect(emptyGs.text).not.toContain('GROUPING()')
+		expect(emptyGs.text).toContain('GROUP BY GROUPING SETS (())')
+
+		const cappedGs = pg.compile({
+			from: ev.ref,
+			virtualJoins: [],
+			where: [],
+			select: [
+				{ alias: 'g_status', node: ev.col('status').node },
+				{
+					alias: 'm_units',
+					node: {
+						kind: 'aggregate',
+						fn: 'countDistinct',
+						arg: ev.col('unitId').node,
+						where: null
+					}
+				}
+			],
+			groupBy: [],
+			groupingSets: [[0], []],
+			orderBy: [{ index: 1, direction: 'desc' }],
+			limit: 10,
+			offset: 5,
+			now: NOW
+		})
+		expect(cappedGs.text).toContain('ORDER BY "m_units" DESC NULLS FIRST')
+		expect(cappedGs.text).toContain('LIMIT 10')
+		expect(cappedGs.text).toContain('OFFSET 5')
 	})
 
 	test('compiles 2-stage hash count(DISTINCT) for GROUPING SETS and defers functionally-determined to-one joins', async () => {

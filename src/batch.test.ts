@@ -1455,4 +1455,244 @@ describe('the planner', () => {
 		expect(rA.totals).toEqual((await analytics.query(qLightA, ctx)).totals)
 		expect(rB.totals).toEqual((await analytics.query(qLightB, ctx)).totals)
 	})
+
+	test('packs explicit groupingSets batches within MAX_GROUPING_SET_COLUMNS to avoid 32-bit gid overflow', async () => {
+		const row = table<{
+			id: string
+			tenantId: string
+			d1: 'a' | 'b'
+			d2: 'a' | 'b'
+			d3: 'a' | 'b'
+			d4: 'a' | 'b'
+			d5: 'a' | 'b'
+			d6: 'a' | 'b'
+			d7: 'a' | 'b'
+			d8: 'a' | 'b'
+			d9: 'a' | 'b'
+			d10: 'a' | 'b'
+			d11: 'a' | 'b'
+			d12: 'a' | 'b'
+			d13: 'a' | 'b'
+			d14: 'a' | 'b'
+			d15: 'a' | 'b'
+			d16: 'a' | 'b'
+			d17: 'a' | 'b'
+			d18: 'a' | 'b'
+		}>('wide')
+		const labels = { a: 'A', b: 'B' } as const
+		const wideDs = defineDataset({
+			key: 'wide',
+			label: 'Wide',
+			description: '18 closed dims',
+			from: row,
+			tenantColumn: row.col('tenantId'),
+			time: null,
+			measures: { n: measure.count({ label: 'N' }) },
+			dimensions: (d) => ({
+				d1: d.enum(row.col('d1'), { label: 'D1', labels }),
+				d2: d.enum(row.col('d2'), { label: 'D2', labels }),
+				d3: d.enum(row.col('d3'), { label: 'D3', labels }),
+				d4: d.enum(row.col('d4'), { label: 'D4', labels }),
+				d5: d.enum(row.col('d5'), { label: 'D5', labels }),
+				d6: d.enum(row.col('d6'), { label: 'D6', labels }),
+				d7: d.enum(row.col('d7'), { label: 'D7', labels }),
+				d8: d.enum(row.col('d8'), { label: 'D8', labels }),
+				d9: d.enum(row.col('d9'), { label: 'D9', labels }),
+				d10: d.enum(row.col('d10'), { label: 'D10', labels }),
+				d11: d.enum(row.col('d11'), { label: 'D11', labels }),
+				d12: d.enum(row.col('d12'), { label: 'D12', labels }),
+				d13: d.enum(row.col('d13'), { label: 'D13', labels }),
+				d14: d.enum(row.col('d14'), { label: 'D14', labels }),
+				d15: d.enum(row.col('d15'), { label: 'D15', labels }),
+				d16: d.enum(row.col('d16'), { label: 'D16', labels }),
+				d17: d.enum(row.col('d17'), { label: 'D17', labels }),
+				d18: d.enum(row.col('d18'), { label: 'D18', labels })
+			})
+		})
+		const pg = createAnalytics({
+			datasets: [wideDs],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			maxGroupBy: 10,
+			now: () => NOW
+		})
+		// Two explicit groupingSets queries with 10 + 8 = 18 distinct columns (> 16 max) must split into 2 statements.
+		const stmts = await pg.explainBatch(
+			[
+				{
+					dataset: 'wide',
+					measures: ['n'],
+					groupBy: [
+						'd1',
+						'd2',
+						'd3',
+						'd4',
+						'd5',
+						'd6',
+						'd7',
+						'd8',
+						'd9',
+						'd10'
+					],
+					groupingSets: [
+						['d1'],
+						['d2'],
+						['d3'],
+						['d4'],
+						['d5'],
+						['d6'],
+						['d7'],
+						['d8'],
+						['d9'],
+						['d10']
+					]
+				},
+				{
+					dataset: 'wide',
+					measures: ['n'],
+					groupBy: ['d11', 'd12', 'd13', 'd14', 'd15', 'd16', 'd17', 'd18'],
+					groupingSets: [
+						['d11'],
+						['d12'],
+						['d13'],
+						['d14'],
+						['d15'],
+						['d16'],
+						['d17'],
+						['d18']
+					]
+				}
+			],
+			ctx
+		)
+		expect(stmts).toHaveLength(2)
+	})
+
+	test('caps open-dimension distinct GROUPING SETS statements with LIMIT and preserves groupBy permutation tie-break order', async () => {
+		const pg = createAnalytics({
+			datasets: [sprays],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			resolvers: {
+				sprays: {
+					spraysPerDay: ({ rows, totals }) => ({
+						rows: rows.map(({ values }) => values.sprays),
+						totals: totals.sprays
+					})
+				}
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			maxLimit: 1000,
+			now: () => NOW
+		})
+		// Open-dimension `unit` (functionally determined by `unitId`, limit >= 100) coalesced
+		// with KPI must carry outer LIMIT 4001 instead of an unbounded scan.
+		const capped = await pg.explainBatch(
+			[
+				{
+					dataset: 'sprays',
+					measures: ['units'],
+					groupBy: ['unit'],
+					totals: false,
+					limit: 200,
+					period: { from: '2026-10-01', to: '2026-10-07' }
+				},
+				{
+					dataset: 'sprays',
+					measures: ['units'],
+					period: { from: '2026-10-01', to: '2026-10-07' }
+				}
+			],
+			ctx
+		)
+		expect(capped).toHaveLength(1)
+		expect(capped[0]?.text).toContain('LIMIT 4001')
+
+		// Different `groupBy` permutations on `countDistinct` preserve each caller's own tie-break order.
+		const { analytics } = counting()
+		const batch = analytics.batch()
+		const qAB = {
+			dataset: 'orders' as const,
+			measures: ['customers'] as const,
+			groupBy: ['status', 'size'] as const,
+			totals: false,
+			sort: { by: 'customers' as const, direction: 'desc' as const },
+			period: { from: '2026-10-01', to: '2026-10-07' } as const
+		}
+		const qBA = {
+			dataset: 'orders' as const,
+			measures: ['customers'] as const,
+			groupBy: ['size', 'status'] as const,
+			totals: false,
+			sort: { by: 'customers' as const, direction: 'desc' as const },
+			period: { from: '2026-10-01', to: '2026-10-07' } as const
+		}
+		const [rAB, rBA] = await Promise.all([
+			analytics.query(qAB, ctx, { batch }),
+			analytics.query(qBA, ctx, { batch })
+		])
+		expect(rAB.rows).toEqual((await analytics.query(qAB, ctx)).rows)
+		expect(rBA.rows).toEqual((await analytics.query(qBA, ctx)).rows)
+	})
+
+	test('syntheticPeriodForSpan reflects merged span bounds so oversized contiguous hourly timeBuckets do not exceed MAX_GROUPING_SET_ROWS', async () => {
+		const ev = table<{ id: string; tenantId: string; createdAt: Date }>(
+			'events'
+		)
+		const hourlyDs = defineDataset({
+			key: 'events',
+			label: 'Events',
+			description: 'Hourly timeBucket dataset',
+			from: ev,
+			tenantColumn: ev.col('tenantId'),
+			time: {
+				created: { column: ev.col('createdAt'), label: 'Created' }
+			},
+			measures: { count: measure.count({ label: 'Count' }) },
+			dimensions: (d) => ({
+				hourBucket: d.timeBucket('created', 'hour')
+			})
+		})
+		const pg = createAnalytics({
+			datasets: [hourlyDs],
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: Ctx) => c.tenantId,
+			maxLimit: 1000,
+			now: () => NOW
+		})
+		// Two contiguous 25-day hourly timeBucket queries = 1,200 buckets (> MAX_GROUPING_SET_ROWS=1000)
+		// plus a KPI: must NOT cram 1,200 hourly buckets into a single GROUPING SETS scan.
+		const stmts = await pg.explainBatch(
+			[
+				{
+					dataset: 'events',
+					measures: ['count'],
+					groupBy: ['hourBucket'],
+					limit: 1000,
+					totals: false,
+					period: { from: '2026-09-01', to: '2026-09-25' }
+				},
+				{
+					dataset: 'events',
+					measures: ['count'],
+					groupBy: ['hourBucket'],
+					limit: 1000,
+					totals: false,
+					period: { from: '2026-09-26', to: '2026-10-20' }
+				},
+				{
+					dataset: 'events',
+					measures: ['count'],
+					period: { from: '2026-09-01', to: '2026-09-25' }
+				}
+			],
+			ctx
+		)
+		expect(stmts.some((s) => s.text.includes('GROUPING SETS'))).toBe(false)
+	})
 })

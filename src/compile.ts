@@ -860,12 +860,15 @@ class RenderContext {
 			const format = r.formatTimeBucket
 
 			const indexes = [...groupedIndexSet]
-			const groupedRaw = indexes.map(
-				(index) => outerGroupExprs.get(index) as string
-			)
-			const mask =
-				r.groupingMask?.(groupedRaw) ?? `GROUPING(${groupedRaw.join(', ')})`
-			const outerCols: string[] = [`${mask} AS ${gid}`]
+			const outerCols: string[] = []
+			if (indexes.length > 0) {
+				const groupedRaw = indexes.map(
+					(index) => outerGroupExprs.get(index) as string
+				)
+				const mask =
+					r.groupingMask?.(groupedRaw) ?? `GROUPING(${groupedRaw.join(', ')})`
+				outerCols.push(`${mask} AS ${gid}`)
+			}
 
 			for (let i = 0; i < select.length; i++) {
 				const item = select[i] as SelectItem
@@ -895,7 +898,7 @@ class RenderContext {
 				`GROUP BY GROUPING SETS (${sets.join(', ')})`
 			]
 
-			if (perSet) {
+			if (perSet && indexes.length > 0) {
 				const cap = Math.trunc(perSet.limit)
 				const order = perSet.orderBy.map((t) => orderTerm(t))
 				const [gs, lim, rn] = ['_gs', '_lim', '__rn'].map((name) =>
@@ -926,6 +929,23 @@ class RenderContext {
 					`) AS ${lim}`,
 					`WHERE ${lim}.${rn} <= ${cap}`
 				]
+			} else {
+				if (statement.orderBy.length > 0) {
+					lines.push(
+						`ORDER BY ${statement.orderBy
+							.map((t) =>
+								deferredBuckets.has(t.index) && !outerOnlyGroups.has(t.index)
+									? orderTerm(t, cd)
+									: orderTerm(t)
+							)
+							.join(', ')}`
+					)
+				}
+				if (statement.limit !== null) {
+					lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+				}
+				const offset = statement.offset ?? 0
+				if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
 			}
 			return lines
 		}
@@ -1161,10 +1181,18 @@ class RenderContext {
 			stage.deferredJoinClauses.length > 0
 				? ` ${stage.deferredJoinClauses.join(' ')}`
 				: ''
-		const innerLines =
-			statement.parallelGroupingSets && deferredBuckets.size > 0
-				? [...stage.innerLines, 'LIMIT 20001']
-				: stage.innerLines
+		// Only bound `_gs_in` with LIMIT 20001 when EVERY inner GROUP BY column is a calendar-
+		// bounded time bucket (no deferred FK joins, no raw timePart/enum widening) so truncation
+		// is mathematically impossible while Postgres still unlocks parallel scans over expressions.
+		const pureCalendarInner =
+			Boolean(statement.parallelGroupingSets) &&
+			!perSet &&
+			stage.deferredJoinClauses.length === 0 &&
+			deferredBuckets.size > 0 &&
+			groupedIndexSet.size === deferredBuckets.size
+		const innerLines = pureCalendarInner
+			? [...stage.innerLines, 'LIMIT 20001']
+			: stage.innerLines
 		let lines = [
 			`SELECT ${outerCols.join(', ')}`,
 			'FROM (',
@@ -1202,8 +1230,17 @@ class RenderContext {
 				`) AS ${lim}`,
 				`WHERE ${lim}.${rn} <= ${cap}`
 			]
-		} else if (statement.limit !== null) {
-			lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+		} else {
+			if (statement.orderBy.length > 0) {
+				lines.push(
+					`ORDER BY ${statement.orderBy.map((t) => orderTerm(t)).join(', ')}`
+				)
+			}
+			if (statement.limit !== null) {
+				lines.push(`LIMIT ${Math.trunc(statement.limit)}`)
+			}
+			const offset = statement.offset ?? 0
+			if (offset > 0) lines.push(`OFFSET ${Math.trunc(offset)}`)
 		}
 		return lines
 	}

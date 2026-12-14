@@ -27,7 +27,7 @@ import {
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
 import { canonicalTableRef, type ExprNode, hasExists, walk } from './expr.js'
-import type { ResolvedPeriod } from './period.js'
+import { type ResolvedPeriod, localDate } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
 	GROUPING_PREVIOUS_COUNT,
@@ -137,6 +137,8 @@ export type BatchRequest = {
 }
 
 export type BatchBackpressure = {
+	/** Identity key of the underlying concurrency limiter (pools aliased source names together). */
+	limiterKey?: (source: string) => unknown
 	/** Number of immediately free concurrency slots for `source` (`0` when saturated). */
 	available: (source: string) => number
 	/** Invokes `cb` once when `source` frees a concurrency slot. */
@@ -672,7 +674,7 @@ export class BatchPlanner {
 	private readonly tracing: AnalyticsTracing | null
 	private readonly dispatchOrigin: ContextDispatcher | null
 	private readonly backpressure: BatchBackpressure | null
-	private readonly waitingSources = new Set<string>()
+	private readonly waitingSources = new Set<unknown>()
 
 	constructor(
 		tracing?: AnalyticsTracing | null,
@@ -914,11 +916,15 @@ export class BatchPlanner {
 		// When a source's concurrency semaphore is saturated (`available === 0`), keep its newly
 		// arrived entries buffered until a slot frees up so staggered dashboard arrivals coalesce
 		// instead of waiting separately in a FIFO queue. Free sources flush immediately.
+		const limiterKeyOf = (src: string): unknown =>
+			this.backpressure?.limiterKey?.(src) ?? src
 		const waitForSource = (src: string) => {
-			if (!this.backpressure || this.waitingSources.has(src)) return
-			this.waitingSources.add(src)
+			if (!this.backpressure) return
+			const key = limiterKeyOf(src)
+			if (this.waitingSources.has(key)) return
+			this.waitingSources.add(key)
 			this.backpressure.onAvailable(src, () => {
-				this.waitingSources.delete(src)
+				this.waitingSources.delete(key)
 				this.scheduleFlush()
 			})
 		}
@@ -995,11 +1001,20 @@ export class BatchPlanner {
 			activeDispatchCollector = prevCollector
 		}
 
-		const bySource = new Map<string | undefined, PlannedDispatch[]>()
+		const byLimiter = new Map<
+			unknown,
+			{ repSource: string | undefined; items: PlannedDispatch[] }
+		>()
 		for (const item of collected) {
-			pushTo(bySource, item.sourceName, item)
+			const key = item.sourceName ? limiterKeyOf(item.sourceName) : undefined
+			let group = byLimiter.get(key)
+			if (!group) {
+				group = { repSource: item.sourceName, items: [] }
+				byLimiter.set(key, group)
+			}
+			group.items.push(item)
 		}
-		for (const [src, items] of bySource) {
+		for (const { repSource: src, items } of byLimiter.values()) {
 			if (!src) {
 				for (const item of items) item.dispatch()
 				continue
@@ -1019,7 +1034,15 @@ export class BatchPlanner {
 				if (!overflow) continue
 				for (const entry of overflow.entries) reenqueue(entry)
 			}
-			waitForSource(src)
+			if (launch > 0 && this.backpressure.available(src) > 0) {
+				// Traced `onDispatch` acquires semaphore slots on a microtask; register after those
+				// microtasks run so we don't trigger a spurious immediate re-flush.
+				queueMicrotask(() => {
+					if (this.pending.length > 0) waitForSource(src)
+				})
+			} else {
+				waitForSource(src)
+			}
 		}
 	}
 
@@ -1348,14 +1371,12 @@ export class BatchPlanner {
 		for (const group of byBase.values()) {
 			const clusters = clusterContiguousEntries(group)
 			for (const cluster of clusters) {
-				if (cluster.entries.length === 1) {
-					runSolo(cluster.entries[0] as PendingEntry)
-				} else {
-					this.runMultiSetCluster(
-						cluster.span,
-						cluster.entries,
-						'grouping_sets'
-					)
+				for (const sub of packByGroupingColumns(cluster.entries)) {
+					if (sub.length === 1) {
+						runSolo(sub[0] as PendingEntry)
+					} else {
+						this.runMultiSetCluster(cluster.span, sub, 'grouping_sets')
+					}
 				}
 			}
 		}
@@ -1502,34 +1523,7 @@ export class BatchPlanner {
 	 * as an ungrouped scan, a plain `GROUP BY` scan, or a 2-stage `GROUPING SETS` scan.
 	 */
 	private runDistinctCluster(span: Span, entries: PendingEntry[]): void {
-		// Pack entries into column-budgeted sub-clusters (<= MAX_GROUPING_SET_COLUMNS).
-		const subClusters: PendingEntry[][] = []
-		const subDimCols: { dims: string[]; cols: number }[] = []
-
-		for (const entry of entries) {
-			const req = entry.request
-			const entryDims = allGroupDimsOf(req)
-			let placed = false
-			for (let i = 0; i < subClusters.length; i++) {
-				const meta = subDimCols[i] as { dims: string[]; cols: number }
-				const added = entryDims.filter((d) => !meta.dims.includes(d))
-				const addedCols = groupColumns(req.dataset, added, req.timezone).select
-					.length
-				if (meta.cols + addedCols <= MAX_GROUPING_SET_COLUMNS) {
-					meta.dims.push(...added)
-					meta.cols += addedCols
-					subClusters[i]?.push(entry)
-					placed = true
-					break
-				}
-			}
-			if (!placed) {
-				const cols = groupColumns(req.dataset, entryDims, req.timezone).select
-					.length
-				subClusters.push([entry])
-				subDimCols.push({ dims: [...entryDims], cols })
-			}
-		}
+		const subClusters = packByGroupingColumns(entries)
 
 		for (const sub of subClusters) {
 			if (sub.length === 1) {
@@ -1567,16 +1561,21 @@ export class BatchPlanner {
 					'multi_pass'
 				)
 			} else if (!hasExplicit && setKeys.size === 1) {
-				// All entries share the exact same single `groupBy`.
+				// All entries share the same grouping dimension set; only use `runGroupedSlot`
+				// when their `groupBy` order also matches (so SQL tie-break order stays exact).
 				const anchor = sub[0]?.request
 				if (!anchor) continue
+				const anchorGroupBy = JSON.stringify(anchor.query.groupBy)
+				const sameGroupOrder = sub.every(
+					(e) => JSON.stringify(e.request.query.groupBy) === anchorGroupBy
+				)
 				const allExact = sub.every((e) => {
 					const s = spanOf(e.request)
 					return s.startMs === span.startMs && s.endMs === span.endMs
 				})
-				if (allExact) {
+				if (sameGroupOrder && allExact) {
 					this.runGroupedSlot(sub, 'multi_pass')
-				} else {
+				} else if (sameGroupOrder) {
 					this.runSlicedGroupedCluster(
 						{
 							span,
@@ -1585,6 +1584,8 @@ export class BatchPlanner {
 						},
 						'multi_pass'
 					)
+				} else {
+					this.runMultiSetCluster(span, sub, 'multi_pass')
 				}
 			} else {
 				this.runMultiSetCluster(span, sub, 'multi_pass')
@@ -1697,6 +1698,16 @@ export class BatchPlanner {
 			columns.select.push(ROW_COUNT)
 		}
 
+		const scanPeriod = syntheticPeriodForSpan(span, anchor)
+		const openDims = openDimensionsOf(
+			dataset,
+			groupDims,
+			scanPeriod,
+			anchor.query.time
+		)
+		const hasOpen = openDims.length > 0
+		const openCap = hasOpen ? MAX_OPEN_GROUPING_SET_ROWS : null
+
 		const deferrableJoins = deferrableRelationTables(dataset)
 		const statement = withComment(
 			{
@@ -1722,7 +1733,7 @@ export class BatchPlanner {
 				groupBy: [],
 				groupingSets: finalSets,
 				orderBy: [],
-				limit: null,
+				limit: openCap !== null ? openCap + 1 : null,
 				now: anchor.now,
 				...(deferrableJoins.length > 0 && { deferrableJoins })
 			},
@@ -1735,6 +1746,11 @@ export class BatchPlanner {
 			entries,
 			(signal, trace) => anchor.execute(statement, signal, trace),
 			(entry, rows) => {
+				if (openCap !== null && rows.length > openCap) {
+					return onDispatch(entry.request.dispatch, () =>
+						runAlone(entry.request, entry.request.signal, true)
+					)
+				}
 				const req = entry.request
 				const meta = demuxMeta.get(entry)
 				if (!meta) return []
@@ -2373,6 +2389,7 @@ export class BatchPlanner {
 			if (!anchor) continue
 
 			const lead = anchor
+			const initialSpanWidth = bucket.span.endMs - bucket.span.startMs
 			let span = bucket.span
 			let scanPeriod = syntheticPeriodForSpan(span, lead)
 			const shared = bucket.commonKeys
@@ -2610,8 +2627,10 @@ export class BatchPlanner {
 							continue
 						}
 						const union = unionSpans(span, reqSpan)
-						const curWidth = span.endMs - span.startMs
-						if (curWidth <= 0 || union.endMs - union.startMs > curWidth * 1.5) {
+						if (
+							initialSpanWidth <= 0 ||
+							union.endMs - union.startMs > initialSpanWidth * 1.5
+						) {
 							continue
 						}
 						const nextPeriod = syntheticPeriodForSpan(union, lead)
@@ -3352,14 +3371,54 @@ function syntheticPeriodForSpan(
 	if (!Number.isFinite(span.startMs) || !Number.isFinite(span.endMs)) {
 		return null
 	}
+	const start = new Date(span.startMs)
+	const end = new Date(span.endMs)
+	const inclusiveEnd = new Date(Math.max(span.startMs, span.endMs - 1))
 	return {
-		from: lead.period?.from ?? '1970-01-01',
-		to: lead.period?.to ?? '1970-01-01',
-		start: new Date(span.startMs),
-		end: new Date(span.endMs),
+		from: localDate(start, lead.timezone),
+		to: localDate(inclusiveEnd, lead.timezone),
+		start,
+		end,
 		days: Math.max(1, Math.round((span.endMs - span.startMs) / 86_400_000)),
 		timezone: lead.timezone
 	}
+}
+
+/**
+ * Packs entries into sub-clusters whose union of grouping SQL columns fits within
+ * `MAX_GROUPING_SET_COLUMNS` (preventing 32-bit `GROUPING(...)` bitmask overflow).
+ */
+function packByGroupingColumns(
+	entries: readonly PendingEntry[]
+): PendingEntry[][] {
+	const subClusters: PendingEntry[][] = []
+	const subDimCols: { dims: string[]; cols: number }[] = []
+
+	for (const entry of entries) {
+		const req = entry.request
+		const entryDims = allGroupDimsOf(req)
+		let placed = false
+		for (let i = 0; i < subClusters.length; i++) {
+			const meta = subDimCols[i] as { dims: string[]; cols: number }
+			const added = entryDims.filter((d) => !meta.dims.includes(d))
+			const addedCols = groupColumns(req.dataset, added, req.timezone).select
+				.length
+			if (meta.cols + addedCols <= MAX_GROUPING_SET_COLUMNS) {
+				meta.dims.push(...added)
+				meta.cols += addedCols
+				subClusters[i]?.push(entry)
+				placed = true
+				break
+			}
+		}
+		if (!placed) {
+			const cols = groupColumns(req.dataset, entryDims, req.timezone).select
+				.length
+			subClusters.push([entry])
+			subDimCols.push({ dims: [...entryDims], cols })
+		}
+	}
+	return subClusters
 }
 
 /**

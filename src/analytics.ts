@@ -1589,6 +1589,8 @@ export function createAnalytics<
 	const backpressure: BatchBackpressure | undefined =
 		limiterByName.size > 0
 			? {
+					limiterKey: (sourceName) =>
+						limiterByName.get(sourceName) ?? sourceName,
 					available: (sourceName) =>
 						limiterByName.get(sourceName)?.available() ??
 						Number.POSITIVE_INFINITY,
@@ -2747,11 +2749,18 @@ export function createAnalytics<
 			metric: explicitMetric,
 			useRollups = true
 		} = queryOptions
-		const ambient =
-			queryOptions.batch === undefined ? currentBatchScope() : undefined
+		const rawAmbient = currentBatchScope()
+		const ownAmbient =
+			rawAmbient && batches.has(rawAmbient.batch) ? rawAmbient : undefined
 		const metric =
 			explicitMetric ??
-			(ambient && batches.has(ambient.batch) ? ambient.metric : undefined)
+			(ownAmbient &&
+			(queryOptions.batch === undefined ||
+				(queryOptions.batch as unknown) === ownAmbient.batch)
+				? ownAmbient.metric
+				: undefined)
+		const hasBatch =
+			queryOptions.batch !== undefined || ownAmbient !== undefined
 		const bypassCache = Boolean(rawBypassCache) || !useRollups
 		const onCacheStatus = (
 			queryOptions as { [ON_CACHE_STATUS]?: (cached: boolean) => void }
@@ -2912,7 +2921,7 @@ export function createAnalytics<
 						'measurr.operation': 'query',
 						...(dataset !== null && { 'measurr.dataset': dataset }),
 						...(metric !== undefined && { 'measurr.metric': metric }),
-						...(queryOptions.batch !== undefined && { 'measurr.batch': true }),
+						...(hasBatch && { 'measurr.batch': true }),
 						...(bypassCache && { 'measurr.bypass_cache': true }),
 						...tracing.callAttributes(
 							{
