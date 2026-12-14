@@ -1,5 +1,18 @@
 # Changelog
 
+## [1.1.2](https://github.com/HansKristoffer/measurr/compare/v1.1.1...v1.1.2) (2026-12-14)
+
+
+### Bug Fixes
+
+* harden grouping-set bounds, column packing, distinct caps, and backpressure accounting ([3c52d3c](https://github.com/HansKristoffer/measurr/commit/3c52d3c5ec9a5c1d264b312e894223597a73b834))
+
+
+### Performance Improvements
+
+* ambient batching, 2-stage distinct grouping sets, cross-period coalescing, and LPT backpressure scheduling ([71379d4](https://github.com/HansKristoffer/measurr/commit/71379d45b96166782ad0a89c017116e169634c24))
+* ambient batching, 2-stage distinct grouping sets, cross-period coalescing, and LPT backpressure scheduling ([778e765](https://github.com/HansKristoffer/measurr/commit/778e7651b302b3c5c3f4ec0c5e892a6a9da29e42))
+
 ## [1.1.1](https://github.com/HansKristoffer/measurr/compare/v1.1.0...v1.1.1) (2026-12-13)
 
 
