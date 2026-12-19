@@ -287,6 +287,23 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 			unit === 'hour'
 				? `to_char(${col}, 'YYYY-MM-DD"T"HH24:00')`
 				: `to_char(${col}, 'YYYY-MM-DD')`,
+		bucketIndex: (unit, expr, firstBucket, timezone, dateOnly, bounds) => {
+			const localDateExpr = dateOnly
+				? `(${expr})::date`
+				: `(${local(expr, timezone, bounds)})::date`
+			switch (unit) {
+				case 'day':
+					return `(${localDateExpr} - DATE ${stringLiteral(firstBucket)})`
+				case 'week':
+					return `((${localDateExpr} - DATE ${stringLiteral(firstBucket)}) / 7)`
+				case 'month': {
+					const year = Number(firstBucket.slice(0, 4))
+					const month = Number(firstBucket.slice(5, 7))
+					const startYm = year * 12 + month
+					return `((EXTRACT(YEAR FROM ${localDateExpr})::integer * 12 + EXTRACT(MONTH FROM ${localDateExpr})::integer) - ${startYm})`
+				}
+			}
+		},
 		timePart: (part, expr, timezone, dateOnly, bounds) =>
 			dateOnly
 				? `CAST(date_part('${part}', (${expr})::date) AS integer)`
@@ -301,6 +318,7 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 			pivotExistsFilters: true,
 			comparisonUnion: true,
 			hashCountDistinct: true,
+			bucketDistinctBitmask: true,
 			semiJoinLookup: true
 		},
 		compile: (statement) => renderStatement(statement, renderer),

@@ -16,6 +16,8 @@
  *    scan without widening the scanned row set.
  */
 import {
+	type BucketDistinctBitmask,
+	type BucketPivot,
 	COMPARISON_PART_ALIAS,
 	type Dialect,
 	GROUPING_MASK_ALIAS,
@@ -27,7 +29,7 @@ import {
 } from './compile.js'
 import type { AnyDataset } from './dataset.js'
 import { canonicalTableRef, type ExprNode, hasExists, walk } from './expr.js'
-import { type ResolvedPeriod, localDate } from './period.js'
+import { type ResolvedPeriod, bucketStarts, localDate } from './period.js'
 import {
 	GROUPING_CURRENT_COUNT,
 	GROUPING_PREVIOUS_COUNT,
@@ -36,12 +38,15 @@ import {
 	ROW_COUNT,
 	type Tenant,
 	addComparisonColumns,
+	allTenants,
 	and,
 	baseWhere,
+	bucketBounds,
 	canonicalJson,
 	columnAlias,
 	currencyCarrierMap,
 	deferrableRelationTables,
+	fieldZone,
 	groupColumns,
 	groupingSets,
 	isOnePass,
@@ -54,6 +59,7 @@ import {
 	planComparisonUnion,
 	planQuery,
 	previousRow,
+	resolvedSort,
 	rollupRawTotals,
 	sortRawRows,
 	timeBound,
@@ -132,8 +138,29 @@ export type BatchRequest = {
 	dispatch?: ContextDispatcher | undefined
 	/** Source name in `createAnalytics({ sources })`, used for concurrency-aware backpressure batching. */
 	sourceName?: string | undefined
+	/** Internal time-bucket distinct bitmask half created by decomposing a grouped distinct scan. */
+	bucketBitmask?: BucketBitmaskRequest | undefined
+	/** Internal hint: caller's recombiner performs final `sortRawRows`, so avoid sorting twice. */
+	skipSort?: boolean | undefined
 	/** Builds the standalone statement (used when uncoalesced or on shared failure retry). */
 	alone: () => SelectStatement
+}
+
+type BucketBitmaskSpec = {
+	readonly alias: string
+	readonly unit: 'day' | 'week' | 'month'
+	readonly timeExpr: ExprNode
+	readonly timezone: string
+	readonly dateOnly: boolean
+	readonly firstBucket: string
+	readonly bucketCount: number
+	readonly where: ExprNode | null
+	readonly presenceOnly?: boolean | undefined
+}
+
+type BucketBitmaskRequest = {
+	readonly distinctArg: ExprNode
+	readonly specs: readonly BucketBitmaskSpec[]
 }
 
 export type BatchBackpressure = {
@@ -191,6 +218,13 @@ function requestJoinList(
 	if (req.rowScope) nodes.push(req.rowScope)
 	if (req.dataset.scope) nodes.push(req.dataset.scope)
 	if (req.dataset.tenantColumn) nodes.push(req.dataset.tenantColumn)
+	if (req.bucketBitmask) {
+		nodes.push(req.bucketBitmask.distinctArg)
+		for (const spec of req.bucketBitmask.specs) {
+			nodes.push(spec.timeExpr)
+			if (spec.where) nodes.push(spec.where)
+		}
+	}
 	if (
 		req.dataset.currencyColumn &&
 		moneyLeafMeasures(req.dataset, req.measures).length > 0
@@ -234,7 +268,9 @@ function requestJoinSignature(req: BatchRequest): string {
  *   when their measure sets match identically.
  */
 function multiPassSignature(req: BatchRequest): string {
-	let distinctKey: string | null = null
+	let distinctKey: string | null = req.bucketBitmask
+		? canonicalJson(req.bucketBitmask.distinctArg)
+		: null
 	let hashEligible = true
 	for (const m of req.measures) {
 		walk(measureNode(req.dataset, m), (node) => {
@@ -1072,6 +1108,10 @@ export class BatchPlanner {
 				comparisonUnionEntries.push(entry)
 				continue
 			}
+			if (entry.request.bucketBitmask) {
+				multiPassPool.push(entry)
+				continue
+			}
 			const onePass = measures.filter((m) => isOnePass(dataset, m, dialect))
 			if (explicitGroupingSets) {
 				if (onePass.length === measures.length) {
@@ -1087,7 +1127,13 @@ export class BatchPlanner {
 				const multiPass = measures.filter((m) => !onePass.includes(m))
 				mixed.push({ entry, onePass, multiPass })
 			} else {
-				multiPassPool.push(entry)
+				const decomposed = tryDecomposeBucketBitmask(entry)
+				if (decomposed) {
+					if (decomposed.halfA) coalesceable.push(decomposed.halfA)
+					multiPassPool.push(decomposed.halfB)
+				} else {
+					multiPassPool.push(entry)
+				}
 			}
 		}
 		if (onePassExplicitGs.length > 0) {
@@ -1126,7 +1172,7 @@ export class BatchPlanner {
 		}
 
 		if (coalesceable.length + comparisonUnionEntries.length < 2) {
-			for (const entry of coalesceable) runSolo(entry)
+			for (const entry of coalesceable) this.runBucketPivotOrSolo(entry)
 			for (const entry of comparisonUnionEntries) runSolo(entry)
 			return
 		}
@@ -1479,7 +1525,10 @@ export class BatchPlanner {
 	 * without widening their grain to time-series dimensions like `day`.
 	 */
 	private coalesceDistinctPool(entries: PendingEntry[]): void {
-		const byGrain = new Map<string, PendingEntry[]>()
+		const byGrain = new Map<
+			string,
+			{ entries: PendingEntry[]; hasNonFd: boolean }
+		>()
 		for (const entry of entries) {
 			const req = entry.request
 			const sig = multiPassSignature(req)
@@ -1503,11 +1552,32 @@ export class BatchPlanner {
 				nonFdDims,
 				isolation
 			])
-			pushTo(byGrain, key, entry)
+			let bucket = byGrain.get(key)
+			if (!bucket) {
+				bucket = { entries: [], hasNonFd: nonFdDims.length > 0 }
+				byGrain.set(key, bucket)
+			}
+			bucket.entries.push(entry)
 		}
 
-		for (const grainEntries of byGrain.values()) {
-			const clusters = clusterContiguousEntries(grainEntries)
+		// Always coalesce strictly overlapping periods (shared row scans). For broad multi-tenant
+		// or platform-wide distinct scans, avoid merging disjoint touching periods on non-FD
+		// grains (e.g. time-series `day`/`week`) or spans wider than 62 days: splitting lets
+		// Postgres keep inner HashAggregates in memory, use Bitmap Index Scans, execute periods in
+		// parallel, and avoid hitting outer `maxLimit` truncation retries. Narrow single/few-tenant
+		// queries stay merged to save statement round-trips.
+		const MAX_BROAD_DISJOINT_FD_SPAN_MS = 62 * 86_400_000
+		for (const { entries: grainEntries, hasNonFd } of byGrain.values()) {
+			const sampleTenant = grainEntries[0]?.request.tenant
+			const broad =
+				sampleTenant === allTenants ||
+				(Array.isArray(sampleTenant) && sampleTenant.length > 5)
+			const maxDisjointSpanMs = !broad
+				? Number.POSITIVE_INFINITY
+				: hasNonFd
+					? 0
+					: MAX_BROAD_DISJOINT_FD_SPAN_MS
+			const clusters = clusterContiguousEntries(grainEntries, maxDisjointSpanMs)
 			for (const cluster of clusters) {
 				if (cluster.entries.length === 1) {
 					runSolo(cluster.entries[0] as PendingEntry)
@@ -1573,7 +1643,8 @@ export class BatchPlanner {
 					const s = spanOf(e.request)
 					return s.startMs === span.startMs && s.endMs === span.endMs
 				})
-				if (sameGroupOrder && allExact) {
+				const hasBitmasks = sub.some((e) => Boolean(e.request.bucketBitmask))
+				if (sameGroupOrder && allExact && !hasBitmasks) {
 					this.runGroupedSlot(sub, 'multi_pass')
 				} else if (sameGroupOrder) {
 					this.runSlicedGroupedCluster(
@@ -1616,6 +1687,7 @@ export class BatchPlanner {
 		const groups = groupColumns(dataset, groupDims, anchor.timezone)
 		const sets = groupingSets(groups)
 		const columns = measureColumns(dataset, [...groups.select])
+		const bitmasks = createBitmaskCollector()
 
 		const emptySharedGid = sets.register([])
 		let usesEmptySet = false
@@ -1668,6 +1740,7 @@ export class BatchPlanner {
 				})
 			} else if (req.grouped) {
 				const sharedGid = sets.register(req.query.groupBy)
+				bitmasks.add(req, slice, projection, sharedGid)
 				demuxMeta.set(entry, {
 					projection,
 					countCol,
@@ -1680,6 +1753,7 @@ export class BatchPlanner {
 				})
 			} else {
 				usesEmptySet = true
+				bitmasks.add(req, slice, projection, emptySharedGid)
 				demuxMeta.set(entry, {
 					projection,
 					countCol: null,
@@ -1735,7 +1809,8 @@ export class BatchPlanner {
 				orderBy: [],
 				limit: openCap !== null ? openCap + 1 : null,
 				now: anchor.now,
-				...(deferrableJoins.length > 0 && { deferrableJoins })
+				...(deferrableJoins.length > 0 && { deferrableJoins }),
+				...bitmasks.finish()
 			},
 			entries.some((e) => e.request.commentTags),
 			dataset.key,
@@ -1801,6 +1876,7 @@ export class BatchPlanner {
 					}
 					out.push(projected)
 				}
+				if (req.bucketBitmask) return out.slice(0, req.query.limit + 1)
 				return sortRawRows(req.dataset, req.query, out, req.dialect).slice(
 					0,
 					req.query.limit + 1
@@ -1844,7 +1920,7 @@ export class BatchPlanner {
 
 		for (const groupEntries of byGroup.values()) {
 			if (groupEntries.length === 1) {
-				runSolo(groupEntries[0] as PendingEntry)
+				this.runBucketPivotOrSolo(groupEntries[0] as PendingEntry)
 				continue
 			}
 
@@ -1922,7 +1998,24 @@ export class BatchPlanner {
 			}
 
 			// Merge contiguous finite-span clusters with identical filters (e.g. current + previous
-			// period calls from `resolve` metrics with `compareToPrevious: true`).
+			// period calls from `resolve` metrics with `compareToPrevious: true`). On unscoped
+			// platform-wide (`allTenants`) queries grouping by both a time bucket and an open
+			// dimension, disjoint periods share zero output keys and risk doubling past `limit`,
+			// so only merge strictly overlapping spans there.
+			const sampleReq = groupEntries[0]?.request
+			const skipDisjointTimeOpen = Boolean(
+				sampleReq &&
+					sampleReq.tenant === allTenants &&
+					sampleReq.query.groupBy.some(
+						(d) => sampleReq.dataset.dimensions[d]?.kind === 'timeBucket'
+					) &&
+					openDimensionsOf(
+						sampleReq.dataset,
+						sampleReq.query.groupBy,
+						sampleReq.period,
+						sampleReq.query.time
+					).length > 0
+			)
 			let mergedContiguous = true
 			while (mergedContiguous) {
 				mergedContiguous = false
@@ -1934,6 +2027,7 @@ export class BatchPlanner {
 						if (!b || hasDisjunctionGuard(b.entries, b.commonKeys)) continue
 						if (!sameStringSet(a.commonKeys, b.commonKeys)) continue
 						if (!spansContiguous(a.span, b.span)) continue
+						if (skipDisjointTimeOpen && !spansOverlap(a.span, b.span)) continue
 						const combined = [...a.entries, ...b.entries]
 						const anySmallUnbounded = combined.some(
 							(e) =>
@@ -1952,7 +2046,7 @@ export class BatchPlanner {
 
 			for (const cluster of clusters) {
 				if (cluster.entries.length === 1) {
-					runSolo(cluster.entries[0] as PendingEntry)
+					this.runBucketPivotOrSolo(cluster.entries[0] as PendingEntry)
 					continue
 				}
 				const allExact = cluster.entries.every((e) => {
@@ -2019,6 +2113,7 @@ export class BatchPlanner {
 
 		const groups = groupColumns(dataset, anchor.query.groupBy, anchor.timezone)
 		const columns = measureColumns(dataset, [...groups.select])
+		const bitmasks = createBitmaskCollector()
 		const slices = entries.map((entry, i) =>
 			sliceOf(entry.request, extras[i] ?? [], span)
 		)
@@ -2032,15 +2127,14 @@ export class BatchPlanner {
 			const countCol =
 				slice.current.length > 0 ? columns.countWhere(and(slice.current)) : null
 			countCols.set(entry, countCol)
-			projections.set(
-				entry,
-				addSlice(
-					columns,
-					entry.request.measures,
-					slice,
-					Boolean(entry.request.rollupHelpers)
-				)
+			const projection = addSlice(
+				columns,
+				entry.request.measures,
+				slice,
+				Boolean(entry.request.rollupHelpers)
 			)
+			bitmasks.add(entry.request, slice, projection)
+			projections.set(entry, projection)
 		}
 		if (columns.select.length === groups.select.length) {
 			columns.select.push(ROW_COUNT)
@@ -2057,7 +2151,8 @@ export class BatchPlanner {
 				orderBy: [],
 				limit: maxLimit + 1,
 				now: anchor.now,
-				...(deferrableJoins.length > 0 && { deferrableJoins })
+				...(deferrableJoins.length > 0 && { deferrableJoins }),
+				...bitmasks.finish()
 			},
 			entries.some((e) => e.request.commentTags),
 			dataset.key,
@@ -2092,6 +2187,7 @@ export class BatchPlanner {
 					}
 					out.push(projected)
 				}
+				if (req.bucketBitmask) return out.slice(0, req.query.limit + 1)
 				return sortRawRows(req.dataset, req.query, out, req.dialect).slice(
 					0,
 					req.query.limit + 1
@@ -2113,7 +2209,10 @@ export class BatchPlanner {
 		const first = entries[0]?.request
 		if (!first) return
 		if (entries.length === 1) {
-			runSolo(entries[0] as PendingEntry)
+			this.runBucketPivotOrSolo(entries[0] as PendingEntry)
+			return
+		}
+		if (strategy === 'grouped' && this.tryRunBucketPivot(entries)) {
 			return
 		}
 		const measures = new Set<string>()
@@ -3238,6 +3337,289 @@ export class BatchPlanner {
 		)
 	}
 
+	private runBucketPivotOrSolo(entry: PendingEntry): void {
+		if (!this.tryRunBucketPivot([entry])) runSolo(entry)
+	}
+
+	/**
+	 * Executes an exact-match broad-tenant open-dimension time-series slot (4..62 day/week/month
+	 * buckets, simple `count`/`sum`/`min`/`max` measures) as a compact `BucketPivot` scan grouped
+	 * solely by the non-time dimensions, expanding the dense per-group bucket vectors in JS.
+	 */
+	private tryRunBucketPivot(entries: PendingEntry[]): boolean {
+		const first = entries[0]?.request
+		if (
+			!first?.grouped ||
+			first.explicitGroupingSets ||
+			first.previous !== null ||
+			!first.period ||
+			hasManyToMany(first) ||
+			!first.dialect.capabilities?.bucketDistinctBitmask
+		) {
+			return false
+		}
+		if (entries.some((e) => e.request.rollupHelpers)) return false
+		const broad =
+			first.tenant === allTenants ||
+			(Array.isArray(first.tenant) && first.tenant.length > 5)
+		if (!broad) return false
+
+		const timeBucketDims = first.query.groupBy.filter(
+			(d) => first.dataset.dimensions[d]?.kind === 'timeBucket'
+		)
+		if (timeBucketDims.length !== 1) return false
+		const bucketDimKey = timeBucketDims[0] as string
+		const bucketDim = first.dataset.dimensions[bucketDimKey]
+		if (
+			bucketDim?.kind !== 'timeBucket' ||
+			bucketDim.time !== first.query.time ||
+			(bucketDim.unit !== 'day' &&
+				bucketDim.unit !== 'week' &&
+				bucketDim.unit !== 'month')
+		) {
+			return false
+		}
+		const unit = bucketDim.unit
+		const otherDims = first.query.groupBy.filter((d) => d !== bucketDimKey)
+		if (otherDims.length === 0) return false
+		if (
+			openDimensionsOf(first.dataset, otherDims, first.period, first.query.time)
+				.length === 0
+		) {
+			return false
+		}
+		let maxLimit = first.query.limit
+		const measureSet = new Set<string>()
+		for (const { request } of entries) {
+			if (request.query.limit < 500) return false
+			maxLimit = Math.max(maxLimit, request.query.limit)
+			for (const m of request.measures) measureSet.add(m)
+		}
+		const measures = definitionOrder(first.dataset, measureSet)
+		if (measures.length === 0 || measures.length > 3) return false
+		if (
+			first.dataset.currencyColumn &&
+			moneyLeafMeasures(first.dataset, measures).length > 0
+		) {
+			return false
+		}
+
+		const pivotMeasures: BucketPivot['measures'][number][] = []
+		for (const m of measures) {
+			const node = measureNode(first.dataset, m)
+			if (
+				node.kind !== 'aggregate' ||
+				(node.fn !== 'count' &&
+					node.fn !== 'sum' &&
+					node.fn !== 'min' &&
+					node.fn !== 'max') ||
+				(node.where && hasExists(node.where))
+			) {
+				return false
+			}
+			pivotMeasures.push({
+				alias: columnAlias.measure(m),
+				fn: node.fn,
+				arg: node.arg,
+				where: node.where
+			})
+		}
+
+		const field = timeFieldOf(first.dataset, bucketDim.time)
+		const zone = fieldZone(field, first.timezone)
+		const starts = bucketStarts(first.period.from, first.period.to, unit, zone)
+		if (
+			starts.length < 4 ||
+			starts.length > MAX_BITMASK_BUCKETS ||
+			pivotMeasures.length * starts.length > 128
+		) {
+			return false
+		}
+
+		const dateOnly = field.columnType === 'date'
+		const buckets: { start: Date | string; end: Date | string }[] = []
+		for (const key of starts) {
+			const bounds = bucketBounds(key, unit, zone)
+			const startAt = bounds[0]?.at
+			const endAt = bounds[1]?.at
+			if (!startAt || !endAt) return false
+			buckets.push(
+				dateOnly
+					? { start: localDate(startAt, zone), end: localDate(endAt, zone) }
+					: { start: startAt, end: endAt }
+			)
+		}
+
+		const groups = groupColumns(first.dataset, otherDims, first.timezone)
+		const deferrableJoins = deferrableRelationTables(first.dataset)
+		const where = [
+			...baseWhere(
+				first.dataset,
+				first.tenant,
+				{
+					time: first.query.time,
+					start: first.period.start,
+					end: first.period.end,
+					timezone: first.timezone
+				},
+				first.rowScope
+			),
+			...first.filterNodes
+		]
+		const statement = withComment(
+			{
+				from: first.dataset.from,
+				virtualJoins: groups.virtualJoins,
+				where,
+				select: groups.select,
+				groupBy: groups.select.map((_, i) => i),
+				orderBy: [],
+				limit: maxLimit + 1,
+				now: first.now,
+				...(deferrableJoins.length > 0 && { deferrableJoins }),
+				bucketPivot: {
+					unit,
+					timeExpr: field.column,
+					timezone: zone,
+					...(dateOnly && { dateOnly: true }),
+					firstBucket: starts[0] as string,
+					buckets,
+					presenceAlias: BITMASK_PRESENCE_ALIAS,
+					measures: pivotMeasures
+				}
+			},
+			entries.some((e) => e.request.commentTags),
+			first.dataset.key,
+			entries.map((e) => e.request.metric)
+		)
+
+		const bucketKeyAlias = columnAlias.groupKey(bucketDimKey)
+		const otherGroupAliases = otherDims.flatMap((key) => [
+			columnAlias.groupKey(key),
+			columnAlias.groupLabel(key)
+		])
+		const bitMasks = Array.from(
+			{ length: starts.length },
+			(_, k) => 1n << BigInt(k)
+		)
+		const otherSortQuery: NormalizedQuery = {
+			...first.query,
+			groupBy: otherDims,
+			sort: { by: otherDims[0] as string, direction: 'asc' }
+		}
+
+		let expandedCache: Row[] | null = null
+		const expandRows = (rows: readonly Row[]): Row[] => {
+			if (expandedCache) return expandedCache
+			// Sort the compact non-time groups once (`~400` rows) and emit buckets outer ×
+			// groups inner so the expanded rows are already ordered by `(bucket ASC, ...otherDims ASC)`.
+			const sortedGroups = sortRawRows(
+				first.dataset,
+				otherSortQuery,
+				[...rows],
+				first.dialect
+			)
+			const prepared: {
+				row: Row
+				presMask: bigint
+				parsed: string[][]
+			}[] = []
+			for (let i = 0; i < sortedGroups.length; i++) {
+				const row = sortedGroups[i] as Row
+				const rawPres = row[BITMASK_PRESENCE_ALIAS]
+				if (rawPres === null || rawPres === undefined) continue
+				const presMask = BigInt(rawPres as string | number | bigint)
+				if (presMask === 0n) continue
+				const parsed = new Array<string[]>(pivotMeasures.length)
+				for (let mi = 0; mi < pivotMeasures.length; mi++) {
+					const pm = pivotMeasures[mi] as BucketPivot['measures'][number]
+					const raw = row[pm.alias]
+					parsed[mi] =
+						raw === null || raw === undefined || raw === ''
+							? []
+							: String(raw).split(',')
+				}
+				prepared.push({ row, presMask, parsed })
+			}
+			const out: Row[] = []
+			const gLen = otherGroupAliases.length
+			const mLen = pivotMeasures.length
+			for (let k = 0; k < starts.length; k++) {
+				const mask = bitMasks[k] as bigint
+				const bucketVal = starts[k]
+				for (let i = 0; i < prepared.length; i++) {
+					const prep = prepared[i] as (typeof prepared)[number]
+					if ((prep.presMask & mask) === 0n) continue
+					const src = prep.row
+					const item: Row = { [bucketKeyAlias]: bucketVal }
+					for (let g = 0; g < gLen; g++) {
+						const ga = otherGroupAliases[g] as string
+						if (ga in src) item[ga] = src[ga]
+					}
+					for (let mi = 0; mi < mLen; mi++) {
+						const pm = pivotMeasures[mi] as BucketPivot['measures'][number]
+						const tok = prep.parsed[mi]?.[k] ?? ''
+						item[pm.alias] =
+							tok === '' ? (pm.fn === 'count' ? 0 : null) : Number(tok)
+					}
+					out.push(item)
+				}
+			}
+			expandedCache = out
+			return out
+		}
+
+		const exclusive = entries.length === 1
+		runShared(
+			entries,
+			(signal, trace) => first.execute(statement, signal, trace),
+			(entry, rows) => {
+				if (rows.length > maxLimit) {
+					return onDispatch(entry.request.dispatch, () =>
+						runAlone(entry.request, entry.request.signal, true)
+					)
+				}
+				const req = entry.request
+				const expanded = expandRows(rows)
+				const sort = resolvedSort(req.dataset, req.query)
+				const reqOtherDims = req.query.groupBy.filter((d) => d !== bucketDimKey)
+				const sameOtherDimsOrder =
+					otherDims.length === 1 ||
+					(reqOtherDims.length === otherDims.length &&
+						reqOtherDims.every((d, i) => d === otherDims[i]))
+				const alreadyOrdered =
+					sort.by === bucketDimKey &&
+					sort.direction === 'asc' &&
+					sameOtherDimsOrder
+				if (req.skipSort) {
+					const sliced =
+						expanded.length > req.query.limit + 1
+							? expanded.slice(0, req.query.limit + 1)
+							: expanded
+					if (alreadyOrdered) preSortedBucketRows.add(sliced)
+					if (exclusive) ownedPivotRows.add(sliced)
+					return sliced
+				}
+				if (alreadyOrdered) {
+					return expanded.length > req.query.limit + 1
+						? expanded.slice(0, req.query.limit + 1)
+						: exclusive
+							? expanded
+							: [...expanded]
+				}
+				return sortRawRows(
+					req.dataset,
+					req.query,
+					[...expanded],
+					req.dialect
+				).slice(0, req.query.limit + 1)
+			},
+			this.dispatchOrigin,
+			'grouped'
+		)
+		return true
+	}
+
 	private runUngroupedCluster(
 		{ span, commonKeys, entries }: UngroupedCluster,
 		strategy: StatementStrategy = 'ungrouped'
@@ -3275,6 +3657,7 @@ export class BatchPlanner {
 
 		// Measures in definition order across the cluster, whichever request came first.
 		const columns = measureColumns(dataset)
+		const bitmasks = createBitmaskCollector()
 		const slices = entries.map((entry, i) =>
 			sliceOf(entry.request, extras[i] ?? [], span)
 		)
@@ -3290,6 +3673,11 @@ export class BatchPlanner {
 				}
 			})
 		}
+		entries.forEach((entry, i) => {
+			const slice = slices[i]
+			const projection = projections[i]
+			if (slice && projection) bitmasks.add(entry.request, slice, projection)
+		})
 		if (columns.select.length === 0) columns.select.push(ROW_COUNT)
 
 		const statement = withComment(
@@ -3301,7 +3689,8 @@ export class BatchPlanner {
 				groupBy: [],
 				orderBy: [],
 				limit: null,
-				now: anchor.now
+				now: anchor.now,
+				...bitmasks.finish()
 			},
 			entries.some((e) => e.request.commentTags),
 			dataset.key,
@@ -3434,6 +3823,13 @@ function baseJoinSignature(req: BatchRequest): string {
 	if (req.rowScope) nodes.push(req.rowScope)
 	if (req.dataset.scope) nodes.push(req.dataset.scope)
 	if (req.dataset.tenantColumn) nodes.push(req.dataset.tenantColumn)
+	if (req.bucketBitmask) {
+		nodes.push(req.bucketBitmask.distinctArg)
+		for (const spec of req.bucketBitmask.specs) {
+			nodes.push(spec.timeExpr)
+			if (spec.where) nodes.push(spec.where)
+		}
+	}
 	if (
 		req.dataset.currencyColumn &&
 		moneyLeafMeasures(req.dataset, req.measures).length > 0
@@ -3468,6 +3864,7 @@ function allGroupDimsOf(req: BatchRequest): string[] {
 }
 
 function singleDistinctArgOf(req: BatchRequest): ExprNode | null {
+	if (req.bucketBitmask) return req.bucketBitmask.distinctArg
 	let found: ExprNode | null = null
 	let foundKey: string | null = null
 	let ok = true
@@ -3538,8 +3935,20 @@ function nonFdGroupDimsOf(req: BatchRequest, distinctArg: ExprNode): string[] {
 	return nonFd.sort()
 }
 
+function spansOverlap(a: Span, b: Span): boolean {
+	return (
+		Number.isFinite(a.startMs) &&
+		Number.isFinite(a.endMs) &&
+		Number.isFinite(b.startMs) &&
+		Number.isFinite(b.endMs) &&
+		a.startMs < b.endMs &&
+		b.startMs < a.endMs
+	)
+}
+
 function clusterContiguousEntries(
-	entries: PendingEntry[]
+	entries: PendingEntry[],
+	maxDisjointSpanMs = Number.POSITIVE_INFINITY
 ): { span: Span; entries: PendingEntry[] }[] {
 	const clusters: { span: Span; entries: PendingEntry[] }[] = entries.map(
 		(entry) => ({
@@ -3547,25 +3956,38 @@ function clusterContiguousEntries(
 			entries: [entry]
 		})
 	)
-	let merged = true
-	while (merged) {
-		merged = false
-		for (let i = 0; i < clusters.length && !merged; i++) {
-			const a = clusters[i]
-			if (!a) continue
-			for (let j = i + 1; j < clusters.length; j++) {
-				const b = clusters[j]
-				if (!b) continue
-				const sameInfinite =
-					a.span.startMs === b.span.startMs && a.span.endMs === b.span.endMs
-				if (!sameInfinite && !spansContiguous(a.span, b.span)) continue
-				a.span = unionSpans(a.span, b.span)
-				a.entries.push(...b.entries)
-				clusters.splice(j, 1)
-				merged = true
-				break
+	const mergePass = (canMerge: (a: Span, b: Span) => boolean): void => {
+		let merged = true
+		while (merged) {
+			merged = false
+			for (let i = 0; i < clusters.length && !merged; i++) {
+				const a = clusters[i]
+				if (!a) continue
+				for (let j = i + 1; j < clusters.length; j++) {
+					const b = clusters[j]
+					if (!b) continue
+					if (!canMerge(a.span, b.span)) continue
+					a.span = unionSpans(a.span, b.span)
+					a.entries.push(...b.entries)
+					clusters.splice(j, 1)
+					merged = true
+					break
+				}
 			}
 		}
+	}
+	// Pass 1: always merge identical infinite spans and strictly overlapping finite spans.
+	mergePass(
+		(a, b) =>
+			(a.startMs === b.startMs && a.endMs === b.endMs) || spansOverlap(a, b)
+	)
+	// Pass 2: merge disjoint touching spans only within `maxDisjointSpanMs`.
+	if (maxDisjointSpanMs > 0) {
+		mergePass((a, b) => {
+			if (!spansContiguous(a, b)) return false
+			const u = unionSpans(a, b)
+			return u.endMs - u.startMs <= maxDisjointSpanMs
+		})
 	}
 	return clusters
 }
@@ -3829,6 +4251,466 @@ function splitEntry(
 		},
 		aborted: entry.aborted
 	}))
+}
+
+const BITMASK_PRESENCE_ALIAS = '__bm_pres'
+const MAX_BITMASK_BUCKETS = 62
+/** Tracks row arrays already ordered by `(bucketDim ASC, ...otherDims ASC NULLS LAST)`. */
+const preSortedBucketRows = new WeakSet<readonly Row[]>()
+/** Tracks exclusively-owned freshly allocated row arrays safe for in-place measure attachment. */
+const ownedPivotRows = new WeakSet<readonly Row[]>()
+
+function createBitmaskCollector() {
+	const items: {
+		bm: BucketDistinctBitmask
+		gids: Set<number> | null
+	}[] = []
+	const byKey = new Map<string, number>()
+	let distinctArg: ExprNode | undefined
+
+	return {
+		add(
+			req: BatchRequest,
+			slice: Slice,
+			projection: Projection,
+			gid?: number
+		): void {
+			const bb = req.bucketBitmask
+			if (!bb) return
+			if (!distinctArg) distinctArg = bb.distinctArg
+			for (const spec of bb.specs) {
+				const conds = [...slice.current, ...(spec.where ? [spec.where] : [])]
+				const where = conds.length > 0 ? and(conds) : null
+				const dedupKey = JSON.stringify([
+					spec.unit,
+					canonicalJson(spec.timeExpr),
+					spec.timezone,
+					spec.dateOnly,
+					spec.firstBucket,
+					spec.bucketCount,
+					where ? canonicalJson(where) : null,
+					Boolean(spec.presenceOnly)
+				])
+				let idx = byKey.get(dedupKey)
+				if (idx === undefined) {
+					const alias = `__bm_${items.length}`
+					idx = items.length
+					byKey.set(dedupKey, idx)
+					items.push({
+						bm: {
+							alias,
+							unit: spec.unit,
+							timeExpr: spec.timeExpr,
+							timezone: spec.timezone,
+							...(spec.dateOnly && { dateOnly: true }),
+							firstBucket: spec.firstBucket,
+							bucketCount: spec.bucketCount,
+							where,
+							...(spec.presenceOnly && { presenceOnly: true })
+						},
+						gids: gid !== undefined ? new Set([gid]) : null
+					})
+				} else if (gid !== undefined) {
+					items[idx]?.gids?.add(gid)
+				}
+				const item = items[idx]
+				if (item) projection.set(spec.alias, item.bm.alias)
+			}
+		},
+		finish(): {
+			bucketBitmasks?: BucketDistinctBitmask[]
+			bucketBitmaskDistinctArg?: ExprNode
+		} {
+			if (items.length === 0) return {}
+			return {
+				bucketBitmasks: items.map(({ bm, gids }) =>
+					gids && gids.size > 0
+						? { ...bm, onlyGids: [...gids].sort((a, b) => a - b) }
+						: bm
+				),
+				...(distinctArg && { bucketBitmaskDistinctArg: distinctArg })
+			}
+		}
+	}
+}
+
+function encodeFdValue(value: unknown): string {
+	if (value === null || value === undefined) return '\u0000'
+	return typeof value === 'number' ? `n:${value}` : `s:${String(value)}`
+}
+
+function makeFdKeyFn(fdDims: readonly string[]): (row: Row) => unknown {
+	if (fdDims.length === 0) return () => ''
+	const aliases = fdDims.map((dim) => columnAlias.groupKey(dim))
+	if (aliases.length === 1) {
+		const alias = aliases[0] as string
+		return (row) => {
+			const v = row[alias]
+			return v === undefined ? null : v
+		}
+	}
+	return (row) =>
+		aliases.map((alias) => encodeFdValue(row[alias])).join('\u0001')
+}
+
+function parseBitmaskCounts(raw: unknown): number[] {
+	if (raw === null || raw === undefined || raw === '') return []
+	return String(raw).split(',').map(Number)
+}
+
+/**
+ * Decomposes a broad-tenant time-bucketed `count(DISTINCT ...)` query (2..62 day/week/month
+ * buckets, all other grouped dims functionally determined by the distinct key) into:
+ * - Half A (optional): one-pass measures alone (parallelizable 1-pass scan, deferred leaf joins);
+ * - Half B: pure-FD `bucketBitmask` half (`GROUP BY __dk` with inner 64-bit `bit_or`), which
+ *   piggybacks onto sibling KPI/pivot/group distinct scans in `coalesceDistinctPool`.
+ */
+function tryDecomposeBucketBitmask(
+	entry: PendingEntry
+): { halfA: PendingEntry | null; halfB: PendingEntry } | null {
+	const req = entry.request
+	if (
+		!req.grouped ||
+		req.explicitGroupingSets ||
+		req.previous !== null ||
+		!req.period ||
+		req.rollupHelpers ||
+		hasManyToMany(req) ||
+		!req.dialect.capabilities?.bucketDistinctBitmask ||
+		!req.dialect.capabilities?.hashCountDistinct ||
+		!req.dialect.capabilities?.groupingSets
+	) {
+		return null
+	}
+	const broad =
+		req.tenant === allTenants ||
+		(Array.isArray(req.tenant) && req.tenant.length > 5)
+	if (!broad) return null
+	if (!multiPassSignature(req).startsWith('distinct:')) return null
+	const distinctArg = singleDistinctArgOf(req)
+	if (!distinctArg) return null
+
+	const onePassMeasures: string[] = []
+	const distinctMeasures: { key: string; where: ExprNode | null }[] = []
+	for (const m of req.measures) {
+		if (isOnePass(req.dataset, m, req.dialect)) {
+			onePassMeasures.push(m)
+			continue
+		}
+		const node = measureNode(req.dataset, m)
+		if (
+			node.kind !== 'aggregate' ||
+			(node.fn !== 'countDistinct' && node.fn !== 'approxCountDistinct') ||
+			!node.arg ||
+			(node.where && hasExists(node.where))
+		) {
+			return null
+		}
+		distinctMeasures.push({ key: m, where: node.where })
+	}
+	if (distinctMeasures.length === 0) return null
+	if (
+		req.dataset.currencyColumn &&
+		moneyLeafMeasures(
+			req.dataset,
+			distinctMeasures.map((d) => d.key)
+		).length > 0
+	) {
+		return null
+	}
+
+	const nonFdDims = nonFdGroupDimsOf(req, distinctArg)
+	if (nonFdDims.length !== 1) return null
+	const bucketDimKey = nonFdDims[0] as string
+	const bucketDim = req.dataset.dimensions[bucketDimKey]
+	if (
+		bucketDim?.kind !== 'timeBucket' ||
+		bucketDim.time !== req.query.time ||
+		(bucketDim.unit !== 'day' &&
+			bucketDim.unit !== 'week' &&
+			bucketDim.unit !== 'month')
+	) {
+		return null
+	}
+
+	const fdDims = req.query.groupBy.filter((d) => d !== bucketDimKey)
+	if (
+		openDimensionsOf(req.dataset, fdDims, req.period, req.query.time).length >
+			0 &&
+		req.query.limit < 500
+	) {
+		return null
+	}
+
+	const unit = bucketDim.unit
+	const field = timeFieldOf(req.dataset, bucketDim.time)
+	const zone = fieldZone(field, req.timezone)
+	const starts = bucketStarts(req.period.from, req.period.to, unit, zone)
+	if (starts.length < 2 || starts.length > MAX_BITMASK_BUCKETS) return null
+
+	const firstBucket = starts[0] as string
+	const dateOnly = field.columnType === 'date'
+	const measureSpecs: BucketBitmaskSpec[] = distinctMeasures.map(
+		({ key, where }) => ({
+			alias: columnAlias.measure(key),
+			unit,
+			timeExpr: field.column,
+			timezone: zone,
+			dateOnly,
+			firstBucket,
+			bucketCount: starts.length,
+			where
+		})
+	)
+	const specs: BucketBitmaskSpec[] =
+		onePassMeasures.length > 0
+			? measureSpecs
+			: [
+					...measureSpecs,
+					{
+						alias: BITMASK_PRESENCE_ALIAS,
+						unit,
+						timeExpr: field.column,
+						timezone: zone,
+						dateOnly,
+						firstBucket,
+						bucketCount: starts.length,
+						where: null,
+						presenceOnly: true
+					}
+				]
+
+	const halfBReq: BatchRequest = {
+		...req,
+		query: {
+			...req.query,
+			groupBy: fdDims,
+			measures: [],
+			sort: null
+		},
+		grouped: fdDims.length > 0,
+		measures: [],
+		bucketBitmask: { distinctArg, specs },
+		alone: () => {
+			const groups = groupColumns(req.dataset, fdDims, req.timezone)
+			const deferrableJoins = deferrableRelationTables(req.dataset)
+			const where = [
+				...baseWhere(
+					req.dataset,
+					req.tenant,
+					req.period
+						? {
+								time: req.query.time,
+								start: req.period.start,
+								end: req.period.end,
+								timezone: req.timezone
+							}
+						: null,
+					req.rowScope
+				),
+				...req.filterNodes
+			]
+			return {
+				from: req.dataset.from,
+				virtualJoins: groups.virtualJoins,
+				where,
+				select: groups.select,
+				groupBy: groups.select.map((_, i) => i),
+				orderBy: [],
+				limit: fdDims.length > 0 ? req.query.limit + 1 : null,
+				now: req.now,
+				...(deferrableJoins.length > 0 && { deferrableJoins }),
+				bucketBitmaskDistinctArg: distinctArg,
+				bucketBitmasks: specs.map((s) => ({
+					alias: s.alias,
+					unit: s.unit,
+					timeExpr: s.timeExpr,
+					timezone: s.timezone,
+					...(s.dateOnly && { dateOnly: true }),
+					firstBucket: s.firstBucket,
+					bucketCount: s.bucketCount,
+					where: s.where,
+					...(s.presenceOnly && { presenceOnly: true })
+				}))
+			}
+		}
+	}
+
+	let halfAReq: BatchRequest | null = null
+	if (onePassMeasures.length > 0) {
+		halfAReq = {
+			...req,
+			measures: onePassMeasures,
+			skipSort: true,
+			alone: () => {
+				const stmt = plannedStatement(req, onePassMeasures)
+				return { ...stmt, orderBy: [] }
+			}
+		}
+		if (baseJoinSignature(halfAReq) !== baseJoinSignature(halfBReq)) {
+			return null
+		}
+	}
+
+	detach(entry)
+	const bucketKeyAlias = columnAlias.groupKey(bucketDimKey)
+	const fdKeyOf = makeFdKeyFn(fdDims)
+	const fdGroupAliases = fdDims.flatMap((key) => [
+		columnAlias.groupKey(key),
+		columnAlias.groupLabel(key)
+	])
+	const bucketIndexByKey = new Map<string, number>()
+	for (let i = 0; i < starts.length; i++) {
+		bucketIndexByKey.set(starts[i] as string, i)
+	}
+
+	let failed = false
+	const rejectOnce = (error: unknown) => {
+		if (failed) return
+		failed = true
+		entry.reject(error)
+	}
+
+	if (!halfAReq) {
+		const halfB: PendingEntry = {
+			request: halfBReq,
+			resolve: (halfBRows) => {
+				if (failed) return
+				if (fdDims.length > 0 && halfBRows.length > req.query.limit) {
+					onDispatch(req.dispatch, () => runAlone(req, req.signal, true)).then(
+						entry.resolve,
+						rejectOnce
+					)
+					return
+				}
+				const out: Row[] = []
+				for (const row of halfBRows) {
+					const rawPres = row[BITMASK_PRESENCE_ALIAS]
+					if (rawPres === null || rawPres === undefined) continue
+					const presMask = BigInt(rawPres as string | number | bigint)
+					if (presMask === 0n) continue
+					const parsed = measureSpecs.map((s) =>
+						parseBitmaskCounts(row[s.alias])
+					)
+					for (let k = 0; k < starts.length; k++) {
+						if ((presMask & (1n << BigInt(k))) === 0n) continue
+						const combined: Row = { [bucketKeyAlias]: starts[k] }
+						for (const ga of fdGroupAliases) {
+							if (ga in row) combined[ga] = row[ga]
+						}
+						for (let s = 0; s < measureSpecs.length; s++) {
+							const spec = measureSpecs[s] as BucketBitmaskSpec
+							combined[spec.alias] = parsed[s]?.[k] ?? 0
+						}
+						out.push(combined)
+					}
+				}
+				entry.resolve(
+					sortRawRows(req.dataset, req.query, out, req.dialect).slice(
+						0,
+						req.query.limit + 1
+					)
+				)
+			},
+			reject: rejectOnce,
+			aborted: entry.aborted
+		}
+		return { halfA: null, halfB }
+	}
+
+	let halfARows: readonly Row[] | undefined
+	let halfBRows: readonly Row[] | undefined
+
+	const tryRecombine = () => {
+		if (failed || halfARows === undefined || halfBRows === undefined) return
+		if (
+			halfARows.length > req.query.limit ||
+			(fdDims.length > 0 && halfBRows.length > req.query.limit)
+		) {
+			onDispatch(req.dispatch, () => runAlone(req, req.signal, true)).then(
+				entry.resolve,
+				rejectOnce
+			)
+			return
+		}
+		const distinctByFd = new Map<unknown, number[][]>()
+		for (let i = 0; i < halfBRows.length; i++) {
+			const row = halfBRows[i] as Row
+			const parsed = new Array<number[]>(measureSpecs.length)
+			for (let s = 0; s < measureSpecs.length; s++) {
+				const spec = measureSpecs[s] as BucketBitmaskSpec
+				parsed[s] = parseBitmaskCounts(row[spec.alias])
+			}
+			distinctByFd.set(fdKeyOf(row), parsed)
+		}
+		const canMutate = ownedPivotRows.has(halfARows)
+		const out: Row[] = canMutate
+			? (halfARows as Row[])
+			: new Array<Row>(halfARows.length)
+		const mLen = measureSpecs.length
+		let lastBucketVal: unknown
+		let lastBucketIdx: number | undefined
+		for (let i = 0; i < halfARows.length; i++) {
+			const row = halfARows[i] as Row
+			const target = canMutate ? row : { ...row }
+			const bVal = row[bucketKeyAlias]
+			let bIdx: number | undefined
+			if (bVal === lastBucketVal) {
+				bIdx = lastBucketIdx
+			} else {
+				lastBucketVal = bVal
+				bIdx = bucketIndexByKey.get(String(bVal))
+				lastBucketIdx = bIdx
+			}
+			const parsed =
+				bIdx !== undefined ? distinctByFd.get(fdKeyOf(row)) : undefined
+			for (let s = 0; s < mLen; s++) {
+				const spec = measureSpecs[s] as BucketBitmaskSpec
+				target[spec.alias] =
+					bIdx !== undefined && parsed ? (parsed[s]?.[bIdx] ?? 0) : 0
+			}
+			if (!canMutate) out[i] = target
+		}
+		const sort = resolvedSort(req.dataset, req.query)
+		if (
+			preSortedBucketRows.has(halfARows) &&
+			sort.by === bucketDimKey &&
+			sort.direction === 'asc'
+		) {
+			entry.resolve(
+				out.length > req.query.limit + 1
+					? out.slice(0, req.query.limit + 1)
+					: out
+			)
+			return
+		}
+		entry.resolve(
+			sortRawRows(req.dataset, req.query, out, req.dialect).slice(
+				0,
+				req.query.limit + 1
+			)
+		)
+	}
+
+	const halfA: PendingEntry = {
+		request: halfAReq,
+		resolve: (rows) => {
+			halfARows = rows
+			tryRecombine()
+		},
+		reject: rejectOnce,
+		aborted: entry.aborted
+	}
+	const halfB: PendingEntry = {
+		request: halfBReq,
+		resolve: (rows) => {
+			halfBRows = rows
+			tryRecombine()
+		},
+		reject: rejectOnce,
+		aborted: entry.aborted
+	}
+	return { halfA, halfB }
 }
 
 /** Splits a single-scan grouped comparison row set into separate current and previous raw rows. */

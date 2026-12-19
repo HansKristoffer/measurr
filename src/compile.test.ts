@@ -1734,11 +1734,48 @@ describe('SQL engine compiler optimizations', () => {
 		const sql = stmts[0]?.text ?? ''
 		expect(sql).toContain('AS "_cd"')
 		expect(sql).toContain('GROUP BY 1\n) AS "_cd"')
-		expect(sql).toContain(
-			'count(DISTINCT "_cd"."__dk") FILTER (WHERE "_cd"."__a'
-		)
-		expect(sql).toContain('bool_or(')
+		// Inner `_cd` groups solely by `__dk` and outer joins are proven to-one, so outer
+		// GROUPING SETS count rows directly (unlocking Hash/MixedAggregate without Sort) and
+		// reuse sibling `count(*) FILTER` states instead of duplicate `bool_or(...)`.
+		expect(sql).not.toContain('count(DISTINCT "_cd"."__dk")')
+		expect(sql).toContain('count(*) FILTER (WHERE "_cd"."__dk" IS NOT NULL')
+		expect(sql).not.toContain('bool_or(')
 		expect(sql).toContain('GROUP BY GROUPING SETS')
+
+		// When inner `_cd` groups by a non-FD column alongside `__dk`, outer `GROUPING SETS`
+		// must still deduplicate `__dk` across groups via `count(DISTINCT "_cd"."__dk")`.
+		const multiInner = postgresDialect({ timestamps: 'utc' }).compile({
+			from: ev.ref,
+			virtualJoins: [],
+			where: [],
+			select: [
+				{
+					alias: 'g_day',
+					node: {
+						kind: 'timeBucket',
+						unit: 'day',
+						item: ev.col('day').node,
+						timezone: 'UTC'
+					}
+				},
+				{
+					alias: 'm_units',
+					node: {
+						kind: 'aggregate',
+						fn: 'countDistinct',
+						arg: ev.col('unitId').node,
+						where: null
+					}
+				}
+			],
+			groupBy: [],
+			groupingSets: [[0], []],
+			orderBy: [],
+			limit: null,
+			now: NOW
+		})
+		expect(multiInner.text).toContain('GROUP BY 1, 2\n) AS "_cd"')
+		expect(multiInner.text).toContain('count(DISTINCT "_cd"."__dk")')
 	})
 
 	test('hoists common ungrouped aggregate filters into WHERE, strips redundant FILTER predicates via canonical equivalence, and never hoists on grouped queries', async () => {
@@ -1830,5 +1867,221 @@ describe('SQL engine compiler optimizations', () => {
 		)
 		expect(groupedFiltered?.text).toContain('AND ("bookings"."type" = $')
 		expect(groupedFiltered?.text).not.toContain('FILTER (WHERE')
+	})
+
+	test('compiles bucketBitmasks (day/week/month, onlyGids, presenceOnly, inner deduplication) and bucketPivot (single- and two-stage)', () => {
+		const dialect = postgresDialect({ timestamps: 'utc' })
+		const fact = table<{
+			id: string
+			unitId: string
+			day: Date
+			sprays: number
+		}>('daily_usage')
+		const unit = fact.leftJoin(
+			table<{ id: string; orgId: string }>('units'),
+			(u) => eq(u.col('id'), fact.col('unitId'))
+		)
+		const org = unit.leftJoin(
+			table<{ id: string; name: string }>('orgs'),
+			(o) => eq(o.col('id'), unit.col('orgId'))
+		)
+
+		// 1. BucketDistinctBitmask on GROUPING SETS with day + week + month + presenceOnly + onlyGids.
+		const bmSql = dialect.compile({
+			from: fact.ref,
+			virtualJoins: [],
+			where: [
+				{
+					kind: 'compare',
+					op: '>=',
+					left: fact.col('day').node,
+					right: {
+						kind: 'param',
+						value: new Date('2026-10-01T00:00:00Z'),
+						inline: true
+					}
+				},
+				{
+					kind: 'compare',
+					op: '<',
+					left: fact.col('day').node,
+					right: {
+						kind: 'param',
+						value: new Date('2026-11-01T00:00:00Z'),
+						inline: true
+					}
+				}
+			],
+			select: [
+				{ alias: 'g_org', node: org.col('id').node },
+				{
+					alias: 'm_units',
+					node: {
+						kind: 'aggregate',
+						fn: 'countDistinct',
+						arg: fact.col('unitId').node,
+						where: null
+					}
+				}
+			],
+			groupBy: [],
+			groupingSets: [[0], []],
+			orderBy: [],
+			limit: null,
+			now: NOW,
+			deferrableJoins: [unit.ref, org.ref],
+			bucketBitmasks: [
+				{
+					alias: '__bm_0',
+					unit: 'day',
+					timeExpr: fact.col('day').node,
+					timezone: 'UTC',
+					dateOnly: true,
+					firstBucket: '2026-10-01',
+					bucketCount: 3,
+					where: null,
+					onlyGids: [1]
+				},
+				{
+					alias: '__bm_1',
+					unit: 'day',
+					timeExpr: fact.col('day').node,
+					timezone: 'UTC',
+					dateOnly: true,
+					firstBucket: '2026-10-01',
+					bucketCount: 3,
+					where: null,
+					presenceOnly: true,
+					onlyGids: [1]
+				},
+				{
+					alias: '__bm_2',
+					unit: 'week',
+					timeExpr: fact.col('day').node,
+					timezone: 'Europe/Copenhagen',
+					firstBucket: '2026-09-28',
+					bucketCount: 2,
+					where: null,
+					onlyGids: [0]
+				},
+				{
+					alias: '__bm_3',
+					unit: 'month',
+					timeExpr: fact.col('day').node,
+					timezone: 'UTC',
+					dateOnly: true,
+					firstBucket: '2026-10-01',
+					bucketCount: 2,
+					where: null,
+					onlyGids: [1]
+				}
+			]
+		})
+		// Inner deduplicates `__bm_0` and `__bm_1` onto one `__bm0` bit_or column.
+		expect(bmSql.text).toContain('GROUP BY 1\n) AS "_cd"')
+		expect(bmSql.text).toContain('AS "__bm0"')
+		expect(bmSql.text).toContain('AS "__bm1"')
+		expect(bmSql.text).toContain('AS "__bm2"')
+		expect(bmSql.text).not.toContain('AS "__bm3"')
+		expect(bmSql.text).toContain("DATE '2026-10-01'")
+		expect(bmSql.text).toContain('/ 7)')
+		expect(bmSql.text).toContain('EXTRACT(YEAR FROM')
+		expect(bmSql.text).toContain('bit_or("_cd"."__bm0")')
+		expect(bmSql.text).toContain('CASE WHEN GROUPING("orgs"."id") IN (1) THEN')
+		expect(bmSql.text).toContain('array_to_string(ARRAY[')
+
+		// 2. BucketPivot with deferred leaf LEFT JOIN (`orgs` deferred to outer query).
+		const pivotSql = dialect.compile({
+			from: fact.ref,
+			virtualJoins: [],
+			where: [
+				{
+					kind: 'compare',
+					op: '>=',
+					left: fact.col('day').node,
+					right: { kind: 'param', value: '2026-10-01', inline: true }
+				},
+				{
+					kind: 'compare',
+					op: '<',
+					left: fact.col('day').node,
+					right: { kind: 'param', value: '2026-10-05', inline: true }
+				}
+			],
+			select: [
+				{ alias: 'g_org', node: org.col('id').node },
+				{ alias: 'g_org__label', node: org.col('name').node }
+			],
+			groupBy: [0, 1],
+			orderBy: [],
+			limit: 501,
+			now: NOW,
+			deferrableJoins: [unit.ref, org.ref],
+			bucketPivot: {
+				unit: 'day',
+				timeExpr: fact.col('day').node,
+				timezone: 'UTC',
+				dateOnly: true,
+				firstBucket: '2026-10-01',
+				buckets: [
+					{ start: '2026-10-01', end: '2026-10-02' },
+					{ start: '2026-10-02', end: '2026-10-03' },
+					{ start: '2026-10-03', end: '2026-10-04' },
+					{ start: '2026-10-04', end: '2026-10-05' }
+				],
+				presenceAlias: '__bm_pres',
+				measures: [
+					{
+						alias: 'm_sprays',
+						fn: 'sum',
+						arg: fact.col('sprays').node,
+						where: null
+					},
+					{ alias: 'm_cnt', fn: 'count', arg: null, where: null }
+				]
+			}
+		})
+		// `orgs` is deferred to the outer join while inner aggregates by `units.orgId`.
+		expect(pivotSql.text).toContain(') AS "_pre" LEFT JOIN "orgs"')
+		expect(pivotSql.text).toContain('bit_or("_pre"."__bp_p") AS "__bm_pres"')
+		expect(pivotSql.text).toContain("= '2026-10-01'")
+		expect(pivotSql.text).toContain('coalesce(sum("_pre"."__bp_1_0"), 0)::text')
+		expect(pivotSql.text).toContain('AS "m_sprays"')
+		expect(pivotSql.text).toContain('AS "m_cnt"')
+
+		// 3. Single-stage BucketPivot when no leaf join is deferred.
+		const singlePivotSql = dialect.compile({
+			from: fact.ref,
+			virtualJoins: [],
+			where: [],
+			select: [{ alias: 'g_unit', node: fact.col('unitId').node }],
+			groupBy: [0],
+			orderBy: [],
+			limit: 501,
+			now: NOW,
+			bucketPivot: {
+				unit: 'day',
+				timeExpr: fact.col('day').node,
+				timezone: 'UTC',
+				dateOnly: true,
+				firstBucket: '2026-10-01',
+				buckets: [
+					{ start: '2026-10-01', end: '2026-10-02' },
+					{ start: '2026-10-02', end: '2026-10-03' }
+				],
+				presenceAlias: '__bm_pres',
+				measures: [
+					{
+						alias: 'm_min',
+						fn: 'min',
+						arg: fact.col('sprays').node,
+						where: null
+					}
+				]
+			}
+		})
+		expect(singlePivotSql.text).not.toContain('AS "_pre"')
+		expect(singlePivotSql.text).toContain('bit_or(1::bigint <<')
+		expect(singlePivotSql.text).toContain('min("daily_usage"."sprays") FILTER')
 	})
 })
