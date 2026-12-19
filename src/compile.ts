@@ -42,6 +42,26 @@ export function groupingIndexes(
 }
 
 /**
+ * Time-bucketed `count(DISTINCT ...)` computed inside a 2-stage hash-distinct scan via an
+ * inner `bit_or(1::bigint << bucketIdx)` bitmask and an outer comma-separated bucket-count
+ * string (or raw `bit_or` presence mask when `presenceOnly` is true).
+ */
+export type BucketDistinctBitmask = {
+	readonly alias: string
+	readonly unit: 'day' | 'week' | 'month'
+	readonly timeExpr: ExprNode
+	readonly timezone: string
+	readonly dateOnly?: boolean | undefined
+	readonly firstBucket: string
+	readonly bucketCount: number
+	readonly where: ExprNode | null
+	/** On `GROUPING SETS` statements, only populate on these `__gid` values. */
+	readonly onlyGids?: readonly number[] | undefined
+	/** When true, emits `bit_or(innerMask)` to track every bucket with at least one row. */
+	readonly presenceOnly?: boolean | undefined
+}
+
+/**
  * A planned query, still free of SQL. The planner builds it; a dialect renders it. Joins are
  * not listed: the renderer adds exactly the joins the statement's columns need.
  */
@@ -125,6 +145,13 @@ export type SelectStatement = {
 				readonly includeTotals: boolean
 		  }
 		| undefined
+	/**
+	 * Optional time-bucketed distinct bitmasks piggybacked onto a 2-stage hash-distinct scan
+	 * whose inner query groups solely by the distinct key.
+	 */
+	readonly bucketBitmasks?: readonly BucketDistinctBitmask[] | undefined
+	/** Distinct key expression for `bucketBitmasks` when `select` has no distinct aggregate of its own. */
+	readonly bucketBitmaskDistinctArg?: ExprNode | undefined
 }
 
 export type SelectItem = { readonly alias: string; readonly node: ExprNode }
@@ -165,6 +192,12 @@ export type DialectCapabilities = {
 	 * (enabling cross-grouping and cross-period `GROUPING SETS` coalescing over shared distinct keys).
 	 */
 	readonly hashCountDistinct?: boolean | undefined
+	/**
+	 * True when the dialect supports decomposing time-bucketed single-key `count(DISTINCT ...)`
+	 * queries into an inner 64-bit bucket bitmask (`bit_or(1::bigint << bucketIdx)`) inside a
+	 * 2-stage hash-distinct scan.
+	 */
+	readonly bucketDistinctBitmask?: boolean | undefined
 	/**
 	 * True when open-dimension lookups without an explicit `lookup` table can run as a correlated
 	 * `EXISTS` semi-join from the dimension table instead of scanning and grouping the fact table.
@@ -287,6 +320,15 @@ export type SqlRenderer = {
 	): string
 	/** Formats a column produced by `timeBucketRaw` into the canonical string bucket key. */
 	formatTimeBucket?(unit: TimeBucketUnit, column: string): string
+	/** Zero-based integer bucket offset of `expr` from `firstBucket` (`YYYY-MM-DD`) in `timezone`. */
+	bucketIndex?(
+		unit: 'day' | 'week' | 'month',
+		expr: string,
+		firstBucket: string,
+		timezone: string,
+		dateOnly?: boolean,
+		bounds?: { readonly start: Date; readonly end: Date }
+	): string
 	/** An integer: ISO weekday 1-7 or hour 0-23 in `timezone`. */
 	timePart(
 		part: TimePartName,
@@ -360,10 +402,17 @@ class RenderContext {
 		const hasGroupingSets = Boolean(
 			statement.groupingSets && statement.groupingSets.length > 0
 		)
+		const hasBucketBitmasks = Boolean(
+			r.hashCountDistinct &&
+				r.bucketIndex &&
+				statement.bucketBitmasks &&
+				statement.bucketBitmasks.length > 0
+		)
 		const isUngrouped =
 			!hasGroupingSets &&
 			statement.groupBy.length === 0 &&
-			!statement.comparisonUnion
+			!statement.comparisonUnion &&
+			!hasBucketBitmasks
 		// On ungrouped statements where every aggregate requires the same non-EXISTS conjunct(s),
 		// hoist those conjuncts into WHERE so indexes (including partial indexes) can be used and
 		// per-row FILTER checks are eliminated.
@@ -397,8 +446,18 @@ class RenderContext {
 			const col = r.quote(itemAt(index, 'ORDER BY').alias)
 			return `${qualifier ? `${qualifier}.${col}` : col} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
 		}
+		const bitmaskNodes: ExprNode[] = []
+		if (effectiveStatement.bucketBitmaskDistinctArg) {
+			bitmaskNodes.push(effectiveStatement.bucketBitmaskDistinctArg)
+		}
+		if (effectiveStatement.bucketBitmasks) {
+			for (const bm of effectiveStatement.bucketBitmasks) {
+				bitmaskNodes.push(bm.timeExpr)
+				if (bm.where) bitmaskNodes.push(bm.where)
+			}
+		}
 		const joins = collectJoins(
-			[...select.map((item) => item.node), ...where],
+			[...select.map((item) => item.node), ...where, ...bitmaskNodes],
 			effectiveStatement.from,
 			effectiveStatement.virtualJoins,
 			where
@@ -438,7 +497,12 @@ class RenderContext {
 
 		const distinctArg =
 			r.hashCountDistinct && !statement.comparisonUnion
-				? findSingleDistinctArg(statement, groupedIndexSet)
+				? (findSingleDistinctArg(statement, groupedIndexSet) ??
+					(hasBucketBitmasks &&
+					statement.bucketBitmaskDistinctArg &&
+					canReaggregateSelect(statement, groupedIndexSet)
+						? statement.bucketBitmaskDistinctArg
+						: null))
 				: null
 
 		const canParallelGsShape = Boolean(
@@ -847,6 +911,71 @@ class RenderContext {
 			outerMeasureExprs.set(i, rewriteOuter(item.node))
 		}
 
+		// Register inner `bit_or(1::bigint << bucketIdx)` aggregates for any piggybacked
+		// time-bucketed distinct bitmasks.
+		const compiledBitmasks: {
+			readonly bm: BucketDistinctBitmask
+			readonly bmCol: string
+		}[] = []
+		if (
+			statement.bucketBitmasks &&
+			statement.bucketBitmasks.length > 0 &&
+			r.bucketIndex
+		) {
+			if (innerGroupPositions.length !== 1) {
+				throw new CompileError(
+					'bucketBitmasks requires inner grouping solely by the distinct key'
+				)
+			}
+			const bmInnerCols = new Map<string, string>()
+			const addBmInner = (sql: string): string => {
+				const existing = bmInnerCols.get(sql)
+				if (existing) return existing
+				const alias = r.quote(`__bm${bmInnerCols.size}`)
+				innerCols.push(`${sql} AS ${alias}`)
+				const col = `${cd}.${alias}`
+				bmInnerCols.set(sql, col)
+				return col
+			}
+			for (const bm of statement.bucketBitmasks) {
+				const idxSql = r.bucketIndex(
+					bm.unit,
+					this.expr(bm.timeExpr),
+					bm.firstBucket,
+					bm.timezone,
+					bm.dateOnly,
+					this.boundsFor(bm.timeExpr)
+				)
+				const effWhere = stripRedundantFilter(bm.where, this.guaranteedWhere)
+				const whereSql = effWhere ? this.expr(effWhere) : null
+				const innerSql = `bit_or(1::bigint << (${idxSql}))${whereSql ? ` FILTER (WHERE ${whereSql})` : ''}`
+				compiledBitmasks.push({ bm, bmCol: addBmInner(innerSql) })
+			}
+		}
+
+		const renderBitmaskOuterCol = (
+			bm: BucketDistinctBitmask,
+			bmCol: string,
+			groupingMaskExpr: string | null
+		): string => {
+			let expr: string
+			if (bm.presenceOnly) {
+				expr = `bit_or(${bmCol})`
+			} else {
+				const parts: string[] = []
+				for (let k = 0; k < bm.bucketCount; k++) {
+					parts.push(
+						`count(*) FILTER (WHERE ${cd}.${dk} IS NOT NULL AND (${bmCol} & ${1n << BigInt(k)}) <> 0)`
+					)
+				}
+				expr = `array_to_string(ARRAY[${parts.join(', ')}], ',')`
+			}
+			if (groupingMaskExpr && bm.onlyGids && bm.onlyGids.length > 0) {
+				expr = `CASE WHEN ${groupingMaskExpr} IN (${bm.onlyGids.join(', ')}) THEN ${expr} END`
+			}
+			return `${expr} AS ${r.quote(bm.alias)}`
+		}
+
 		const innerLines = [`SELECT ${innerCols.join(', ')}`, `FROM ${innerFrom}`]
 		if (where.length > 0) {
 			innerLines.push(
@@ -889,12 +1018,14 @@ class RenderContext {
 
 			const indexes = [...groupedIndexSet]
 			const outerCols: string[] = []
+			let groupingMaskExpr: string | null = null
 			if (indexes.length > 0) {
 				const groupedRaw = indexes.map(
 					(index) => outerGroupExprs.get(index) as string
 				)
 				const mask =
 					r.groupingMask?.(groupedRaw) ?? `GROUPING(${groupedRaw.join(', ')})`
+				groupingMaskExpr = mask
 				outerCols.push(`${mask} AS ${gid}`)
 			}
 
@@ -912,6 +1043,9 @@ class RenderContext {
 				} else {
 					outerCols.push(`${outerMeasureExprs.get(i)} AS ${col}`)
 				}
+			}
+			for (const { bm, bmCol } of compiledBitmasks) {
+				outerCols.push(renderBitmaskOuterCol(bm, bmCol, groupingMaskExpr))
 			}
 
 			const sets = statement.groupingSets.map(
@@ -942,6 +1076,9 @@ class RenderContext {
 							? `${format(unit, `${lim}.${col}`)} AS ${col}`
 							: `${lim}.${col}`
 					)
+				}
+				for (const { bm } of compiledBitmasks) {
+					outer.push(`${lim}.${r.quote(bm.alias)}`)
 				}
 				const partOrder =
 					order.length > 0
@@ -995,6 +1132,9 @@ class RenderContext {
 			} else {
 				outerCols.push(`${outerMeasureExprs.get(i)} AS ${col}`)
 			}
+		}
+		for (const { bm, bmCol } of compiledBitmasks) {
+			outerCols.push(renderBitmaskOuterCol(bm, bmCol, null))
 		}
 
 		const lines = [
@@ -2044,6 +2184,12 @@ function findDistinctDependentJoins(
 		if (outerOnlyGroups.has(i)) continue
 		const item = statement.select[i]
 		if (item) markReferenced(item.node)
+	}
+	if (statement.bucketBitmasks) {
+		for (const bm of statement.bucketBitmasks) {
+			markReferenced(bm.timeExpr)
+			if (bm.where) markReferenced(bm.where)
+		}
 	}
 	for (const join of joins) {
 		if (join.type === 'inner') innerNeededTables.add(join.table)
