@@ -674,7 +674,8 @@ class RenderContext {
 		innerCols: string[],
 		innerAlias: string,
 		distinctKey?: string,
-		distinctAcrossGroups = false
+		distinctAcrossGroups = false,
+		countedWheres?: ReadonlySet<string>
 	): (node: ExprNode) => string {
 		const r = this.renderer
 		const columns = new Map<string, string>()
@@ -713,13 +714,20 @@ class RenderContext {
 							throw new CompileError(
 								'Missing distinct key in two-stage aggregate'
 							)
+						// Reuse a sibling `count(*) FILTER (WHERE W)` instead of maintaining a
+						// duplicate `bool_or(W)` aggregate state per inner group.
+						const matchExpr = where
+							? effectiveWhere &&
+								countedWheres?.has(canonicalPredicateKey(effectiveWhere))
+								? `(${addInner(r.aggregate('count', null, where))} > 0)`
+								: addInner(`bool_or(${where})`)
+							: null
 						if (distinctAcrossGroups) {
-							const match = where ? addInner(`bool_or(${where})`) : null
-							return match
-								? `count(DISTINCT ${innerAlias}.${distinctKey}) FILTER (WHERE ${match})`
+							return matchExpr
+								? `count(DISTINCT ${innerAlias}.${distinctKey}) FILTER (WHERE ${matchExpr})`
 								: `count(DISTINCT ${innerAlias}.${distinctKey})`
 						}
-						const match = where ? ` AND ${addInner(`bool_or(${where})`)}` : ''
+						const match = matchExpr ? ` AND ${matchExpr}` : ''
 						return `count(*) FILTER (WHERE ${innerAlias}.${distinctKey} IS NOT NULL${match})`
 					}
 					if (fn === 'count') {
@@ -806,11 +814,31 @@ class RenderContext {
 		innerCols.push(`${this.expr(distinctArg)} AS ${dk}`)
 		innerGroupPositions.push(innerCols.length)
 
+		// Collect filtered `count(*)` predicates so filtered `countDistinct` measures on the
+		// same slice reuse `count(*) > 0` instead of adding a redundant `bool_or(...)`.
+		const countedWheres = new Set<string>()
+		for (let i = 0; i < select.length; i++) {
+			if (groupedIndexSet.has(i)) continue
+			const item = select[i]
+			if (!item) continue
+			walk(item.node, (node) => {
+				if (node.kind !== 'aggregate' || node.fn !== 'count') return
+				const eff = stripRedundantFilter(node.where, this.guaranteedWhere)
+				if (eff) countedWheres.add(canonicalPredicateKey(eff))
+			})
+		}
+
+		// When the inner subquery groups solely by `__dk`, each inner row has a unique `__dk`
+		// (and `fdPlan.outerJoins` are proven to-one), so even outer `GROUPING SETS` can count
+		// rows directly via `MixedAggregate` without a `Sort` for `count(DISTINCT __dk)`.
+		const distinctAcrossGroups =
+			hasGroupingSets && innerGroupPositions.length > 1
 		const rewriteOuter = this.outerMeasureRenderer(
 			innerCols,
 			cd,
 			dk,
-			hasGroupingSets
+			distinctAcrossGroups,
+			countedWheres
 		)
 		const outerMeasureExprs = new Map<number, string>()
 		for (let i = 0; i < select.length; i++) {

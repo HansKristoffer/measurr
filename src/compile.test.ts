@@ -1734,11 +1734,48 @@ describe('SQL engine compiler optimizations', () => {
 		const sql = stmts[0]?.text ?? ''
 		expect(sql).toContain('AS "_cd"')
 		expect(sql).toContain('GROUP BY 1\n) AS "_cd"')
-		expect(sql).toContain(
-			'count(DISTINCT "_cd"."__dk") FILTER (WHERE "_cd"."__a'
-		)
-		expect(sql).toContain('bool_or(')
+		// Inner `_cd` groups solely by `__dk` and outer joins are proven to-one, so outer
+		// GROUPING SETS count rows directly (unlocking Hash/MixedAggregate without Sort) and
+		// reuse sibling `count(*) FILTER` states instead of duplicate `bool_or(...)`.
+		expect(sql).not.toContain('count(DISTINCT "_cd"."__dk")')
+		expect(sql).toContain('count(*) FILTER (WHERE "_cd"."__dk" IS NOT NULL')
+		expect(sql).not.toContain('bool_or(')
 		expect(sql).toContain('GROUP BY GROUPING SETS')
+
+		// When inner `_cd` groups by a non-FD column alongside `__dk`, outer `GROUPING SETS`
+		// must still deduplicate `__dk` across groups via `count(DISTINCT "_cd"."__dk")`.
+		const multiInner = postgresDialect({ timestamps: 'utc' }).compile({
+			from: ev.ref,
+			virtualJoins: [],
+			where: [],
+			select: [
+				{
+					alias: 'g_day',
+					node: {
+						kind: 'timeBucket',
+						unit: 'day',
+						item: ev.col('day').node,
+						timezone: 'UTC'
+					}
+				},
+				{
+					alias: 'm_units',
+					node: {
+						kind: 'aggregate',
+						fn: 'countDistinct',
+						arg: ev.col('unitId').node,
+						where: null
+					}
+				}
+			],
+			groupBy: [],
+			groupingSets: [[0], []],
+			orderBy: [],
+			limit: null,
+			now: NOW
+		})
+		expect(multiInner.text).toContain('GROUP BY 1, 2\n) AS "_cd"')
+		expect(multiInner.text).toContain('count(DISTINCT "_cd"."__dk")')
 	})
 
 	test('hoists common ungrouped aggregate filters into WHERE, strips redundant FILTER predicates via canonical equivalence, and never hoists on grouped queries', async () => {
