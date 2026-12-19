@@ -59,6 +59,7 @@ import {
 	planComparisonUnion,
 	planQuery,
 	previousRow,
+	resolvedSort,
 	rollupRawTotals,
 	sortRawRows,
 	timeBound,
@@ -3501,33 +3502,63 @@ export class BatchPlanner {
 			{ length: starts.length },
 			(_, k) => 1n << BigInt(k)
 		)
+		const otherSortQuery: NormalizedQuery = {
+			...first.query,
+			groupBy: otherDims,
+			sort: { by: otherDims[0] as string, direction: 'asc' }
+		}
 
 		let expandedCache: Row[] | null = null
 		const expandRows = (rows: readonly Row[]): Row[] => {
 			if (expandedCache) return expandedCache
-			const out: Row[] = []
-			for (let i = 0; i < rows.length; i++) {
-				const row = rows[i] as Row
+			// Sort the compact non-time groups once (`~400` rows) and emit buckets outer ×
+			// groups inner so the expanded rows are already ordered by `(bucket ASC, ...otherDims ASC)`.
+			const sortedGroups = sortRawRows(
+				first.dataset,
+				otherSortQuery,
+				[...rows],
+				first.dialect
+			)
+			const prepared: {
+				row: Row
+				presMask: bigint
+				parsed: string[][]
+			}[] = []
+			for (let i = 0; i < sortedGroups.length; i++) {
+				const row = sortedGroups[i] as Row
 				const rawPres = row[BITMASK_PRESENCE_ALIAS]
 				if (rawPres === null || rawPres === undefined) continue
 				const presMask = BigInt(rawPres as string | number | bigint)
 				if (presMask === 0n) continue
-				const parsed = pivotMeasures.map((m) => {
-					const raw = row[m.alias]
-					return raw === null || raw === undefined || raw === ''
-						? []
-						: String(raw).split(',')
-				})
-				for (let k = 0; k < starts.length; k++) {
-					if ((presMask & (bitMasks[k] as bigint)) === 0n) continue
-					const item: Row = { [bucketKeyAlias]: starts[k] }
-					for (let g = 0; g < otherGroupAliases.length; g++) {
+				const parsed = new Array<string[]>(pivotMeasures.length)
+				for (let mi = 0; mi < pivotMeasures.length; mi++) {
+					const pm = pivotMeasures[mi] as BucketPivot['measures'][number]
+					const raw = row[pm.alias]
+					parsed[mi] =
+						raw === null || raw === undefined || raw === ''
+							? []
+							: String(raw).split(',')
+				}
+				prepared.push({ row, presMask, parsed })
+			}
+			const out: Row[] = []
+			const gLen = otherGroupAliases.length
+			const mLen = pivotMeasures.length
+			for (let k = 0; k < starts.length; k++) {
+				const mask = bitMasks[k] as bigint
+				const bucketVal = starts[k]
+				for (let i = 0; i < prepared.length; i++) {
+					const prep = prepared[i] as (typeof prepared)[number]
+					if ((prep.presMask & mask) === 0n) continue
+					const src = prep.row
+					const item: Row = { [bucketKeyAlias]: bucketVal }
+					for (let g = 0; g < gLen; g++) {
 						const ga = otherGroupAliases[g] as string
-						if (ga in row) item[ga] = row[ga]
+						if (ga in src) item[ga] = src[ga]
 					}
-					for (let mi = 0; mi < pivotMeasures.length; mi++) {
+					for (let mi = 0; mi < mLen; mi++) {
 						const pm = pivotMeasures[mi] as BucketPivot['measures'][number]
-						const tok = parsed[mi]?.[k] ?? ''
+						const tok = prep.parsed[mi]?.[k] ?? ''
 						item[pm.alias] =
 							tok === '' ? (pm.fn === 'count' ? 0 : null) : Number(tok)
 					}
@@ -3538,6 +3569,7 @@ export class BatchPlanner {
 			return out
 		}
 
+		const exclusive = entries.length === 1
 		runShared(
 			entries,
 			(signal, trace) => first.execute(statement, signal, trace),
@@ -3549,7 +3581,25 @@ export class BatchPlanner {
 				}
 				const req = entry.request
 				const expanded = expandRows(rows)
-				if (req.skipSort) return expanded.slice(0, req.query.limit + 1)
+				const sort = resolvedSort(req.dataset, req.query)
+				const alreadyOrdered =
+					sort.by === bucketDimKey && sort.direction === 'asc'
+				if (req.skipSort) {
+					const sliced =
+						expanded.length > req.query.limit + 1
+							? expanded.slice(0, req.query.limit + 1)
+							: expanded
+					if (alreadyOrdered) preSortedBucketRows.add(sliced)
+					if (exclusive) ownedPivotRows.add(sliced)
+					return sliced
+				}
+				if (alreadyOrdered) {
+					return expanded.length > req.query.limit + 1
+						? expanded.slice(0, req.query.limit + 1)
+						: exclusive
+							? expanded
+							: [...expanded]
+				}
 				return sortRawRows(
 					req.dataset,
 					req.query,
@@ -4198,6 +4248,10 @@ function splitEntry(
 
 const BITMASK_PRESENCE_ALIAS = '__bm_pres'
 const MAX_BITMASK_BUCKETS = 62
+/** Tracks row arrays already ordered by `(bucketDim ASC, ...otherDims ASC NULLS LAST)`. */
+const preSortedBucketRows = new WeakSet<readonly Row[]>()
+/** Tracks exclusively-owned freshly allocated row arrays safe for in-place measure attachment. */
+const ownedPivotRows = new WeakSet<readonly Row[]>()
 
 function createBitmaskCollector() {
 	const items: {
@@ -4278,12 +4332,15 @@ function encodeFdValue(value: unknown): string {
 	return typeof value === 'number' ? `n:${value}` : `s:${String(value)}`
 }
 
-function makeFdKeyFn(fdDims: readonly string[]): (row: Row) => string {
+function makeFdKeyFn(fdDims: readonly string[]): (row: Row) => unknown {
 	if (fdDims.length === 0) return () => ''
 	const aliases = fdDims.map((dim) => columnAlias.groupKey(dim))
 	if (aliases.length === 1) {
 		const alias = aliases[0] as string
-		return (row) => encodeFdValue(row[alias])
+		return (row) => {
+			const v = row[alias]
+			return v === undefined ? null : v
+		}
 	}
 	return (row) =>
 		aliases.map((alias) => encodeFdValue(row[alias])).join('\u0001')
@@ -4569,26 +4626,56 @@ function tryDecomposeBucketBitmask(
 			)
 			return
 		}
-		const distinctByFd = new Map<string, number[][]>()
-		for (const row of halfBRows) {
-			distinctByFd.set(
-				fdKeyOf(row),
-				measureSpecs.map((s) => parseBitmaskCounts(row[s.alias]))
-			)
-		}
-		const out: Row[] = new Array(halfARows.length)
-		for (let i = 0; i < halfARows.length; i++) {
-			const row = halfARows[i] as Row
-			const combined: Row = { ...row }
-			const bIdx = bucketIndexByKey.get(String(row[bucketKeyAlias]))
-			const parsed =
-				bIdx !== undefined ? distinctByFd.get(fdKeyOf(row)) : undefined
+		const distinctByFd = new Map<unknown, number[][]>()
+		for (let i = 0; i < halfBRows.length; i++) {
+			const row = halfBRows[i] as Row
+			const parsed = new Array<number[]>(measureSpecs.length)
 			for (let s = 0; s < measureSpecs.length; s++) {
 				const spec = measureSpecs[s] as BucketBitmaskSpec
-				combined[spec.alias] =
+				parsed[s] = parseBitmaskCounts(row[spec.alias])
+			}
+			distinctByFd.set(fdKeyOf(row), parsed)
+		}
+		const canMutate = ownedPivotRows.has(halfARows)
+		const out: Row[] = canMutate
+			? (halfARows as Row[])
+			: new Array<Row>(halfARows.length)
+		const mLen = measureSpecs.length
+		let lastBucketVal: unknown
+		let lastBucketIdx: number | undefined
+		for (let i = 0; i < halfARows.length; i++) {
+			const row = halfARows[i] as Row
+			const target = canMutate ? row : { ...row }
+			const bVal = row[bucketKeyAlias]
+			let bIdx: number | undefined
+			if (bVal === lastBucketVal) {
+				bIdx = lastBucketIdx
+			} else {
+				lastBucketVal = bVal
+				bIdx = bucketIndexByKey.get(String(bVal))
+				lastBucketIdx = bIdx
+			}
+			const parsed =
+				bIdx !== undefined ? distinctByFd.get(fdKeyOf(row)) : undefined
+			for (let s = 0; s < mLen; s++) {
+				const spec = measureSpecs[s] as BucketBitmaskSpec
+				target[spec.alias] =
 					bIdx !== undefined && parsed ? (parsed[s]?.[bIdx] ?? 0) : 0
 			}
-			out[i] = combined
+			if (!canMutate) out[i] = target
+		}
+		const sort = resolvedSort(req.dataset, req.query)
+		if (
+			preSortedBucketRows.has(halfARows) &&
+			sort.by === bucketDimKey &&
+			sort.direction === 'asc'
+		) {
+			entry.resolve(
+				out.length > req.query.limit + 1
+					? out.slice(0, req.query.limit + 1)
+					: out
+			)
+			return
 		}
 		entry.resolve(
 			sortRawRows(req.dataset, req.query, out, req.dialect).slice(

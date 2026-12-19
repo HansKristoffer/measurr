@@ -2162,8 +2162,18 @@ export function sortRawRows(
 	const sortAlias = sortIsMeasure
 		? columnAlias.measure(sort.by)
 		: columnAlias.groupKey(sort.by)
-	const tieAliases = query.groupBy
-		.map((key) => ({ key, alias: columnAlias.groupKey(key) }))
+	const sortDim = !sortIsMeasure ? dataset.dimensions[sort.by] : undefined
+	const sortEntry = sortIsMeasure ? dataset.measures[sort.by] : undefined
+	const sortIsDirectLeaf =
+		sortEntry !== undefined &&
+		(sortEntry.kind === 'aggregate' || sortEntry.kind === 'share')
+	const sortIsCount = sortEntry?.result === 'count'
+	const tieSpecs = query.groupBy
+		.map((key) => ({
+			key,
+			alias: columnAlias.groupKey(key),
+			dim: dataset.dimensions[key]
+		}))
 		.filter((entry) => entry.alias !== sortAlias)
 
 	const compareVal = (
@@ -2175,57 +2185,117 @@ export function sortRawRows(
 		// PostgreSQL default: ASC puts NULLs last, DESC puts NULLs first.
 		if (a === null) return asc ? 1 : -1
 		if (b === null) return asc ? -1 : 1
-		const diff =
-			typeof a === 'number' && typeof b === 'number'
-				? a - b
-				: String(a) < String(b)
-					? -1
-					: String(a) > String(b)
-						? 1
-						: 0
+		let diff: number
+		if (typeof a === 'number' && typeof b === 'number') {
+			diff = a - b
+		} else if (typeof a === 'string' && typeof b === 'string') {
+			diff = a < b ? -1 : 1
+		} else {
+			const sa = String(a)
+			const sb = String(b)
+			diff = sa < sb ? -1 : sa > sb ? 1 : 0
+		}
 		return asc ? diff : -diff
+	}
+
+	const primaryAsc = sort.direction === 'asc'
+	const memo =
+		sortIsMeasure && !sortIsDirectLeaf ? new Map<string, number | null>() : null
+	const extractPrimary = (
+		row: Record<string, unknown>
+	): string | number | null => {
+		if (!sort.by) return null
+		if (sortIsMeasure) {
+			if (sortIsDirectLeaf) {
+				const rawVal = row[sortAlias]
+				if (typeof rawVal === 'number') {
+					return Number.isNaN(rawVal) ? (sortIsCount ? 0 : null) : rawVal
+				}
+				if (rawVal === null || rawVal === undefined) {
+					return sortIsCount ? 0 : null
+				}
+				const decoded = dialect.decodeNumber(rawVal)
+				return sortIsCount ? (decoded ?? 0) : decoded
+			}
+			const m = memo as Map<string, number | null>
+			m.clear()
+			return evalMeasureValue(dataset, sort.by, row, dialect, m)
+		}
+		return sortDim
+			? decodeKey(sortDim, row[sortAlias], dialect)
+			: (row[sortAlias] as string | number | null)
+	}
+
+	// Fast path for 0 or 1 tie-breaker column (avoids allocating a per-row `ties` array).
+	if (tieSpecs.length <= 1) {
+		const tie0Spec = tieSpecs[0]
+		const keyed = new Array<{
+			row: Record<string, unknown>
+			primary: string | number | null
+			tie0: string | number | null
+		}>(rawRows.length)
+		for (let i = 0; i < rawRows.length; i++) {
+			const row = rawRows[i] as Record<string, unknown>
+			const tie0 = tie0Spec
+				? tie0Spec.dim
+					? decodeKey(tie0Spec.dim, row[tie0Spec.alias], dialect)
+					: (row[tie0Spec.alias] as string | number | null)
+				: null
+			keyed[i] = { row, primary: extractPrimary(row), tie0 }
+		}
+		keyed.sort((a, b) => {
+			if (sort.by) {
+				const primary = compareVal(a.primary, b.primary, primaryAsc)
+				if (primary !== 0) return primary
+			}
+			return tie0Spec ? compareVal(a.tie0, b.tie0, true) : 0
+		})
+		const out = new Array<Record<string, unknown>>(keyed.length)
+		for (let i = 0; i < keyed.length; i++) {
+			out[i] = (keyed[i] as (typeof keyed)[number]).row
+		}
+		return out
 	}
 
 	// Schwartzian transform: extract primary + tie-breaker keys once per row (O(N))
 	// instead of re-evaluating measure expressions and decoding keys on every comparison.
-	const primaryAsc = sort.direction === 'asc'
-	const memo = new Map<string, number | null>()
-	const keyed = rawRows.map((row) => {
-		let primary: string | number | null = null
-		if (sort.by) {
-			if (sortIsMeasure) {
-				memo.clear()
-				primary = evalMeasureValue(dataset, sort.by, row, dialect, memo)
-			} else {
-				const dim = dataset.dimensions[sort.by]
-				primary = dim
-					? decodeKey(dim, row[sortAlias], dialect)
-					: (row[sortAlias] as string | number | null)
+	const keyed = new Array<{
+		row: Record<string, unknown>
+		primary: string | number | null
+		ties: (string | number | null)[]
+	}>(rawRows.length)
+	for (let r = 0; r < rawRows.length; r++) {
+		const row = rawRows[r] as Record<string, unknown>
+		const ties = new Array<string | number | null>(tieSpecs.length)
+		for (let i = 0; i < tieSpecs.length; i++) {
+			const tie = tieSpecs[i] as {
+				key: string
+				alias: string
+				dim: AnyDimension | undefined
 			}
-		}
-		const ties = new Array<string | number | null>(tieAliases.length)
-		for (let i = 0; i < tieAliases.length; i++) {
-			const tie = tieAliases[i] as { key: string; alias: string }
-			const dim = dataset.dimensions[tie.key]
-			ties[i] = dim
-				? decodeKey(dim, row[tie.alias], dialect)
+			ties[i] = tie.dim
+				? decodeKey(tie.dim, row[tie.alias], dialect)
 				: (row[tie.alias] as string | number | null)
 		}
-		return { row, primary, ties }
-	})
+		keyed[r] = { row, primary: extractPrimary(row), ties }
+	}
 
 	keyed.sort((a, b) => {
 		if (sort.by) {
 			const primary = compareVal(a.primary, b.primary, primaryAsc)
 			if (primary !== 0) return primary
 		}
-		for (let i = 0; i < tieAliases.length; i++) {
+		for (let i = 0; i < tieSpecs.length; i++) {
 			const secondary = compareVal(a.ties[i] ?? null, b.ties[i] ?? null, true)
 			if (secondary !== 0) return secondary
 		}
 		return 0
 	})
-	return keyed.map((entry) => entry.row)
+	const out = new Array<Record<string, unknown>>(keyed.length)
+	for (let i = 0; i < keyed.length; i++) {
+		out[i] = (keyed[i] as (typeof keyed)[number]).row
+	}
+	return out
 }
 
 function orderBy(
@@ -2808,13 +2878,17 @@ export function decodeKey(
 	switch (dimension.kind) {
 		case 'number':
 		case 'timePart':
-			return dialect.decodeNumber(raw)
+			return typeof raw === 'number'
+				? Number.isNaN(raw)
+					? null
+					: raw
+				: dialect.decodeNumber(raw)
 		case 'relation':
 		case 'manyToMany':
 			if (typeof raw === 'string') return raw
 			return dialect.decodeNumber(raw) ?? String(raw)
 		default:
-			return String(raw)
+			return typeof raw === 'string' ? raw : String(raw)
 	}
 }
 
@@ -2959,25 +3033,86 @@ export function shapeRows(
 	const truncated = query.groupBy.length > 0 && rawRows.length > query.limit
 	const kept = truncated ? rawRows.slice(0, query.limit) : rawRows
 
-	// Resolve dimensions and aliases once instead of per row.
+	// Resolve dimensions, aliases, and leaf measures once instead of per row.
 	const groups = query.groupBy.map((key) => ({
 		key,
 		dimension: dimensionOf(dataset, key),
 		keyAlias: columnAlias.groupKey(key),
-		labelAlias: columnAlias.groupLabel(key)
+		labelAlias: columnAlias.groupLabel(key),
+		isProto: key === '__proto__'
 	}))
-	const rows = kept.map((raw): ShapedRow => {
-		const row: ShapedRow = {}
-		for (const { key, dimension, keyAlias, labelAlias } of groups) {
-			const value = decodeKey(dimension, raw[keyAlias], dialect)
-			setEntry(row, key, {
-				key: value,
-				label: labelOf(dimension, value, raw[labelAlias])
+	const directMeasures: {
+		key: string
+		alias: string
+		isCount: boolean
+		isProto: boolean
+	}[] = []
+	const sqlMeasureKeys: { key: string; isProto: boolean }[] = []
+	let allDirect = true
+	for (const key of query.measures) {
+		const entry = measureOf(dataset, key)
+		if (entry.kind === 'resolved') continue
+		const isProto = key === '__proto__'
+		sqlMeasureKeys.push({ key, isProto })
+		if (entry.kind === 'aggregate' || entry.kind === 'share') {
+			directMeasures.push({
+				key,
+				alias: columnAlias.measure(key),
+				isCount: entry.result === 'count',
+				isProto
 			})
+		} else {
+			allDirect = false
 		}
-		writeMeasures(row, dataset, query.measures, raw, dialect)
-		return row
-	})
+	}
+
+	const memo = allDirect ? null : new Map<string, number | null>()
+	const rows = new Array<ShapedRow>(kept.length)
+	const groupLen = groups.length
+	const dmLen = directMeasures.length
+	const smLen = sqlMeasureKeys.length
+
+	for (let i = 0; i < kept.length; i++) {
+		const raw = kept[i] as Record<string, unknown>
+		const row: ShapedRow = {}
+		for (let g = 0; g < groupLen; g++) {
+			const group = groups[g] as (typeof groups)[number]
+			const value = decodeKey(group.dimension, raw[group.keyAlias], dialect)
+			const cell = {
+				key: value,
+				label: labelOf(group.dimension, value, raw[group.labelAlias])
+			}
+			if (group.isProto) setEntry(row, group.key, cell)
+			else row[group.key] = cell
+		}
+		if (allDirect) {
+			for (let m = 0; m < dmLen; m++) {
+				const spec = directMeasures[m] as (typeof directMeasures)[number]
+				const rawVal = raw[spec.alias]
+				let val: number | null
+				if (typeof rawVal === 'number') {
+					val = Number.isNaN(rawVal) ? (spec.isCount ? 0 : null) : rawVal
+				} else if (rawVal === null || rawVal === undefined) {
+					val = spec.isCount ? 0 : null
+				} else {
+					const decoded = dialect.decodeNumber(rawVal)
+					val = spec.isCount ? (decoded ?? 0) : decoded
+				}
+				if (spec.isProto) setEntry(row, spec.key, val)
+				else row[spec.key] = val
+			}
+		} else {
+			const mMap = memo as Map<string, number | null>
+			mMap.clear()
+			for (let m = 0; m < smLen; m++) {
+				const spec = sqlMeasureKeys[m] as (typeof sqlMeasureKeys)[number]
+				const val = evalMeasureValue(dataset, spec.key, raw, dialect, mMap)
+				if (spec.isProto) setEntry(row, spec.key, val)
+				else row[spec.key] = val
+			}
+		}
+		rows[i] = row
+	}
 
 	return { rows, kept, truncated }
 }
