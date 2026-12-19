@@ -3582,8 +3582,15 @@ export class BatchPlanner {
 				const req = entry.request
 				const expanded = expandRows(rows)
 				const sort = resolvedSort(req.dataset, req.query)
+				const reqOtherDims = req.query.groupBy.filter((d) => d !== bucketDimKey)
+				const sameOtherDimsOrder =
+					otherDims.length === 1 ||
+					(reqOtherDims.length === otherDims.length &&
+						reqOtherDims.every((d, i) => d === otherDims[i]))
 				const alreadyOrdered =
-					sort.by === bucketDimKey && sort.direction === 'asc'
+					sort.by === bucketDimKey &&
+					sort.direction === 'asc' &&
+					sameOtherDimsOrder
 				if (req.skipSort) {
 					const sliced =
 						expanded.length > req.query.limit + 1

@@ -1413,6 +1413,147 @@ for (const engine of ENGINES) {
 				},
 				SLOW
 			)
+
+			test.skipIf(
+				engine.name !== 'postgres' && engine.name !== 'postgres timestamptz'
+			)(
+				'broad-tenant bitmask decomposition and compact bucket-pivot match memory exactly',
+				async () => {
+					const statements: string[] = []
+					const recording: AnalyticsSource = {
+						dialect: source.dialect,
+						execute: (stmt, opts) => {
+							statements.push(stmt.text)
+							return source.execute(stmt, opts)
+						}
+					}
+					const pgAnalytics = createAnalytics({
+						datasets: [sprays],
+						resolvers: {
+							sprays: {
+								spraysPerDay: ({ rows, totals }) => ({
+									rows: rows.map(({ values }) => values.sprays),
+									totals: totals.sprays
+								})
+							}
+						},
+						sources: { main: recording },
+						tenant: (c: { tenantId: typeof allTenants }) => c.tenantId,
+						timezone: () => 'Europe/Copenhagen',
+						maxGroupBy: 3,
+						maxLimit: 20_000,
+						now: () => NOW
+					})
+					const memAnalytics = createAnalytics({
+						datasets: [sprays],
+						resolvers: {
+							sprays: {
+								spraysPerDay: ({ rows, totals }) => ({
+									rows: rows.map(({ values }) => values.sprays),
+									totals: totals.sprays
+								})
+							}
+						},
+						sources: { main: memorySource(TABLES) },
+						tenant: (c: { tenantId: typeof allTenants }) => c.tenantId,
+						timezone: () => 'Europe/Copenhagen',
+						maxGroupBy: 3,
+						maxLimit: 20_000,
+						now: () => NOW
+					})
+
+					const allCtx = { tenantId: allTenants } as const
+					const cur = { from: '2026-09-20', to: '2026-10-07' } as const
+					const prev = { from: '2026-09-02', to: '2026-09-19' } as const
+					const queries = [
+						// KPIs + placement pivot + daily mixed (bitmask + one-pass)
+						{ dataset: 'sprays', measures: ['sprays', 'units'], period: cur },
+						{ dataset: 'sprays', measures: ['sprays', 'units'], period: prev },
+						{
+							dataset: 'sprays',
+							measures: ['sprays', 'units'],
+							groupBy: ['placement'],
+							totals: false,
+							period: cur
+						},
+						{
+							dataset: 'sprays',
+							measures: ['sprays', 'units'],
+							groupBy: ['day'],
+							limit: 500,
+							totals: false,
+							period: cur
+						},
+						// Distinct-only bitmask with presenceOnly (`units` only, by week)
+						{
+							dataset: 'sprays',
+							measures: ['units'],
+							groupBy: ['week'],
+							limit: 500,
+							totals: false,
+							period: cur
+						},
+						// Open-dimension time-series (`day` + `unit`, `sprays` + `reports` + `units`)
+						// exercising BOTH BucketPivot (Half A) and BucketDistinctBitmask (Half B)
+						{
+							dataset: 'sprays',
+							measures: ['sprays', 'reports', 'units'],
+							groupBy: ['day', 'unit'],
+							limit: 500,
+							totals: false,
+							period: cur
+						},
+						// Same open-dimension time-series with non-default descending measure sort
+						{
+							dataset: 'sprays',
+							measures: ['sprays', 'reports'],
+							groupBy: ['day', 'unit'],
+							sort: { by: 'sprays', direction: 'desc' },
+							limit: 500,
+							totals: false,
+							period: prev
+						},
+						// Different `groupBy` order with multiple non-time dims (`placement`, `unit`)
+						{
+							dataset: 'sprays',
+							measures: ['sprays'],
+							groupBy: ['day', 'placement', 'unit'],
+							limit: 500,
+							totals: false,
+							period: cur
+						},
+						{
+							dataset: 'sprays',
+							measures: ['sprays'],
+							groupBy: ['day', 'unit', 'placement'],
+							limit: 500,
+							totals: false,
+							period: cur
+						}
+					] as const
+
+					const batch = pgAnalytics.batch()
+					const pgResults = await Promise.all(
+						queries.map((q) => pgAnalytics.query(q as never, allCtx, { batch }))
+					)
+					const memResults = await Promise.all(
+						queries.map((q) => memAnalytics.query(q as never, allCtx))
+					)
+
+					// Confirm both Postgres optimizations actually fired on the batch.
+					expect(
+						statements.some((s) => s.includes('bit_or(1::bigint <<'))
+					).toBe(true)
+					expect(
+						statements.some((s) => s.includes('array_to_string(ARRAY['))
+					).toBe(true)
+
+					for (let i = 0; i < queries.length; i++) {
+						expect(pgResults[i]).toEqual(memResults[i])
+					}
+				},
+				SLOW
+			)
 		})
 
 		test.skipIf(engine.name !== 'postgres')(

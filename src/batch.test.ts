@@ -8,6 +8,7 @@ import {
 	type AnalyticsCache,
 	type AnalyticsSource,
 	allRows,
+	allTenants,
 	caseWhen,
 	createAnalytics,
 	defineDataset,
@@ -15,6 +16,7 @@ import {
 	eq,
 	exists,
 	measure,
+	type Tenant,
 	table
 } from './index.js'
 import {
@@ -1694,5 +1696,152 @@ describe('the planner', () => {
 			ctx
 		)
 		expect(stmts.some((s) => s.text.includes('GROUPING SETS'))).toBe(false)
+	})
+
+	test('broad-tenant distinct scans decompose bucket bitmasks, use compact bucket pivots, and split wide disjoint spans while narrow tenants stay merged', async () => {
+		const pg = createAnalytics({
+			datasets: [sprays],
+			resolvers: {
+				sprays: {
+					spraysPerDay: ({ rows, totals }) => ({
+						rows: rows.map(({ values }) => values.sprays),
+						totals: totals.sprays
+					})
+				}
+			},
+			sources: {
+				main: { dialect: postgresDialect(), execute: async () => [] }
+			},
+			tenant: (c: { tenant: Tenant }) => c.tenant,
+			maxLimit: 20_000,
+			now: () => NOW
+		})
+
+		const cur30 = { from: '2026-09-08', to: '2026-10-07' } as const
+		const prev30 = { from: '2026-08-09', to: '2026-09-07' } as const
+		const cur90 = { from: '2026-07-10', to: '2026-10-07' } as const
+		const prev90 = { from: '2026-04-11', to: '2026-07-09' } as const
+
+		// 1. Broad tenant (`allTenants`): time-bucketed distinct + KPIs decomposes into a
+		//    one-pass bucket scan + a shared pure-FD bitmask GROUPING SETS scan (2 statements),
+		//    and keeps two 90-day disjoint FD periods split into 2 parallel scans.
+		const broad30 = await pg.explainBatch(
+			[
+				{
+					dataset: 'sprays',
+					measures: ['sprays', 'units'],
+					period: cur30
+				},
+				{
+					dataset: 'sprays',
+					measures: ['sprays', 'units'],
+					period: prev30
+				},
+				{
+					dataset: 'sprays',
+					measures: ['sprays', 'units'],
+					groupBy: ['day'],
+					limit: 500,
+					totals: false,
+					period: cur30
+				},
+				{
+					dataset: 'sprays',
+					measures: ['sprays', 'units'],
+					groupBy: ['day'],
+					limit: 500,
+					totals: false,
+					period: prev30
+				}
+			],
+			{ tenant: allTenants }
+		)
+		expect(broad30).toHaveLength(2)
+		expect(broad30.some((s) => s.text.includes('bit_or(1::bigint <<'))).toBe(
+			true
+		)
+
+		// 2. Broad tenant with >62d disjoint FD periods stays split (2 scans), whereas a single
+		//    narrow tenant merges both 90-day periods into 1 scan.
+		const broad90 = await pg.explainBatch(
+			[
+				{ dataset: 'sprays', measures: ['units'], period: cur90 },
+				{ dataset: 'sprays', measures: ['units'], period: prev90 }
+			],
+			{ tenant: allTenants }
+		)
+		expect(broad90).toHaveLength(2)
+
+		const narrow90 = await pg.explainBatch(
+			[
+				{ dataset: 'sprays', measures: ['units'], period: cur90 },
+				{ dataset: 'sprays', measures: ['units'], period: prev90 }
+			],
+			{ tenant: 'A' }
+		)
+		expect(narrow90).toHaveLength(1)
+
+		// 3. Broad tenant open-dimension time-series (`day` + `unit`, limit >= 500) uses compact
+		//    BucketPivot and keeps disjoint `cur` and `prev` periods in parallel scans; low limit
+		//    or narrow tenant keeps standard grouped SQL.
+		const pivotBatch = await pg.explainBatch(
+			[
+				{
+					dataset: 'sprays',
+					measures: ['sprays'],
+					groupBy: ['day', 'unit'],
+					limit: 500,
+					totals: false,
+					period: cur30
+				},
+				{
+					dataset: 'sprays',
+					measures: ['sprays'],
+					groupBy: ['day', 'unit'],
+					limit: 500,
+					totals: false,
+					period: prev30
+				}
+			],
+			{ tenant: allTenants }
+		)
+		expect(pivotBatch).toHaveLength(2)
+		expect(
+			pivotBatch.every(
+				(s) =>
+					s.text.includes('bit_or(') &&
+					s.text.includes('array_to_string(ARRAY[')
+			)
+		).toBe(true)
+
+		const lowLimit = await pg.explainBatch(
+			[
+				{
+					dataset: 'sprays',
+					measures: ['sprays'],
+					groupBy: ['day', 'unit'],
+					limit: 100,
+					totals: false,
+					period: cur30
+				}
+			],
+			{ tenant: allTenants }
+		)
+		expect(lowLimit[0]?.text).not.toContain('array_to_string(ARRAY[')
+
+		const narrowOpen = await pg.explainBatch(
+			[
+				{
+					dataset: 'sprays',
+					measures: ['sprays'],
+					groupBy: ['day', 'unit'],
+					limit: 500,
+					totals: false,
+					period: cur30
+				}
+			],
+			{ tenant: 'A' }
+		)
+		expect(narrowOpen[0]?.text).not.toContain('array_to_string(ARRAY[')
 	})
 })
