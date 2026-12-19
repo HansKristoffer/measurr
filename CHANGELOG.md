@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.1.3](https://github.com/HansKristoffer/measurr/compare/v1.1.2...v1.1.3) (2026-12-19)
+
+
+### Performance Improvements
+
+* speed up broad-tenant Postgres distinct and open-dimension time series ([#41](https://github.com/HansKristoffer/measurr/issues/41)) ([b70b7d2](https://github.com/HansKristoffer/measurr/commit/b70b7d2f982d8f4c8309c1f01cba017416b6142a))
+
 ## [1.1.2](https://github.com/HansKristoffer/measurr/compare/v1.1.1...v1.1.2) (2026-12-14)
 
 
