@@ -36,6 +36,7 @@ import {
 	ROW_COUNT,
 	type Tenant,
 	addComparisonColumns,
+	allTenants,
 	and,
 	baseWhere,
 	canonicalJson,
@@ -1479,7 +1480,10 @@ export class BatchPlanner {
 	 * without widening their grain to time-series dimensions like `day`.
 	 */
 	private coalesceDistinctPool(entries: PendingEntry[]): void {
-		const byGrain = new Map<string, PendingEntry[]>()
+		const byGrain = new Map<
+			string,
+			{ entries: PendingEntry[]; hasNonFd: boolean }
+		>()
 		for (const entry of entries) {
 			const req = entry.request
 			const sig = multiPassSignature(req)
@@ -1503,11 +1507,32 @@ export class BatchPlanner {
 				nonFdDims,
 				isolation
 			])
-			pushTo(byGrain, key, entry)
+			let bucket = byGrain.get(key)
+			if (!bucket) {
+				bucket = { entries: [], hasNonFd: nonFdDims.length > 0 }
+				byGrain.set(key, bucket)
+			}
+			bucket.entries.push(entry)
 		}
 
-		for (const grainEntries of byGrain.values()) {
-			const clusters = clusterContiguousEntries(grainEntries)
+		// Always coalesce strictly overlapping periods (shared row scans). For broad multi-tenant
+		// or platform-wide distinct scans, avoid merging disjoint touching periods on non-FD
+		// grains (e.g. time-series `day`/`week`) or spans wider than 62 days: splitting lets
+		// Postgres keep inner HashAggregates in memory, use Bitmap Index Scans, execute periods in
+		// parallel, and avoid hitting outer `maxLimit` truncation retries. Narrow single/few-tenant
+		// queries stay merged to save statement round-trips.
+		const MAX_BROAD_DISJOINT_FD_SPAN_MS = 62 * 86_400_000
+		for (const { entries: grainEntries, hasNonFd } of byGrain.values()) {
+			const sampleTenant = grainEntries[0]?.request.tenant
+			const broad =
+				sampleTenant === allTenants ||
+				(Array.isArray(sampleTenant) && sampleTenant.length > 5)
+			const maxDisjointSpanMs = !broad
+				? Number.POSITIVE_INFINITY
+				: hasNonFd
+					? 0
+					: MAX_BROAD_DISJOINT_FD_SPAN_MS
+			const clusters = clusterContiguousEntries(grainEntries, maxDisjointSpanMs)
 			for (const cluster of clusters) {
 				if (cluster.entries.length === 1) {
 					runSolo(cluster.entries[0] as PendingEntry)
@@ -3538,8 +3563,20 @@ function nonFdGroupDimsOf(req: BatchRequest, distinctArg: ExprNode): string[] {
 	return nonFd.sort()
 }
 
+function spansOverlap(a: Span, b: Span): boolean {
+	return (
+		Number.isFinite(a.startMs) &&
+		Number.isFinite(a.endMs) &&
+		Number.isFinite(b.startMs) &&
+		Number.isFinite(b.endMs) &&
+		a.startMs < b.endMs &&
+		b.startMs < a.endMs
+	)
+}
+
 function clusterContiguousEntries(
-	entries: PendingEntry[]
+	entries: PendingEntry[],
+	maxDisjointSpanMs = Number.POSITIVE_INFINITY
 ): { span: Span; entries: PendingEntry[] }[] {
 	const clusters: { span: Span; entries: PendingEntry[] }[] = entries.map(
 		(entry) => ({
@@ -3547,25 +3584,38 @@ function clusterContiguousEntries(
 			entries: [entry]
 		})
 	)
-	let merged = true
-	while (merged) {
-		merged = false
-		for (let i = 0; i < clusters.length && !merged; i++) {
-			const a = clusters[i]
-			if (!a) continue
-			for (let j = i + 1; j < clusters.length; j++) {
-				const b = clusters[j]
-				if (!b) continue
-				const sameInfinite =
-					a.span.startMs === b.span.startMs && a.span.endMs === b.span.endMs
-				if (!sameInfinite && !spansContiguous(a.span, b.span)) continue
-				a.span = unionSpans(a.span, b.span)
-				a.entries.push(...b.entries)
-				clusters.splice(j, 1)
-				merged = true
-				break
+	const mergePass = (canMerge: (a: Span, b: Span) => boolean): void => {
+		let merged = true
+		while (merged) {
+			merged = false
+			for (let i = 0; i < clusters.length && !merged; i++) {
+				const a = clusters[i]
+				if (!a) continue
+				for (let j = i + 1; j < clusters.length; j++) {
+					const b = clusters[j]
+					if (!b) continue
+					if (!canMerge(a.span, b.span)) continue
+					a.span = unionSpans(a.span, b.span)
+					a.entries.push(...b.entries)
+					clusters.splice(j, 1)
+					merged = true
+					break
+				}
 			}
 		}
+	}
+	// Pass 1: always merge identical infinite spans and strictly overlapping finite spans.
+	mergePass(
+		(a, b) =>
+			(a.startMs === b.startMs && a.endMs === b.endMs) || spansOverlap(a, b)
+	)
+	// Pass 2: merge disjoint touching spans only within `maxDisjointSpanMs`.
+	if (maxDisjointSpanMs > 0) {
+		mergePass((a, b) => {
+			if (!spansContiguous(a, b)) return false
+			const u = unionSpans(a, b)
+			return u.endMs - u.startMs <= maxDisjointSpanMs
+		})
 	}
 	return clusters
 }
