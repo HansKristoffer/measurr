@@ -17,6 +17,7 @@
  */
 import {
 	type BucketDistinctBitmask,
+	type BucketPivot,
 	COMPARISON_PART_ALIAS,
 	type Dialect,
 	GROUPING_MASK_ALIAS,
@@ -40,6 +41,7 @@ import {
 	allTenants,
 	and,
 	baseWhere,
+	bucketBounds,
 	canonicalJson,
 	columnAlias,
 	currencyCarrierMap,
@@ -137,6 +139,8 @@ export type BatchRequest = {
 	sourceName?: string | undefined
 	/** Internal time-bucket distinct bitmask half created by decomposing a grouped distinct scan. */
 	bucketBitmask?: BucketBitmaskRequest | undefined
+	/** Internal hint: caller's recombiner performs final `sortRawRows`, so avoid sorting twice. */
+	skipSort?: boolean | undefined
 	/** Builds the standalone statement (used when uncoalesced or on shared failure retry). */
 	alone: () => SelectStatement
 }
@@ -1167,7 +1171,7 @@ export class BatchPlanner {
 		}
 
 		if (coalesceable.length + comparisonUnionEntries.length < 2) {
-			for (const entry of coalesceable) runSolo(entry)
+			for (const entry of coalesceable) this.runBucketPivotOrSolo(entry)
 			for (const entry of comparisonUnionEntries) runSolo(entry)
 			return
 		}
@@ -1915,7 +1919,7 @@ export class BatchPlanner {
 
 		for (const groupEntries of byGroup.values()) {
 			if (groupEntries.length === 1) {
-				runSolo(groupEntries[0] as PendingEntry)
+				this.runBucketPivotOrSolo(groupEntries[0] as PendingEntry)
 				continue
 			}
 
@@ -2041,7 +2045,7 @@ export class BatchPlanner {
 
 			for (const cluster of clusters) {
 				if (cluster.entries.length === 1) {
-					runSolo(cluster.entries[0] as PendingEntry)
+					this.runBucketPivotOrSolo(cluster.entries[0] as PendingEntry)
 					continue
 				}
 				const allExact = cluster.entries.every((e) => {
@@ -2204,7 +2208,10 @@ export class BatchPlanner {
 		const first = entries[0]?.request
 		if (!first) return
 		if (entries.length === 1) {
-			runSolo(entries[0] as PendingEntry)
+			this.runBucketPivotOrSolo(entries[0] as PendingEntry)
+			return
+		}
+		if (strategy === 'grouped' && this.tryRunBucketPivot(entries)) {
 			return
 		}
 		const measures = new Set<string>()
@@ -3329,6 +3336,233 @@ export class BatchPlanner {
 		)
 	}
 
+	private runBucketPivotOrSolo(entry: PendingEntry): void {
+		if (!this.tryRunBucketPivot([entry])) runSolo(entry)
+	}
+
+	/**
+	 * Executes an exact-match broad-tenant open-dimension time-series slot (4..62 day/week/month
+	 * buckets, simple `count`/`sum`/`min`/`max` measures) as a compact `BucketPivot` scan grouped
+	 * solely by the non-time dimensions, expanding the dense per-group bucket vectors in JS.
+	 */
+	private tryRunBucketPivot(entries: PendingEntry[]): boolean {
+		const first = entries[0]?.request
+		if (
+			!first?.grouped ||
+			first.explicitGroupingSets ||
+			first.previous !== null ||
+			!first.period ||
+			hasManyToMany(first) ||
+			!first.dialect.capabilities?.bucketDistinctBitmask
+		) {
+			return false
+		}
+		if (entries.some((e) => e.request.rollupHelpers)) return false
+		const broad =
+			first.tenant === allTenants ||
+			(Array.isArray(first.tenant) && first.tenant.length > 5)
+		if (!broad) return false
+
+		const timeBucketDims = first.query.groupBy.filter(
+			(d) => first.dataset.dimensions[d]?.kind === 'timeBucket'
+		)
+		if (timeBucketDims.length !== 1) return false
+		const bucketDimKey = timeBucketDims[0] as string
+		const bucketDim = first.dataset.dimensions[bucketDimKey]
+		if (
+			bucketDim?.kind !== 'timeBucket' ||
+			bucketDim.time !== first.query.time ||
+			(bucketDim.unit !== 'day' &&
+				bucketDim.unit !== 'week' &&
+				bucketDim.unit !== 'month')
+		) {
+			return false
+		}
+		const unit = bucketDim.unit
+		const otherDims = first.query.groupBy.filter((d) => d !== bucketDimKey)
+		if (otherDims.length === 0) return false
+		if (
+			openDimensionsOf(first.dataset, otherDims, first.period, first.query.time)
+				.length === 0
+		) {
+			return false
+		}
+		let maxLimit = first.query.limit
+		const measureSet = new Set<string>()
+		for (const { request } of entries) {
+			if (request.query.limit < 500) return false
+			maxLimit = Math.max(maxLimit, request.query.limit)
+			for (const m of request.measures) measureSet.add(m)
+		}
+		const measures = definitionOrder(first.dataset, measureSet)
+		if (measures.length === 0 || measures.length > 3) return false
+		if (
+			first.dataset.currencyColumn &&
+			moneyLeafMeasures(first.dataset, measures).length > 0
+		) {
+			return false
+		}
+
+		const pivotMeasures: BucketPivot['measures'][number][] = []
+		for (const m of measures) {
+			const node = measureNode(first.dataset, m)
+			if (
+				node.kind !== 'aggregate' ||
+				(node.fn !== 'count' &&
+					node.fn !== 'sum' &&
+					node.fn !== 'min' &&
+					node.fn !== 'max') ||
+				(node.where && hasExists(node.where))
+			) {
+				return false
+			}
+			pivotMeasures.push({
+				alias: columnAlias.measure(m),
+				fn: node.fn,
+				arg: node.arg,
+				where: node.where
+			})
+		}
+
+		const field = timeFieldOf(first.dataset, bucketDim.time)
+		const zone = fieldZone(field, first.timezone)
+		const starts = bucketStarts(first.period.from, first.period.to, unit, zone)
+		if (
+			starts.length < 4 ||
+			starts.length > MAX_BITMASK_BUCKETS ||
+			pivotMeasures.length * starts.length > 128
+		) {
+			return false
+		}
+
+		const dateOnly = field.columnType === 'date'
+		const buckets: { start: Date | string; end: Date | string }[] = []
+		for (const key of starts) {
+			const bounds = bucketBounds(key, unit, zone)
+			const startAt = bounds[0]?.at
+			const endAt = bounds[1]?.at
+			if (!startAt || !endAt) return false
+			buckets.push(
+				dateOnly
+					? { start: localDate(startAt, zone), end: localDate(endAt, zone) }
+					: { start: startAt, end: endAt }
+			)
+		}
+
+		const groups = groupColumns(first.dataset, otherDims, first.timezone)
+		const deferrableJoins = deferrableRelationTables(first.dataset)
+		const where = [
+			...baseWhere(
+				first.dataset,
+				first.tenant,
+				{
+					time: first.query.time,
+					start: first.period.start,
+					end: first.period.end,
+					timezone: first.timezone
+				},
+				first.rowScope
+			),
+			...first.filterNodes
+		]
+		const statement = withComment(
+			{
+				from: first.dataset.from,
+				virtualJoins: groups.virtualJoins,
+				where,
+				select: groups.select,
+				groupBy: groups.select.map((_, i) => i),
+				orderBy: [],
+				limit: maxLimit + 1,
+				now: first.now,
+				...(deferrableJoins.length > 0 && { deferrableJoins }),
+				bucketPivot: {
+					unit,
+					timeExpr: field.column,
+					timezone: zone,
+					...(dateOnly && { dateOnly: true }),
+					firstBucket: starts[0] as string,
+					buckets,
+					presenceAlias: BITMASK_PRESENCE_ALIAS,
+					measures: pivotMeasures
+				}
+			},
+			entries.some((e) => e.request.commentTags),
+			first.dataset.key,
+			entries.map((e) => e.request.metric)
+		)
+
+		const bucketKeyAlias = columnAlias.groupKey(bucketDimKey)
+		const otherGroupAliases = otherDims.flatMap((key) => [
+			columnAlias.groupKey(key),
+			columnAlias.groupLabel(key)
+		])
+		const bitMasks = Array.from(
+			{ length: starts.length },
+			(_, k) => 1n << BigInt(k)
+		)
+
+		let expandedCache: Row[] | null = null
+		const expandRows = (rows: readonly Row[]): Row[] => {
+			if (expandedCache) return expandedCache
+			const out: Row[] = []
+			for (let i = 0; i < rows.length; i++) {
+				const row = rows[i] as Row
+				const rawPres = row[BITMASK_PRESENCE_ALIAS]
+				if (rawPres === null || rawPres === undefined) continue
+				const presMask = BigInt(rawPres as string | number | bigint)
+				if (presMask === 0n) continue
+				const parsed = pivotMeasures.map((m) => {
+					const raw = row[m.alias]
+					return raw === null || raw === undefined || raw === ''
+						? []
+						: String(raw).split(',')
+				})
+				for (let k = 0; k < starts.length; k++) {
+					if ((presMask & (bitMasks[k] as bigint)) === 0n) continue
+					const item: Row = { [bucketKeyAlias]: starts[k] }
+					for (let g = 0; g < otherGroupAliases.length; g++) {
+						const ga = otherGroupAliases[g] as string
+						if (ga in row) item[ga] = row[ga]
+					}
+					for (let mi = 0; mi < pivotMeasures.length; mi++) {
+						const pm = pivotMeasures[mi] as BucketPivot['measures'][number]
+						const tok = parsed[mi]?.[k] ?? ''
+						item[pm.alias] =
+							tok === '' ? (pm.fn === 'count' ? 0 : null) : Number(tok)
+					}
+					out.push(item)
+				}
+			}
+			expandedCache = out
+			return out
+		}
+
+		runShared(
+			entries,
+			(signal, trace) => first.execute(statement, signal, trace),
+			(entry, rows) => {
+				if (rows.length > maxLimit) {
+					return onDispatch(entry.request.dispatch, () =>
+						runAlone(entry.request, entry.request.signal, true)
+					)
+				}
+				const req = entry.request
+				const expanded = expandRows(rows)
+				if (req.skipSort) return expanded.slice(0, req.query.limit + 1)
+				return sortRawRows(
+					req.dataset,
+					req.query,
+					[...expanded],
+					req.dialect
+				).slice(0, req.query.limit + 1)
+			},
+			this.dispatchOrigin,
+			'grouped'
+		)
+		return true
+	}
+
 	private runUngroupedCluster(
 		{ span, commonKeys, entries }: UngroupedCluster,
 		strategy: StatementStrategy = 'ungrouped'
@@ -4243,6 +4477,7 @@ function tryDecomposeBucketBitmask(
 		halfAReq = {
 			...req,
 			measures: onePassMeasures,
+			skipSort: true,
 			alone: () => {
 				const stmt = plannedStatement(req, onePassMeasures)
 				return { ...stmt, orderBy: [] }

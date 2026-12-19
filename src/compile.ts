@@ -62,6 +62,31 @@ export type BucketDistinctBitmask = {
 }
 
 /**
+ * Single-pass time-bucket pivot for open-dimension time-series queries (`GROUP BY` non-time dims
+ * only, computing per-bucket `FILTER (WHERE ...)` aggregates packed into comma-separated strings
+ * plus a 64-bit `bit_or` presence mask). Eliminates row-count explosion across joins and wire I/O.
+ */
+export type BucketPivot = {
+	readonly unit: 'day' | 'week' | 'month'
+	readonly timeExpr: ExprNode
+	readonly timezone: string
+	readonly dateOnly?: boolean | undefined
+	readonly firstBucket: string
+	/** Half-open `[start, end)` bounds for each bucket `0..buckets.length - 1`. */
+	readonly buckets: readonly {
+		readonly start: Date | string
+		readonly end: Date | string
+	}[]
+	readonly presenceAlias: string
+	readonly measures: readonly {
+		readonly alias: string
+		readonly fn: 'count' | 'sum' | 'min' | 'max'
+		readonly arg: ExprNode | null
+		readonly where: ExprNode | null
+	}[]
+}
+
+/**
  * A planned query, still free of SQL. The planner builds it; a dialect renders it. Joins are
  * not listed: the renderer adds exactly the joins the statement's columns need.
  */
@@ -152,6 +177,8 @@ export type SelectStatement = {
 	readonly bucketBitmasks?: readonly BucketDistinctBitmask[] | undefined
 	/** Distinct key expression for `bucketBitmasks` when `select` has no distinct aggregate of its own. */
 	readonly bucketBitmaskDistinctArg?: ExprNode | undefined
+	/** Optional compact time-bucket pivot for open-dimension one-pass time-series queries. */
+	readonly bucketPivot?: BucketPivot | undefined
 }
 
 export type SelectItem = { readonly alias: string; readonly node: ExprNode }
@@ -446,18 +473,25 @@ class RenderContext {
 			const col = r.quote(itemAt(index, 'ORDER BY').alias)
 			return `${qualifier ? `${qualifier}.${col}` : col} ${direction.toUpperCase()} NULLS ${nulls.toUpperCase()}`
 		}
-		const bitmaskNodes: ExprNode[] = []
+		const extraNodes: ExprNode[] = []
 		if (effectiveStatement.bucketBitmaskDistinctArg) {
-			bitmaskNodes.push(effectiveStatement.bucketBitmaskDistinctArg)
+			extraNodes.push(effectiveStatement.bucketBitmaskDistinctArg)
 		}
 		if (effectiveStatement.bucketBitmasks) {
 			for (const bm of effectiveStatement.bucketBitmasks) {
-				bitmaskNodes.push(bm.timeExpr)
-				if (bm.where) bitmaskNodes.push(bm.where)
+				extraNodes.push(bm.timeExpr)
+				if (bm.where) extraNodes.push(bm.where)
+			}
+		}
+		if (effectiveStatement.bucketPivot) {
+			extraNodes.push(effectiveStatement.bucketPivot.timeExpr)
+			for (const m of effectiveStatement.bucketPivot.measures) {
+				if (m.arg) extraNodes.push(m.arg)
+				if (m.where) extraNodes.push(m.where)
 			}
 		}
 		const joins = collectJoins(
-			[...select.map((item) => item.node), ...where, ...bitmaskNodes],
+			[...select.map((item) => item.node), ...where, ...extraNodes],
 			effectiveStatement.from,
 			effectiveStatement.virtualJoins,
 			where
@@ -591,6 +625,11 @@ class RenderContext {
 			const columns = select.map(
 				(item, index) => `${exprs[index]} AS ${r.quote(item.alias)}`
 			)
+			if (statement.bucketPivot && r.bucketIndex && !hasGroupingSets) {
+				columns.push(
+					...this.renderSingleStageBucketPivot(statement.bucketPivot)
+				)
+			}
 			const gid = r.quote(GROUPING_MASK_ALIAS)
 
 			let groupBy: string | undefined
@@ -1183,6 +1222,7 @@ class RenderContext {
 		deferredJoinClauses: string[]
 		outerGroupExprs: Map<number, string>
 		outerMeasureExprs: Map<number, string>
+		outerPivotCols: string[]
 	} {
 		const r = this.renderer
 		const { select, where } = statement
@@ -1250,6 +1290,14 @@ class RenderContext {
 			const item = select[i] as SelectItem
 			outerMeasureExprs.set(i, rewriteOuter(item.node))
 		}
+		const outerPivotCols =
+			statement.bucketPivot && r.bucketIndex
+				? this.registerTwoStageBucketPivot(
+						statement.bucketPivot,
+						innerCols,
+						innerAlias
+					)
+				: []
 
 		const innerLines = [`SELECT ${innerCols.join(', ')}`, `FROM ${innerFrom}`]
 		if (where.length > 0) {
@@ -1282,8 +1330,107 @@ class RenderContext {
 			innerLines,
 			deferredJoinClauses,
 			outerGroupExprs,
-			outerMeasureExprs
+			outerMeasureExprs,
+			outerPivotCols
 		}
+	}
+
+	private bucketFilterSql(
+		bp: BucketPivot,
+		timeSql: string,
+		bucket: { readonly start: Date | string; readonly end: Date | string }
+	): string {
+		const startLit = this.param(bucket.start, 'literal', true)
+		if (bp.dateOnly && bp.unit === 'day') {
+			return `(${timeSql} = ${startLit})`
+		}
+		const endLit = this.param(bucket.end, 'literal', true)
+		return `((${timeSql} >= ${startLit}) AND (${timeSql} < ${endLit}))`
+	}
+
+	private renderSingleStageBucketPivot(bp: BucketPivot): string[] {
+		const r = this.renderer
+		const bucketIndex = r.bucketIndex as NonNullable<SqlRenderer['bucketIndex']>
+		const timeSql = this.expr(bp.timeExpr)
+		const idxSql = bucketIndex(
+			bp.unit,
+			timeSql,
+			bp.firstBucket,
+			bp.timezone,
+			bp.dateOnly,
+			this.boundsFor(bp.timeExpr)
+		)
+		const bucketPreds = bp.buckets.map((b) =>
+			this.bucketFilterSql(bp, timeSql, b)
+		)
+		const cols: string[] = [
+			`bit_or(1::bigint << (${idxSql})) AS ${r.quote(bp.presenceAlias)}`
+		]
+		for (const m of bp.measures) {
+			const argSql = m.arg ? this.expr(m.arg) : null
+			const effWhere = stripRedundantFilter(m.where, this.guaranteedWhere)
+			const baseWhereSql = effWhere ? this.expr(effWhere) : null
+			const parts = bucketPreds.map((bpSql) => {
+				const cond = baseWhereSql ? `(${baseWhereSql} AND ${bpSql})` : bpSql
+				const agg = r.aggregate(m.fn, argSql, cond)
+				return m.fn === 'count'
+					? `(${agg})::text`
+					: `coalesce((${agg})::text, '')`
+			})
+			cols.push(
+				`array_to_string(ARRAY[${parts.join(', ')}], ',') AS ${r.quote(m.alias)}`
+			)
+		}
+		return cols
+	}
+
+	private registerTwoStageBucketPivot(
+		bp: BucketPivot,
+		innerCols: string[],
+		innerAlias: string
+	): string[] {
+		const r = this.renderer
+		const bucketIndex = r.bucketIndex as NonNullable<SqlRenderer['bucketIndex']>
+		const timeSql = this.expr(bp.timeExpr)
+		const idxSql = bucketIndex(
+			bp.unit,
+			timeSql,
+			bp.firstBucket,
+			bp.timezone,
+			bp.dateOnly,
+			this.boundsFor(bp.timeExpr)
+		)
+		const presInner = r.quote('__bp_p')
+		innerCols.push(`bit_or(1::bigint << (${idxSql})) AS ${presInner}`)
+		const outerCols: string[] = [
+			`bit_or(${innerAlias}.${presInner}) AS ${r.quote(bp.presenceAlias)}`
+		]
+		const bucketPreds = bp.buckets.map((b) =>
+			this.bucketFilterSql(bp, timeSql, b)
+		)
+		for (let mi = 0; mi < bp.measures.length; mi++) {
+			const m = bp.measures[mi] as BucketPivot['measures'][number]
+			const argSql = m.arg ? this.expr(m.arg) : null
+			const effWhere = stripRedundantFilter(m.where, this.guaranteedWhere)
+			const baseWhereSql = effWhere ? this.expr(effWhere) : null
+			const parts: string[] = []
+			for (let k = 0; k < bucketPreds.length; k++) {
+				const bpSql = bucketPreds[k] as string
+				const cond = baseWhereSql ? `(${baseWhereSql} AND ${bpSql})` : bpSql
+				const colAlias = r.quote(`__bp_${mi}_${k}`)
+				innerCols.push(`${r.aggregate(m.fn, argSql, cond)} AS ${colAlias}`)
+				const ref = `${innerAlias}.${colAlias}`
+				if (m.fn === 'count') {
+					parts.push(`coalesce(sum(${ref}), 0)::text`)
+				} else {
+					parts.push(`coalesce((${m.fn}(${ref}))::text, '')`)
+				}
+			}
+			outerCols.push(
+				`array_to_string(ARRAY[${parts.join(', ')}], ',') AS ${r.quote(m.alias)}`
+			)
+		}
+		return outerCols
 	}
 
 	/**
@@ -1436,13 +1583,16 @@ class RenderContext {
 			'_pre',
 			renderSelectNode
 		)
-		const outerCols = select.map((item, i) => {
-			const col = r.quote(item.alias)
-			const expr = groupedIndexSet.has(i)
-				? (stage.outerGroupExprs.get(i) as string)
-				: (stage.outerMeasureExprs.get(i) as string)
-			return `${expr} AS ${col}`
-		})
+		const outerCols = [
+			...select.map((item, i) => {
+				const col = r.quote(item.alias)
+				const expr = groupedIndexSet.has(i)
+					? (stage.outerGroupExprs.get(i) as string)
+					: (stage.outerMeasureExprs.get(i) as string)
+				return `${expr} AS ${col}`
+			}),
+			...stage.outerPivotCols
+		]
 		const refs = statement.groupBy.map((index) => index + 1)
 		let lines = [
 			`SELECT ${outerCols.join(', ')}`,
@@ -2458,8 +2608,19 @@ function findDeferredJoins(
 		) {
 			continue
 		}
-		// Must not be referenced in WHERE.
+		// Must not be referenced in WHERE or in bucketPivot expressions.
 		if (statement.where.some((w) => referencesTable(w, join.table))) continue
+		if (
+			statement.bucketPivot &&
+			(referencesTable(statement.bucketPivot.timeExpr, join.table) ||
+				statement.bucketPivot.measures.some(
+					(m) =>
+						(m.arg && referencesTable(m.arg, join.table)) ||
+						(m.where && referencesTable(m.where, join.table))
+				))
+		) {
+			continue
+		}
 
 		// Must not be referenced in non-grouped select items, and any grouped select item
 		// referencing it must only reference columns of `join.table`.
