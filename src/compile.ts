@@ -219,6 +219,8 @@ export type DialectCapabilities = {
 	 * (enabling cross-grouping and cross-period `GROUPING SETS` coalescing over shared distinct keys).
 	 */
 	readonly hashCountDistinct?: boolean | undefined
+	/** True when a distinct count can return its keys (`SqlRenderer.distinctKeys`). */
+	readonly distinctKeys?: boolean | undefined
 	/**
 	 * True when the dialect supports decomposing time-bucketed single-key `count(DISTINCT ...)`
 	 * queries into an inner 64-bit bucket bitmask (`bit_or(1::bigint << bucketIdx)`) inside a
@@ -294,6 +296,16 @@ export type SqlRenderer = {
 		arg: string | null,
 		where: string | null,
 		percentile?: number
+	): string
+	/**
+	 * The non-null values of `arg` as the text of a JSON array, or null when there are more than
+	 * `max`: each value once, or with `repeats` as often as it occurs.
+	 */
+	distinctKeys?(
+		arg: string,
+		where: string | null,
+		max: number,
+		repeats: boolean
 	): string
 	/** Floating-point division that is null when dividing by zero. */
 	divide(left: string, right: string): string
@@ -825,6 +837,16 @@ class RenderContext {
 								? `(${addInner(r.aggregate('count', null, where))} > 0)`
 								: addInner(`bool_or(${where})`)
 							: null
+						if (node.maxKeys !== undefined) {
+							// A key repeats at most once per inner group, which the reader drops for less
+							// than the sort of a DISTINCT.
+							return this.distinctKeys(
+								`${innerAlias}.${distinctKey}`,
+								matchExpr,
+								node.maxKeys,
+								true
+							)
+						}
 						if (distinctAcrossGroups) {
 							return matchExpr
 								? `count(DISTINCT ${innerAlias}.${distinctKey}) FILTER (WHERE ${matchExpr})`
@@ -855,6 +877,18 @@ class RenderContext {
 			}
 		}
 		return outer
+	}
+
+	private distinctKeys(
+		arg: string,
+		where: string | null,
+		max: number,
+		repeats: boolean
+	): string {
+		const { distinctKeys, name } = this.renderer
+		if (!distinctKeys)
+			throw new CompileError(`Dialect ${name} cannot return distinct keys`)
+		return distinctKeys(arg, where, max, repeats)
 	}
 
 	/**
@@ -2013,12 +2047,11 @@ class RenderContext {
 					node.where,
 					this.guaranteedWhere
 				)
-				return r.aggregate(
-					node.fn,
-					node.arg ? this.expr(node.arg) : null,
-					effectiveWhere ? this.expr(effectiveWhere) : null,
-					node.percentile
-				)
+				const arg = node.arg ? this.expr(node.arg) : null
+				const where = effectiveWhere ? this.expr(effectiveWhere) : null
+				return node.maxKeys !== undefined && arg !== null
+					? this.distinctKeys(arg, where, node.maxKeys, false)
+					: r.aggregate(node.fn, arg, where, node.percentile)
 			}
 			case 'duration': {
 				if (!r.duration) {

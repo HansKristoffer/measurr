@@ -1394,6 +1394,8 @@ export type Dataset<
 	readonly defaultPeriod: P
 	/** The days a label lookup on the fact table reads; all of them when absent. */
 	readonly lookupPeriod?: PeriodRange | undefined
+	/** How long what was counted over finished days is reused, in milliseconds. */
+	readonly historyTtlMs?: number | undefined
 	readonly measures: M
 	readonly dimensions: Dm
 	/** Optional drill-down row configuration for `analytics.rows`. */
@@ -1667,6 +1669,13 @@ export type DatasetDefinition<
 	 * dimension with its own `lookup` table is read there instead and ignores this.
 	 */
 	lookupPeriod?: PeriodRange | undefined
+	/**
+	 * For facts that stop changing once their day is over (events, readings, a ledger): keep
+	 * what was counted over finished days in memory for this many milliseconds, so a query up to
+	 * today reads only today's rows again. A late change to an earlier day shows after this time
+	 * at the latest. Leave it out for rows that change later, such as orders with a status.
+	 */
+	historyTtlMs?: number | undefined
 	/** The time field periods apply to when a query names none; the first one by default. */
 	defaultTime?: NoInfer<T> | undefined
 	/**
@@ -1692,6 +1701,7 @@ export type TimelessDatasetDefinition<
 	defaultTime?: undefined
 	defaultPeriod?: TimelessPeriod | undefined
 	lookupPeriod?: undefined
+	historyTtlMs?: undefined
 }
 
 /**
@@ -1855,6 +1865,21 @@ export function defineDataset(
 		}
 	}
 
+	const { historyTtlMs } = definition
+	if (historyTtlMs !== undefined) {
+		// Typed out on a timeless dataset; a JavaScript caller may still pass it.
+		if (isTimeless) {
+			throw new Error(
+				`Dataset ${String((definition as { key: unknown }).key)}: a timeless dataset (time: null) has no finished days for historyTtlMs`
+			)
+		}
+		if (!Number.isFinite(historyTtlMs) || historyTtlMs <= 0) {
+			throw new Error(
+				`Dataset ${definition.key}: historyTtlMs must be a positive number of milliseconds (got ${historyTtlMs})`
+			)
+		}
+	}
+
 	const derived = definition.derivedMeasures?.(derivedMeasureHelpers)
 	if (derived) {
 		for (const key of Object.keys(derived)) {
@@ -1901,6 +1926,7 @@ export function defineDataset(
 		defaultPeriod:
 			definition.defaultPeriod ?? (isTimeless ? { all: true } : DEFAULT_PERIOD),
 		...(definition.lookupPeriod && { lookupPeriod: definition.lookupPeriod }),
+		...(historyTtlMs !== undefined && { historyTtlMs }),
 		measures,
 		dimensions,
 		rows: definition.rows

@@ -140,6 +140,8 @@ export type BatchRequest = {
 	sourceName?: string | undefined
 	/** Internal time-bucket distinct bitmask half created by decomposing a grouped distinct scan. */
 	bucketBitmask?: BucketBitmaskRequest | undefined
+	/** Which part of a split period this reads, with the mergeable measures of `history.ts`. */
+	part?: 'history' | 'today' | undefined
 	/** Internal hint: caller's recombiner performs final `sortRawRows`, so avoid sorting twice. */
 	skipSort?: boolean | undefined
 	/** Builds the standalone statement (used when uncoalesced or on shared failure retry). */
@@ -204,20 +206,30 @@ const joinListCache = new WeakMap<
 >()
 const joinSignatureCache = new WeakMap<BatchRequest, string>()
 
+/** The expressions a request filters by, groups by and counts. */
+export function requestNodes(
+	req: BatchRequest,
+	groups = groupColumns(req.dataset, req.query.groupBy, req.timezone)
+): ExprNode[] {
+	const { dataset } = req
+	const nodes: ExprNode[] = [
+		...req.filterNodes,
+		...groups.select.map((item) => item.node),
+		...req.measures.map((m) => measureNode(dataset, m))
+	]
+	if (req.rowScope) nodes.push(req.rowScope)
+	if (dataset.scope) nodes.push(dataset.scope)
+	if (dataset.tenantColumn) nodes.push(dataset.tenantColumn)
+	return nodes
+}
+
 function requestJoinList(
 	req: BatchRequest
 ): readonly { readonly key: string; readonly type: 'left' | 'inner' }[] {
 	const cached = joinListCache.get(req)
 	if (cached !== undefined) return cached
 	const groups = groupColumns(req.dataset, req.query.groupBy, req.timezone)
-	const nodes: ExprNode[] = [
-		...req.filterNodes,
-		...groups.select.map((item) => item.node),
-		...req.measures.map((m) => measureNode(req.dataset, m))
-	]
-	if (req.rowScope) nodes.push(req.rowScope)
-	if (req.dataset.scope) nodes.push(req.dataset.scope)
-	if (req.dataset.tenantColumn) nodes.push(req.dataset.tenantColumn)
+	const nodes = requestNodes(req, groups)
 	if (req.bucketBitmask) {
 		nodes.push(req.bucketBitmask.distinctArg)
 		for (const spec of req.bucketBitmask.specs) {
@@ -1007,6 +1019,7 @@ export class BatchPlanner {
 			const key = JSON.stringify([
 				req.dataset.key,
 				req.rollupKey ?? null,
+				req.part ?? null,
 				req.tenantKey,
 				req.timezone,
 				req.rowScopeKey,
@@ -1533,9 +1546,13 @@ export class BatchPlanner {
 			const req = entry.request
 			const sig = multiPassSignature(req)
 			const distinctArg = singleDistinctArgOf(req)
-			const nonFdDims = distinctArg
-				? nonFdGroupDimsOf(req, distinctArg)
-				: allGroupDimsOf(req)
+			// Today alone is few rows: its time buckets need no scan of their own.
+			const nonFdDims =
+				req.part === 'today'
+					? ['today']
+					: distinctArg
+						? nonFdGroupDimsOf(req, distinctArg)
+						: allGroupDimsOf(req)
 			const smallUnbounded =
 				req.grouped &&
 				!req.explicitGroupingSets &&
@@ -4192,14 +4209,9 @@ function commonMeasurePredicateKeys(req: BatchRequest): Set<string> {
 	return sawAggregate && common ? common : new Set()
 }
 
-/** The statement of `req` over `measures` alone, at `limit` rather than its own. */
-function plannedStatement(
-	req: BatchRequest,
-	measures: readonly string[],
-	limit = req.query.limit,
-	includeRollupHelpers = Boolean(req.rollupHelpers)
-): SelectStatement {
-	const context: PlanContext = {
+/** What planning `req` again needs: its filters already hold their resolved keys. */
+export function requestContext(req: BatchRequest): PlanContext {
+	return {
 		tenant: req.tenant,
 		timezone: req.timezone,
 		period: req.period,
@@ -4207,6 +4219,16 @@ function plannedStatement(
 		resolvedValues: new Map(),
 		rowScope: req.rowScope
 	}
+}
+
+/** The statement of `req` over `measures` alone, at `limit` rather than its own. */
+export function plannedStatement(
+	req: BatchRequest,
+	measures: readonly string[],
+	limit = req.query.limit,
+	includeRollupHelpers = Boolean(req.rollupHelpers)
+): SelectStatement {
+	const context = requestContext(req)
 	const query: NormalizedQuery = {
 		...req.query,
 		measures: [...measures],
@@ -4402,6 +4424,7 @@ function tryDecomposeBucketBitmask(
 			node.kind !== 'aggregate' ||
 			(node.fn !== 'countDistinct' && node.fn !== 'approxCountDistinct') ||
 			!node.arg ||
+			node.maxKeys !== undefined ||
 			(node.where && hasExists(node.where))
 		) {
 			return null

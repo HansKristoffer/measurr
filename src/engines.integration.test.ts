@@ -341,16 +341,21 @@ const tenantA: Ctx = { tenantId: 'A' }
 const analyticsOver = (
 	source: AnalyticsSource,
 	engine: Engine,
-	timezone = 'UTC'
-) =>
-	createAnalytics({
+	timezone = 'UTC',
+	historyTtlMs?: number
+) => {
+	const reusing = <D extends object>(dataset: D): D => ({
+		...dataset,
+		...(historyTtlMs !== undefined && { historyTtlMs })
+	})
+	return createAnalytics({
 		datasets: [
-			engine.correlated ? orders : portableOrders,
-			orderBook,
-			sprays,
-			ledger,
-			usageDaily,
-			usageDates
+			reusing(engine.correlated ? orders : portableOrders),
+			reusing(orderBook),
+			reusing(sprays),
+			reusing(ledger),
+			reusing(usageDaily),
+			reusing(usageDates)
 		],
 		sources: { main: source },
 		tenant: (ctx: Ctx) => ctx.tenantId,
@@ -367,6 +372,7 @@ const analyticsOver = (
 			}
 		}
 	})
+}
 type EngineAnalytics = ReturnType<typeof analyticsOver>
 
 /** Numbers to ten significant digits: an average is a decimal in SQL and a float in memory. */
@@ -731,6 +737,61 @@ for (const engine of ENGINES) {
 		)
 
 		test(
+			'finished days kept in memory answer as the whole period does',
+			async () => {
+				const timezone = 'America/New_York'
+				const kept = analyticsOver(source, engine, timezone, 3_600_000)
+				const whole = analyticsOver(memorySource(TABLES), engine, timezone)
+				const over = (days: number, dataset: string, query: object) => ({
+					dataset,
+					...query,
+					period: { last: { days } },
+					limit: 200
+				})
+				const queries = grid([
+					...ORDER_GROUPINGS.flatMap((groupBy) =>
+						ORDER_MEASURES.map((measures) =>
+							over(60, 'orders', {
+								measures: measuresOf(measures),
+								groupBy,
+								compareToPrevious: true
+							})
+						)
+					),
+					...SPRAY_GROUPINGS.flatMap((groupBy) =>
+						SPRAY_MEASURES.map((measures) =>
+							over(40, 'sprays', { measures, groupBy })
+						)
+					),
+					...['usageDaily', 'usageDates'].flatMap((dataset) =>
+						[[], ['unit'], ['date'], ['week', 'unit'], ['weekday']].map(
+							(groupBy) =>
+								over(30, dataset, {
+									measures: ['sprays', 'units', 'spraysPerUnitPerDay'],
+									groupBy
+								})
+						)
+					),
+					...ORDER_VARIANTS
+				])
+				// The BigQuery emulator panics after a few hundred jobs.
+				for (const query of engine.lean ? grid(queries) : queries) {
+					const answer = (on: EngineAnalytics) =>
+						outcome(() => on.query(query as never, tenantA))
+					const expected = await answer(whole)
+					// Whole, then in two parts, then with its finished days in memory.
+					for (const ask of ['first', 'second', 'third']) {
+						expect(
+							await answer(kept),
+							`${ask} ${JSON.stringify(query)}`
+						).toEqual(expected)
+					}
+				}
+			},
+			SLOW
+		)
+
+		test(
 			'a comparison counts what each period counts alone',
 			async () => {
 				const [onEngine] = pair('Pacific/Auckland')
@@ -1002,6 +1063,30 @@ for (const engine of ENGINES) {
 					SLOW
 				)
 			}
+			test(
+				'with finished days kept in memory',
+				async () => {
+					const kept = analyticsOver(source, engine, 'UTC', 3_600_000)
+					const [solo] = pair()
+					for (const batch of grid(BATCHES)) {
+						if (batch.correlated && !engine.correlated) continue
+						const alone: Record<string, unknown> = {}
+						for (const [key, query] of Object.entries(batch.queries)) {
+							alone[key] = rounded(await solo.query(query as never, tenantA))
+						}
+						for (const ask of ['first', 'second', 'third']) {
+							const { results, errors } = await queryBatch(
+								kept,
+								batch.queries as never,
+								tenantA
+							)
+							expect(errors as object).toEqual({})
+							expect(rounded(results), `${ask} ${batch.name}`).toEqual(alone)
+						}
+					}
+				},
+				SLOW
+			)
 		})
 
 		test(

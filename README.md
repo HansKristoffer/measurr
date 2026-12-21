@@ -348,6 +348,38 @@ people opening it) share one run. The entry names the `metric` a registry ran th
 `ctx`, so a cached or shared result must not depend on anything else in it: a resolver that
 reads the user from `ctx` belongs in an uncached instance.
 
+### Finished days
+
+A dashboard over the last 90 days counts 89 days that no longer change. When the facts of a
+dataset are final once their day is over (events, sensor readings, a ledger), give it
+`historyTtlMs`, and a query up to today reads only today's rows:
+
+```ts
+defineDataset({
+	key: 'usage',
+	// ...
+	historyTtlMs: 60 * 60_000 // reuse what was counted over finished days for an hour
+})
+```
+
+The first time a query is asked it runs as always. Asked again, it is read in two parts, the
+finished days and today, and from then on the finished days come from memory. The previous period
+of a comparison is finished too, so it is not read again either. Results are the same as without
+the option (sums of floats up to rounding).
+
+- **Today is always read.** A change to an earlier day, and to what its rows join (a unit moved to
+  another region, a new name), shows after `historyTtlMs` at the latest, or at once with
+  `bypassCache`. Leave the option out for rows that change later, such as orders with a status.
+- **What is reused:** counts, sums, averages, shares, minimums and maximums, everything derived
+  from them, and on Postgres distinct counts of up to 10,000 keys per group. Other measures
+  (`median`, `percentile`) reuse only the finished buckets of a query grouped by day, week, month,
+  quarter or year.
+- **What runs whole:** `{ all: true }`, a query with over 10,000 groups, measures that use
+  `minutesAgo`, and a query a rollup answers.
+- Days are the time field's: the caller's timezone, or a day-grain field's own.
+- It is kept per process, by tenant scope, timezone and row scope, up to 500,000 values with the
+  least recently used dropped first. `explain` shows the statements of the first time.
+
 ## Chart shapes
 
 `measurr/shapes` turns a result into what a chart or a KPI card draws. The functions are pure
@@ -1304,7 +1336,20 @@ const pgSource = (pool: Pool, timeoutMs = 5_000): AnalyticsSource => ({
 **`measurr/prisma`** `prismaSource(prisma, options?)` is the first of those as one call: a
 read-only transaction with `SET LOCAL statement_timeout` (`statementTimeoutMs`, 5000 by
 default, `null` to skip), `timestamps: 'utc'` for Prisma's `DateTime`, and the query's
-`AbortSignal`. `readOnly: false` is the single round trip for a read-only role.
+`AbortSignal`. `readOnly: false` is the single round trip for a read-only role, or for a
+connection its own options make read-only. That transaction is four round trips, which a
+dashboard of many small queries notices:
+
+```ts
+const analyticsDb = new PrismaClient({
+	adapter: new PrismaPg({
+		connectionString: process.env.DATABASE_URL,
+		max: 4,
+		options: '-c default_transaction_read_only=on -c statement_timeout=5000'
+	})
+})
+const main = prismaSource(analyticsDb, { readOnly: false })
+```
 
 ```ts
 import { prismaSource } from 'measurr/prisma'

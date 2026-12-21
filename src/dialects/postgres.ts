@@ -214,6 +214,12 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 				}
 			}
 		},
+		distinctKeys(arg, where, max, repeats) {
+			const filter = ` FILTER (WHERE ${arg} IS NOT NULL${where ? ` AND ${where}` : ''})`
+			// As text: a 64-bit integer is not exact as a JSON number.
+			const keys = `${repeats ? '' : 'DISTINCT '}(${arg})::text`
+			return `CASE WHEN count(${keys})${filter} <= ${max} THEN coalesce(to_json(array_agg(${keys})${filter})::text, '[]') END`
+		},
 		divide: (left, right) =>
 			`((${left})::double precision / NULLIF(${right}, 0))`,
 		toText: (expr) => `CAST(${expr} AS text)`,
@@ -318,6 +324,7 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 			pivotExistsFilters: true,
 			comparisonUnion: true,
 			hashCountDistinct: true,
+			distinctKeys: true,
 			bucketDistinctBitmask: true,
 			semiJoinLookup: true
 		},

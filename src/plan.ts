@@ -1177,7 +1177,7 @@ function currencySelectItems(
  * Hidden sum/count helper projections enabling lossless JS grand-total rollups for bounded
  * grouped `avg` and `share` measures (eliminating a second totals SQL statement).
  */
-function rollupHelperItems(
+export function rollupHelperItems(
 	dataset: AnyDataset,
 	keys: readonly string[],
 	options?: {

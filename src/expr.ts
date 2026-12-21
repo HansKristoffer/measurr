@@ -133,6 +133,8 @@ export type ExprNode =
 			readonly where: ExprNode | null
 			/** For `percentile`: fraction strictly between 0 and 1 (e.g. `0.95` for p95). */
 			readonly percentile?: number | undefined
+			/** For `countDistinct`: give the keys (some may repeat) rather than their count, or null for more. */
+			readonly maxKeys?: number | undefined
 	  }
 	| {
 			readonly kind: 'duration'
@@ -1474,7 +1476,7 @@ function canonicalExprNode(node: ExprNode): string | null {
 		case 'toText':
 			return `{"item":${canonicalJson(node.item)},"kind":"toText"}`
 		case 'aggregate':
-			return `{"arg":${canonicalJson(node.arg)},"fn":"${node.fn}","kind":"aggregate",${node.percentile !== undefined ? `"percentile":${canonicalJson(node.percentile)},` : ''}"where":${canonicalJson(node.where)}}`
+			return `{"arg":${canonicalJson(node.arg)},"fn":"${node.fn}","kind":"aggregate",${node.maxKeys !== undefined ? `"maxKeys":${node.maxKeys},` : ''}${node.percentile !== undefined ? `"percentile":${canonicalJson(node.percentile)},` : ''}"where":${canonicalJson(node.where)}}`
 		case 'exists':
 			return `{"kind":"exists","negated":${node.negated ? 'true' : 'false'},"table":${canonicalTableRef(node.table)},"where":${canonicalJson(node.where)}}`
 		case 'timeBucket':
