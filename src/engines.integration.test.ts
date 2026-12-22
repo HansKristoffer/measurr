@@ -774,7 +774,7 @@ for (const engine of ENGINES) {
 					),
 					...ORDER_VARIANTS
 				])
-				// The BigQuery emulator panics at 2 GB, which the suite nearly fills: a few will do.
+				// The BigQuery emulator panics after a few hundred jobs, and the suite is close: a few will do.
 				for (const query of engine.lean ? grid(grid(queries)) : queries) {
 					const answer = (on: EngineAnalytics) =>
 						outcome(() => on.query(query as never, tenantA))
@@ -1063,7 +1063,7 @@ for (const engine of ENGINES) {
 					SLOW
 				)
 			}
-			// Alone it takes 800 MB of the 2 GB the BigQuery emulator can use.
+			// The suite is near what the BigQuery emulator survives, and this pushed it over.
 			test.skipIf(Boolean(engine.lean))(
 				'with finished days kept in memory',
 				async () => {
