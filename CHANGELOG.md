@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.2.0](https://github.com/HansKristoffer/measurr/compare/v1.1.3...v1.2.0) (2026-12-22)
+
+
+### Features
+
+* reuse what was counted over finished days (historyTtlMs) ([#43](https://github.com/HansKristoffer/measurr/issues/43)) ([4a652de](https://github.com/HansKristoffer/measurr/commit/4a652de98d15ca0b297541a1061068e3817ee798))
+
 ## [1.1.3](https://github.com/HansKristoffer/measurr/compare/v1.1.2...v1.1.3) (2026-12-19)
 
 
