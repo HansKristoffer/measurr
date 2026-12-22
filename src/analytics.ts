@@ -134,6 +134,7 @@ import {
 	linkSpan,
 	spanContextOf
 } from './otel.js'
+import { History } from './history.js'
 import { setEntry } from './records.js'
 import { minorUnitsOf } from './shapes.js'
 import { type Shared, createTimeoutSignal, pushTo, share } from './share.js'
@@ -1413,6 +1414,8 @@ type Prepared = Scoped & {
 	effectiveRowScope: ExprNode | null
 	currencyScopeKey: string | null
 	rollupKey: string | null
+	/** Set when what was counted over finished days is reused (`dataset.historyTtlMs`). */
+	historyTtlMs: number | null
 }
 
 /** A prepared rows call: its page, as `planRows` takes it. */
@@ -1614,6 +1617,7 @@ export function createAnalytics<
 			? { store: new Map(), ttlMs: options.lookupCacheTtlMs, maxEntries: 1000 }
 			: undefined
 	const cacheGetMany = options.cache?.getMany?.bind(options.cache) ?? null
+	const history = new History()
 	/** The batches this instance made: a statement is only shared between its own queries. */
 	const batches = new WeakSet<object>()
 	const batchOf = (batch: QueryBatch | undefined) => {
@@ -2225,6 +2229,9 @@ export function createAnalytics<
 			currencyScope,
 			currencyScopeKey,
 			rollupKey: selectedRollup?.rollup.key ?? null,
+			// A rollup may lag behind the days it covers, and is small already.
+			historyTtlMs:
+				useRollups && !selectedRollup ? (dataset.historyTtlMs ?? null) : null,
 			now: at
 		}
 	}
@@ -2278,6 +2285,20 @@ export function createAnalytics<
 				signal,
 				soloTraceMeta
 			)
+
+		// A split statement needs a planner for its parts, also outside a batch.
+		const { historyTtlMs } = prepared
+		const planner =
+			batch ??
+			(historyTtlMs === null
+				? undefined
+				: new BatchPlanner(tracing, backpressure))
+		const submit = (request: BatchRequest, to: BatchPlanner) => {
+			const direct = (part: BatchRequest) => to.submit(part)
+			return historyTtlMs === null
+				? direct(request)
+				: history.run(request, historyTtlMs, direct, bypassCache)
+		}
 
 		const open = openFilters(dataset, query)
 		const resolvedValues =
@@ -2391,7 +2412,7 @@ export function createAnalytics<
 		if (plan.kind === 'groupingSets') {
 			const sets = query.groupingSets ?? []
 			const batchTrace =
-				batch && tracing
+				planner && tracing
 					? {
 							spanContext: spanContextOf(querySpan),
 							queryId: {},
@@ -2405,15 +2426,16 @@ export function createAnalytics<
 				toBatchRequest
 			}: GroupingSetsPeriod) => {
 				const runForPeriod =
-					batch && toBatchRequest
+					planner && toBatchRequest
 						? (_statement: SelectStatement) =>
-								batch.submit(
+								submit(
 									toBatchRequest({
 										execute: runStatement,
 										sourceName,
 										signal,
 										...batchTrace
-									})
+									}),
+									planner
 								)
 						: run
 				const raw = await groupingSetRows(
@@ -2513,7 +2535,7 @@ export function createAnalytics<
 
 		const { statements: slots, skip, empty } = plan
 		const batchTrace =
-			batch && tracing
+			planner && tracing
 				? {
 						spanContext: spanContextOf(querySpan),
 						queryId: {},
@@ -2524,14 +2546,14 @@ export function createAnalytics<
 			const slot = slots[name]
 			if (!slot) return null
 			if (skip[name]) return Promise.resolve(slot.grouped ? [] : [{}])
-			if (!batch) return run(slot.alone())
+			if (!planner) return run(slot.alone())
 			const request = slot.toBatchRequest({
 				execute: runStatement,
 				sourceName,
 				signal,
 				...batchTrace
 			})
-			return batch.submit(request)
+			return submit(request, planner)
 		}
 		const [
 			comparisonRows,
@@ -5044,8 +5066,12 @@ function queryStatements(
 	// Adjacent periods (including 7/14/28-day `sameWeekdays`) share a single contiguous scan;
 	// non-adjacent comparisons (`previousYear`, `previousYearSameWeekdays`, non-multiple-of-7
 	// `sameWeekdays`) run separate scans so unused gap days are never scanned.
+	// With history the previous period is not read again, so it keeps a statement of its own.
 	const adjacent = Boolean(
-		period && previous && previous.end.getTime() === period.start.getTime()
+		prepared.historyTtlMs === null &&
+			period &&
+			previous &&
+			previous.end.getTime() === period.start.getTime()
 	)
 
 	// Single-scan grouped comparison for adjacent comparisons when every group

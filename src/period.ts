@@ -415,7 +415,7 @@ function shiftYears(date: string, years: number): IsoDate {
 	return formatYmd(year, month, Math.min(day, lastDay))
 }
 
-function periodFromDaysUnchecked(
+export function periodFromDaysUnchecked(
 	from: IsoDate,
 	to: IsoDate,
 	timezone: string
@@ -672,7 +672,8 @@ export function bucketKeyOf(
 	return day[unit]
 }
 
-function floorBucketKey(value: string, unit: TimeBucketUnit): string {
+/** The key of the `unit` bucket that `value` (a day or hour key) falls in. */
+export function floorBucketKey(value: string, unit: TimeBucketUnit): string {
 	if (unit === 'hour') return value
 	const day = value.slice(0, 10) as IsoDate
 	switch (unit) {
