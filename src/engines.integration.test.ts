@@ -774,8 +774,8 @@ for (const engine of ENGINES) {
 					),
 					...ORDER_VARIANTS
 				])
-				// The BigQuery emulator panics after a few hundred jobs.
-				for (const query of engine.lean ? grid(queries) : queries) {
+				// The BigQuery emulator panics at 2 GB, which the suite nearly fills: a few will do.
+				for (const query of engine.lean ? grid(grid(queries)) : queries) {
 					const answer = (on: EngineAnalytics) =>
 						outcome(() => on.query(query as never, tenantA))
 					const expected = await answer(whole)
@@ -1063,12 +1063,13 @@ for (const engine of ENGINES) {
 					SLOW
 				)
 			}
-			test(
+			// Alone it takes 800 MB of the 2 GB the BigQuery emulator can use.
+			test.skipIf(Boolean(engine.lean))(
 				'with finished days kept in memory',
 				async () => {
 					const kept = analyticsOver(source, engine, 'UTC', 3_600_000)
 					const [solo] = pair()
-					for (const batch of grid(BATCHES)) {
+					for (const batch of BATCHES) {
 						if (batch.correlated && !engine.correlated) continue
 						const alone: Record<string, unknown> = {}
 						for (const [key, query] of Object.entries(batch.queries)) {
