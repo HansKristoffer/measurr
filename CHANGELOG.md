@@ -1,5 +1,12 @@
 # Changelog
 
+## [1.3.0](https://github.com/HansKristoffer/measurr/compare/v1.2.0...v1.3.0) (2026-12-23)
+
+
+### Features
+
+* add postgresSource, a read-only source over a pg pool for Prisma 8 ([#46](https://github.com/HansKristoffer/measurr/issues/46)) ([998a02b](https://github.com/HansKristoffer/measurr/commit/998a02b3bf4956462b6c1dfe2b705490f92c9546))
+
 ## [1.2.0](https://github.com/HansKristoffer/measurr/compare/v1.1.3...v1.2.0) (2026-12-22)
 
 
