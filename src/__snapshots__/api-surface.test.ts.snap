@@ -89,6 +89,7 @@ exports[`the runtime exports of every package entrypoint match the snapshot 1`] 
   ],
   "./postgres": [
     "postgresDialect",
+    "postgresSource",
   ],
   "./prisma": [
     "assertPrismaSchema",

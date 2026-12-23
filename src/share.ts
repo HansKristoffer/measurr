@@ -181,6 +181,19 @@ export function raceWithAbort<T>(
 	})
 }
 
+/** The `statement_timeout` a Postgres source sets: 5 seconds when undefined, none when null. */
+export function resolveStatementTimeout(
+	timeoutMs: number | null | undefined
+): number | null {
+	if (timeoutMs === undefined) return 5_000
+	if (timeoutMs !== null && (!Number.isInteger(timeoutMs) || timeoutMs < 1)) {
+		throw new Error(
+			`statementTimeoutMs must be a positive integer or null (got ${timeoutMs})`
+		)
+	}
+	return timeoutMs
+}
+
 /**
  * The signal a streaming run hands its statements: the caller's, its timeout and the run's own,
  * so a consumer that stops reading stops them too. Call `dispose()` in a `finally` block.

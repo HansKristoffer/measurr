@@ -1,3 +1,4 @@
+import type { AnalyticsSource, Row } from '../analytics.js'
 import {
 	type Dialect,
 	SECONDS_PER,
@@ -10,6 +11,7 @@ import {
 	dstOffsetSegments,
 	timeBucketIntervals
 } from '../period.js'
+import { raceWithAbort, resolveStatementTimeout } from '../share.js'
 
 /** A Postgres string literal. */
 const stringLiteral = (value: string) => `'${value.replaceAll("'", "''")}'`
@@ -54,8 +56,8 @@ export type PostgresDialectOptions = {
 	/**
 	 * How time columns are stored:
 	 * - `timestamptz` (default): `timestamp with time zone`;
-	 * - `utc`: `timestamp without time zone` holding UTC wall-clock time, which is what Prisma's
-	 *   `DateTime` creates.
+	 * - `utc`: `timestamp without time zone` holding UTC wall-clock time, which is what a plain
+	 *   `DateTime` creates in Prisma 7 and older. In a new Prisma 8 schema it is `timestamptz`.
 	 */
 	timestamps?: 'timestamptz' | 'utc'
 	/**
@@ -330,5 +332,93 @@ export function postgresDialect(options: PostgresDialectOptions = {}): Dialect {
 		},
 		compile: (statement) => renderStatement(statement, renderer),
 		decodeNumber
+	}
+}
+
+/** A connection checked out of a `PostgresPoolLike`. */
+export type PostgresPoolClientLike = {
+	query(text: string, values?: unknown[]): Promise<{ rows: Row[] }>
+	/** Returns the connection to the pool; with an error, the pool closes it instead. */
+	release(error?: Error): void
+	on(event: 'error', listener: (error: Error) => void): unknown
+	removeListener(event: 'error', listener: (error: Error) => void): unknown
+}
+
+/** The part of a `pg` `Pool` that `postgresSource` uses. */
+export type PostgresPoolLike = {
+	connect(): Promise<PostgresPoolClientLike>
+}
+
+export type PostgresSourceOptions = PostgresDialectOptions & {
+	/**
+	 * Run each statement in its own read-only transaction. Defaults to `true`. Set `false` for a
+	 * single round trip when the pool connects as a role that sets `default_transaction_read_only`
+	 * and `statement_timeout` itself.
+	 */
+	readOnly?: boolean | undefined
+	/**
+	 * Postgres `statement_timeout` in milliseconds (applied when `readOnly` is true). Defaults to
+	 * `5_000`. Set `null` to keep the connection's own.
+	 */
+	statementTimeoutMs?: number | null | undefined
+}
+
+/**
+ * An `AnalyticsSource` over a `pg` `Pool`, whichever ORM the app uses. Prisma 8 accepts the same
+ * pool (`postgres({ contract, pg: pool })`), so both can share its connections.
+ *
+ * Aborting rejects the query at once. Its connection goes back to the pool when Postgres has
+ * finished or timed out the statement.
+ *
+ * Pass a getter (`() => pool`) to read the pool on each query instead of when the source is built.
+ */
+export function postgresSource(
+	pool: PostgresPoolLike | (() => PostgresPoolLike),
+	options: PostgresSourceOptions = {}
+): AnalyticsSource {
+	const { readOnly = true, statementTimeoutMs, ...dialectOptions } = options
+	const timeoutMs = resolveStatementTimeout(statementTimeoutMs)
+	// One round trip: pg sends a text without values as a simple query, which may hold several.
+	const begin =
+		timeoutMs === null
+			? 'BEGIN READ ONLY'
+			: `BEGIN READ ONLY; SET LOCAL statement_timeout = ${timeoutMs}`
+
+	const run = async (
+		text: string,
+		values: readonly unknown[],
+		signal: AbortSignal | undefined
+	): Promise<Row[]> => {
+		const client = await (typeof pool === 'function' ? pool() : pool).connect()
+		let broken: Error | undefined
+		// The pool listens only to idle connections: without this, one that drops here emits an
+		// unhandled 'error' event, which ends the process.
+		const onError = (error: Error) => {
+			broken = error
+		}
+		client.on('error', onError)
+		try {
+			signal?.throwIfAborted()
+			if (readOnly) await client.query(begin)
+			signal?.throwIfAborted()
+			const { rows } = await client.query(text, [...values])
+			if (readOnly) await client.query('COMMIT')
+			return rows
+		} catch (error) {
+			// Without a transaction this only proves that the connection still answers.
+			await client.query('ROLLBACK').catch(onError)
+			throw error
+		} finally {
+			client.removeListener('error', onError)
+			client.release(broken)
+		}
+	}
+
+	return {
+		dialect: postgresDialect(dialectOptions),
+		execute: async ({ text, values }, { signal } = {}) => {
+			signal?.throwIfAborted()
+			return raceWithAbort(run(text, values, signal), signal)
+		}
 	}
 }

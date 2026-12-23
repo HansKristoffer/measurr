@@ -105,8 +105,10 @@
 		"@opentelemetry/context-async-hooks": "^3.1.2",
 		"@opentelemetry/sdk-trace-base": "^2.12.1",
 		"@types/bun": "latest",
+		"@types/pg": "^8.23.1",
 		"@typescript/native-preview": "^7.0.0-dev.20260306.1",
 		"husky": "^9.1.7",
+		"pg": "^8.23.0",
 		"zod": "^4.3.6"
 	},
 	"peerDependencies": {

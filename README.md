@@ -1267,7 +1267,7 @@ Rows can come back as the driver returns them. The dialect's `decodeNumber` acce
 numeric strings, bigints and decimal objects with a `toNumber()` method (Prisma's `Decimal`,
 decimal.js); anything else is null. Relation keys that are numbers decode the same way.
 
-For example, Prisma in a read-only transaction that Postgres stops after five seconds:
+For example, Prisma 7 or older in a read-only transaction that Postgres stops after five seconds:
 
 ```ts
 const STATEMENT_TIMEOUT_MS = 5_000
@@ -1305,35 +1305,37 @@ const main: AnalyticsSource = {
 }
 ```
 
-**Zero-dependency `pg` / Kysely read-only source:** pass any `Pool` or Kysely `CompiledQuery`
-executor directly inside a read-only transaction with `statement_timeout` (no extra package
-needed):
+**`postgresSource(pool, options?)`** from `measurr/postgres` is that read-only transaction over a
+`pg` `Pool`, whichever ORM the app uses. It is the source for **Prisma 8**, whose client takes the
+same pool, so both share its connections:
 
 ```ts
-import type { Pool } from 'pg'
-import { postgresDialect } from 'measurr/postgres'
+import postgres from '@prisma/orm-postgres/runtime'
+import { postgresSource } from 'measurr/postgres'
+import { Pool } from 'pg'
 
-const pgSource = (pool: Pool, timeoutMs = 5_000): AnalyticsSource => ({
-	dialect: postgresDialect(),
-	execute: async ({ text, values }, { signal } = {}) => {
-		const client = await pool.connect()
-		try {
-			await client.query('BEGIN READ ONLY')
-			await client.query(`SET LOCAL statement_timeout = ${Math.trunc(timeoutMs)}`)
-			const res = await client.query(text, [...values])
-			await client.query('COMMIT')
-			return res.rows
-		} catch (error) {
-			await client.query('ROLLBACK').catch(() => {})
-			throw error
-		} finally {
-			client.release()
-		}
-	}
-})
+const pool = new Pool({ connectionString: process.env.DATABASE_URL })
+const db = postgres({ contract, pg: pool })
+
+const main = postgresSource(pool, { timestamps: 'utc' })
 ```
 
-**`measurr/prisma`** `prismaSource(prisma, options?)` is the first of those as one call: a
+- `timestamps` depends on the columns. A plain `DateTime` from Prisma 7 or older is a
+  `timestamp(3)` holding UTC: pass `'utc'`, also after moving to Prisma 8. In a new Prisma 8
+  schema it is `timestamptz(3)`: leave the option out. A schema with both needs two sources.
+- `statementTimeoutMs` is 5000 by default; `null` keeps the connection's own.
+- Each statement is four statements in three round trips. `readOnly: false` is a single one, for
+  a pool whose role is read-only with a timeout, as above.
+- Aborting rejects the query at once. Postgres finishes the statement or stops it at the timeout,
+  and only then does the connection go back to the pool. A connection that broke is closed.
+- `postgresSource(() => pool)` reads the pool on each query, for a pool made after the import.
+
+**`measurr/prisma`** is for Prisma 5, 6 and 7. A Prisma 8 client has no `$queryRawUnsafe`,
+`$transaction` or DMMF, so `prismaSource`, `prismaTables` and `assertPrismaSchema` throw on it, and
+`prismaTenantFilter` and `prismaPeriodFilter` build operators (`in`, `gte`) its `where` does not
+take. Nothing here reads Prisma 8's `contract.json`: define tables with `table()`.
+
+`prismaSource(prisma, options?)` is the Prisma transaction above as one call: a
 read-only transaction with `SET LOCAL statement_timeout` (`statementTimeoutMs`, 5000 by
 default, `null` to skip), `timestamps: 'utc'` for Prisma's `DateTime`, and the query's
 `AbortSignal`. `readOnly: false` is the single round trip for a read-only role, or for a
@@ -1451,7 +1453,7 @@ SQL analyzer.
 so Postgres infers them from the column, which keeps enum columns working), double-quoted
 identifiers, `FILTER (WHERE ...)`, `count(DISTINCT ...)`, `percentile_cont`, correlated
 `EXISTS`, buckets with `AT TIME ZONE`, GROUP BY by position. Set `timestamps: 'utc'` for
-`timestamp without time zone` columns that hold UTC (Prisma's `DateTime`); the default
+`timestamp without time zone` columns that hold UTC (`DateTime` in Prisma 7 and older); the default
 `'timestamptz'` is for `timestamp with time zone`.
 
 By default, `inlineTimeBounds: true` puts resolved period bounds in the SQL so Postgres can

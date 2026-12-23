@@ -1,12 +1,13 @@
 /**
- * Zero-dependency Prisma integration for `measurr`:
+ * Zero-dependency Prisma integration for `measurr`. Everything that takes a client or its metadata
+ * is for Prisma 7 and older; with Prisma 8, use `postgresSource(pool)` from `measurr/postgres`.
  * - `prismaSource(prisma, options?)`: one-line Postgres source defaulting to `timestamps: 'utc'`
  *   with optional `SET TRANSACTION READ ONLY` + `SET LOCAL statement_timeout` and `AbortSignal`.
  * - `prismaTables<Models>(Prisma | prisma)`: builds `Table` handles, joins and implicit
  *   many-to-many join definitions directly from Prisma's `@@map`, `@map`, `@@schema` and relation
  *   metadata so datasets stay in sync with `schema.prisma`.
  * - `prismaTenantFilter(tenant)` & `prismaPeriodFilter(period)`: converts `measurr` scope/period
- *   values into Prisma `where` filters for `resolve` metrics.
+ *   values into Prisma `where` filters for `resolve` metrics (Prisma 7 and older).
  * - `assertPrismaSchema(datasets, Prisma | prisma, options?)`: zero-DB unit-test check that every
  *   table, schema and column referenced by your datasets exists in Prisma's datamodel.
  */
@@ -31,13 +32,13 @@ import {
 } from './expr.js'
 import type { ResolvedPeriod } from './period.js'
 import { type Tenant, type TenantId, allTenants } from './plan.js'
-import { raceWithAbort } from './share.js'
+import { raceWithAbort, resolveStatementTimeout } from './share.js'
 
 // ---------------------------------------------------------------------------------------------
 // 1. prismaSource
 // ---------------------------------------------------------------------------------------------
 
-/** Structural subset of a PrismaClient (compatible with Prisma 5/6/7/8 and extended clients). */
+/** Structural subset of a PrismaClient (Prisma 5, 6 and 7, and extended clients; not Prisma 8). */
 export type PrismaClientLike = {
 	$queryRawUnsafe<T = unknown>(query: string, ...values: unknown[]): Promise<T>
 	$executeRawUnsafe?(query: string, ...values: unknown[]): Promise<unknown>
@@ -76,7 +77,8 @@ type PrismaTx = Required<
 >
 
 /**
- * Builds a Postgres `AnalyticsSource` backed by any `PrismaClient` (or `$extends` client).
+ * Builds a Postgres `AnalyticsSource` backed by a Prisma 5, 6 or 7 `PrismaClient` (or `$extends`
+ * client). A Prisma 8 client cannot run it: use `postgresSource(pool)` from `measurr/postgres`.
  * Defaults to `timestamps: 'utc'`, `readOnly: true` and `statementTimeoutMs: 5_000`.
  *
  * Pass a getter (`() => prisma`) to read the client on each query instead of when the source is
@@ -89,21 +91,20 @@ export function prismaSource(
 ): AnalyticsSource {
 	const timestamps = options.timestamps ?? 'utc'
 	const readOnly = options.readOnly ?? true
-	const timeoutMs =
-		options.statementTimeoutMs === undefined
-			? 5_000
-			: options.statementTimeoutMs
-
-	if (timeoutMs !== null && (!Number.isInteger(timeoutMs) || timeoutMs < 1)) {
-		throw new Error(
-			`statementTimeoutMs must be a positive integer or null (got ${timeoutMs})`
-		)
-	}
+	const timeoutMs = resolveStatementTimeout(options.statementTimeoutMs)
 
 	const checkClient = (client: PrismaClientLike | null | undefined) => {
 		if (client == null) {
 			throw new Error(
 				'prismaSource has no Prisma client: the client or the getter gave null or undefined'
+			)
+		}
+		if (
+			typeof client.$queryRawUnsafe !== 'function' &&
+			typeof client.$transaction !== 'function'
+		) {
+			throw new Error(
+				'prismaSource needs a Prisma 5, 6 or 7 client: this one has no $queryRawUnsafe or $transaction, as in Prisma 8. Use postgresSource(pool) from measurr/postgres with the pg Pool you pass to Prisma'
 			)
 		}
 		if (readOnly && typeof client.$transaction !== 'function') {
@@ -216,7 +217,8 @@ export type PrismaModelMeta = {
 
 /**
  * Accepts the `Prisma` namespace (`Prisma.dmmf.datamodel`), a `PrismaClient` instance
- * (`prisma._runtimeDataModel`), or a plain `{ models }` datamodel object.
+ * (`prisma._runtimeDataModel`), or a plain `{ models }` datamodel object. Prisma 7 and older:
+ * Prisma 8 has neither, and its `contract.json` has another shape.
  */
 export type PrismaMetadataInput =
 	| {
@@ -307,6 +309,11 @@ function extractModels(
 			: '_runtimeDataModel' in input
 				? input._runtimeDataModel.models
 				: input.models
+	if (!raw) {
+		throw new Error(
+			'No models in the Prisma metadata: prismaTables and assertPrismaSchema read the DMMF or runtime data model of Prisma 7 and older, not a Prisma 8 client or contract.json'
+		)
+	}
 	if (Array.isArray(raw)) {
 		return raw.map((model) => {
 			if (!model.name) {
@@ -548,7 +555,7 @@ function foreignKeyColumns(
 
 /**
  * Builds schema-synced `Table` handles, joins and implicit many-to-many helpers from Prisma's
- * runtime metadata (`Prisma.dmmf.datamodel` or `prisma._runtimeDataModel`).
+ * runtime metadata (`Prisma.dmmf.datamodel` or `prisma._runtimeDataModel`). For Prisma 7 and older.
  */
 export function prismaTables<Models extends Record<string, object>>(
 	metadata: PrismaMetadataInput
@@ -807,7 +814,7 @@ function collectDatasetNodes(dataset: AnyDataset): {
 /**
  * Zero-DB schema drift check: verifies that every table, schema and column referenced by
  * `datasets` matches Prisma's datamodel (`@@map`, `@@schema`, `@map`, and implicit M2M tables).
- * Throws one error listing every mismatch found.
+ * Throws one error listing every mismatch found. For Prisma 7 and older.
  */
 export function assertPrismaSchema(
 	datasets: readonly AnyDataset[],
