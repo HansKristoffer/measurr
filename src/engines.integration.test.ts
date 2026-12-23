@@ -16,9 +16,10 @@
 import { afterAll, beforeAll, describe, expect, test } from 'bun:test'
 import { BigQuery } from '@google-cloud/bigquery'
 import { SQL } from 'bun'
+import { Pool } from 'pg'
 import { bigquerySource } from './dialects/bigquery.js'
 import { clickhouseDialect, toQueryParams } from './dialects/clickhouse.js'
-import { postgresDialect } from './dialects/postgres.js'
+import { postgresDialect, postgresSource } from './dialects/postgres.js'
 import { BATCHES, type Engine as BatchEngine } from './fixtures/batches.js'
 import { ledger, ledgerTables } from './fixtures/ledger.js'
 import { orderMetrics } from './fixtures/metrics.js'
@@ -155,6 +156,21 @@ const postgres = (
 			for (const name of TABLE_NAMES) {
 				await client.unsafe(createTable(quoted, name))
 				await client.unsafe(insertRows(quoted, name, (c) => `"${c}"`))
+			}
+			// The timestamptz tables are read through `postgresSource`, so `pg` decodes them.
+			if (timestamps === 'timestamptz') {
+				const pool = new Pool({
+					connectionString: url,
+					options: `-c search_path=${schema}`
+				})
+				return {
+					source: postgresSource(pool),
+					async close() {
+						await pool.end()
+						await client.unsafe(`DROP SCHEMA IF EXISTS ${schema} CASCADE`)
+						await client.close()
+					}
+				}
 			}
 			return {
 				source: {

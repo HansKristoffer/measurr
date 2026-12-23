@@ -361,6 +361,29 @@ describe('prismaSource with a client that is not there yet', () => {
 	})
 })
 
+test('a Prisma 8 client or contract fails with what to use instead', () => {
+	// The surface of `postgres({ contract, pg })` from @prisma/orm-postgres 8.0.1.
+	const prisma8 = {
+		sql: {},
+		orm: {},
+		raw: {},
+		query: async () => [],
+		transaction: async () => []
+	} as unknown as PrismaClientLike
+	for (const readOnly of [true, false]) {
+		expect(() => prismaSource(prisma8, { readOnly })).toThrow(
+			/postgresSource\(pool\) from measurr\/postgres/
+		)
+	}
+	expect(() =>
+		prismaSource(() => prisma8).execute({ text: 'SELECT 1', values: [] })
+	).toThrow(/Prisma 8/)
+
+	const contract = { storage: { namespaces: {} } } as never
+	expect(() => assertPrismaSchema([], contract)).toThrow(/Prisma 7 and older/)
+	expect(() => prismaTables(contract)).toThrow(/Prisma 7 and older/)
+})
+
 describe('prismaTenantFilter and prismaPeriodFilter', () => {
 	test('converts measurr Tenant and ResolvedPeriod into Prisma where inputs', () => {
 		expect(prismaTenantFilter(allTenants)).toBeUndefined()
