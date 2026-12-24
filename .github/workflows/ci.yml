@@ -40,36 +40,27 @@ jobs:
   test:
     runs-on: ubuntu-latest
     timeout-minutes: 20
-    services:
-      postgres:
-        image: postgres:17
-        env:
-          POSTGRES_PASSWORD: postgres
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd pg_isready
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 10
-      clickhouse:
-        image: clickhouse/clickhouse-server:24-alpine
-        env:
-          CLICKHOUSE_USER: measurr
-          CLICKHOUSE_PASSWORD: measurr
-        ports:
-          - 8123:8123
-        options: >-
-          --health-cmd "wget -qO- http://127.0.0.1:8123/ping"
-          --health-interval 5s
-          --health-timeout 5s
-          --health-retries 20
     env:
       ANALYTICS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       ANALYTICS_TEST_CLICKHOUSE_URL: http://measurr:measurr@localhost:8123
       ANALYTICS_TEST_BIGQUERY_URL: http://localhost:9050
       ANALYTICS_TEST_BIGQUERY_URLS: http://localhost:9050,http://localhost:9051,http://localhost:9052,http://localhost:9053,http://localhost:9054,http://localhost:9055,http://localhost:9056,http://localhost:9057
     steps:
+      # Not service containers: a job waits for those before its first step. These pull and start
+      # while the package builds. Every job slows a BigQuery emulator's later ones, so the engine
+      # suite spreads its queries over ANALYTICS_TEST_BIGQUERY_URLS.
+      - name: Start databases in the background
+        run: |
+          start() {
+            local name=$1
+            shift
+            docker run -d --name "$name" "$@" > "$RUNNER_TEMP/db-$name.log" 2>&1 &
+          }
+          start postgres -p 5432:5432 -e POSTGRES_PASSWORD=postgres postgres:17
+          start clickhouse -p 8123:8123 -e CLICKHOUSE_USER=measurr -e CLICKHOUSE_PASSWORD=measurr clickhouse/clickhouse-server:24-alpine
+          for port in {9050..9057}; do
+            start "bigquery-$port" -p "$port:9050" ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
+          done
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
         with:
@@ -77,17 +68,20 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      # A service container cannot pass the emulator its arguments. Every job slows an emulator's
-      # later ones, so the engine suite spreads its queries over ANALYTICS_TEST_BIGQUERY_URLS.
-      - name: Start BigQuery emulators
-        run: |
-          for port in {9050..9057}; do
-            docker run -d -p "$port:9050" ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
-          done
-          for port in {9050..9057}; do
-            timeout 60 bash -c "until curl -s -o /dev/null http://localhost:$port/; do sleep 0.5; done"
-          done
       - run: bun install --frozen-lockfile
-      - run: bun test --max-concurrency=4
       - run: bun run build
       - run: bun run verify:package
+      - name: Wait for the databases
+        run: |
+          logs() {
+            tail -n 20 "$RUNNER_TEMP"/db-*.log
+            docker ps -a
+            for id in $(docker ps -aq); do docker logs --tail 20 "$id"; done
+          }
+          trap logs ERR
+          # Over TCP: while it initializes, Postgres listens on its socket alone.
+          timeout 120 bash -c 'until docker exec postgres pg_isready -q -h 127.0.0.1; do sleep 0.5; done' 2> /dev/null
+          for path in 8123/ping {9050..9057}/; do
+            timeout 120 bash -c "until curl -s -o /dev/null http://localhost:$path; do sleep 0.5; done"
+          done
+      - run: bun test --max-concurrency=4
