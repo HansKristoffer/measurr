@@ -88,6 +88,6 @@ jobs:
             timeout 60 bash -c "until curl -s -o /dev/null http://localhost:$port/; do sleep 0.5; done"
           done
       - run: bun install --frozen-lockfile
-      - run: bun test
+      - run: bun test --max-concurrency=4
       - run: bun run build
       - run: bun run verify:package
