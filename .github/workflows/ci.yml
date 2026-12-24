@@ -28,6 +28,8 @@ jobs:
             }
 
   lint:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     steps:
@@ -38,6 +40,8 @@ jobs:
       - run: bun install --frozen-lockfile
       - run: bun run lint
   test:
+    needs: already-tested
+    if: ${{ !cancelled() && needs.already-tested.outputs.tested != 'true' }}
     runs-on: ubuntu-latest
     timeout-minutes: 20
     services:
@@ -82,3 +86,44 @@ jobs:
       - run: bun test
       - run: bun run build
       - run: bun run verify:package
+
+  # A push to main whose files are exactly what its PR passed CI with needs no second run. Any doubt (a
+  # direct push, other files, no green PR run, a failed lookup) leaves the output empty: everything runs.
+  already-tested:
+    name: Already tested on the PR
+    if: github.event_name == 'push'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: read
+      pull-requests: read
+    outputs:
+      tested: ${{ steps.check.outputs.tested }}
+    steps:
+      - id: check
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ github.sha }}
+        run: |
+          api="repos/$GITHUB_REPOSITORY"
+
+          tested() {
+            local head tree head_tree runs
+            head=$(gh api "$api/commits/$SHA/pulls" --jq \
+              '.[] | select(.merged_at and .merge_commit_sha == env.SHA) | .head.sha') || return 1
+            [ -n "$head" ] || { echo "No merged PR for this commit."; return 1; }
+            tree=$(gh api "$api/git/commits/$SHA" --jq .tree.sha) || return 1
+            head_tree=$(gh api "$api/git/commits/$head" --jq .tree.sha) || return 1
+            [ "$tree" = "$head_tree" ] || { echo "main differs from the PR's head."; return 1; }
+            runs=$(gh api "$api/actions/workflows/ci.yml/runs?event=pull_request&status=success&head_sha=$head" \
+              --jq .total_count) || return 1
+            [ "$runs" -gt 0 ] || { echo "CI never passed on the PR's head."; return 1; }
+          }
+
+          if tested; then
+            echo "tested=true" >> "$GITHUB_OUTPUT"
+            echo "::notice::This exact tree already passed CI on its PR, so the tests are skipped."
+          else
+            echo "Running everything."
+          fi
