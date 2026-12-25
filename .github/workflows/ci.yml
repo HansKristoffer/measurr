@@ -68,6 +68,7 @@ jobs:
       ANALYTICS_TEST_DATABASE_URL: postgres://postgres:postgres@localhost:5432/postgres
       ANALYTICS_TEST_CLICKHOUSE_URL: http://measurr:measurr@localhost:8123
       ANALYTICS_TEST_BIGQUERY_URL: http://localhost:9050
+      ANALYTICS_TEST_BIGQUERY_URLS: http://localhost:9050,http://localhost:9051,http://localhost:9052,http://localhost:9053,http://localhost:9054,http://localhost:9055,http://localhost:9056,http://localhost:9057
     steps:
       - uses: actions/checkout@v5
       - uses: oven-sh/setup-bun@v2
@@ -76,8 +77,16 @@ jobs:
       - uses: actions/setup-node@v5
         with:
           node-version: 24
-      # A service container cannot pass the emulator its arguments.
-      - run: docker run -d -p 9050:9050 ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
+      # A service container cannot pass the emulator its arguments. Every job slows an emulator's
+      # later ones, so the engine suite spreads its queries over ANALYTICS_TEST_BIGQUERY_URLS.
+      - name: Start BigQuery emulators
+        run: |
+          for port in {9050..9057}; do
+            docker run -d -p "$port:9050" ghcr.io/goccy/bigquery-emulator:0.8.1 --project=test --dataset=measurr
+          done
+          for port in {9050..9057}; do
+            timeout 60 bash -c "until curl -s -o /dev/null http://localhost:$port/; do sleep 0.5; done"
+          done
       - run: bun install --frozen-lockfile
       - run: bun test
       - run: bun run build
