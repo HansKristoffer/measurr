@@ -117,6 +117,8 @@ type Engine = {
 	 * catalog panics after a few hundred (each result is a table).
 	 */
 	lean?: true
+	/** Runs its tests at once, not in turn: they only read, and wait on the engine. */
+	concurrent?: boolean
 	connect(): Promise<{ source: AnalyticsSource; close(): Promise<void> }>
 }
 
@@ -290,6 +292,7 @@ const bigquery = (): Engine => {
 		enabled: Boolean(url),
 		correlated: true,
 		lean: true,
+		concurrent: urls.length > 1,
 		async connect() {
 			const clients = urls.map(
 				(apiEndpoint) => new BigQuery({ projectId: 'test', apiEndpoint })
@@ -659,7 +662,8 @@ const LEDGER_QUERIES = [
 }))
 
 for (const engine of ENGINES) {
-	describe.skipIf(!engine.enabled)(engine.name, () => {
+	const suite = engine.concurrent ? describe.concurrent : describe
+	suite.skipIf(!engine.enabled)(engine.name, () => {
 		let source: AnalyticsSource
 		let close = async () => {}
 		const sameTimezone: Record<string, [EngineAnalytics, EngineAnalytics]> = {}
