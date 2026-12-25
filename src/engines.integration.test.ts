@@ -10,6 +10,7 @@
  *   ANALYTICS_TEST_DATABASE_URL=postgres://postgres:postgres@localhost:5432/postgres
  *   ANALYTICS_TEST_CLICKHOUSE_URL=http://user:password@localhost:8123
  *   ANALYTICS_TEST_BIGQUERY_URL=http://localhost:9050   (goccy/bigquery-emulator, dataset measurr)
+ *   ANALYTICS_TEST_BIGQUERY_URLS=http://localhost:9050,http://localhost:9051   (optional, faster)
  *
  * Not DATABASE_URL: Bun loads `.env` files, and that name may point at a real database.
  */
@@ -116,6 +117,8 @@ type Engine = {
 	 * catalog panics after a few hundred (each result is a table).
 	 */
 	lean?: true
+	/** Runs its tests at once, not in turn: they only read, and wait on the engine. */
+	concurrent?: boolean
 	connect(): Promise<{ source: AnalyticsSource; close(): Promise<void> }>
 }
 
@@ -264,6 +267,9 @@ const clickhouse = (): Engine => {
 
 const bigquery = (): Engine => {
 	const url = process.env.ANALYTICS_TEST_BIGQUERY_URL
+	const urls = process.env.ANALYTICS_TEST_BIGQUERY_URLS?.split(',') ?? [
+		url ?? ''
+	]
 	const sql: Sql = {
 		type: (type) =>
 			({
@@ -286,34 +292,44 @@ const bigquery = (): Engine => {
 		enabled: Boolean(url),
 		correlated: true,
 		lean: true,
+		concurrent: urls.length > 1,
 		async connect() {
-			const client = new BigQuery({ projectId: 'test', apiEndpoint: url ?? '' })
-			const run = (query: string) =>
-				client.query({ query, defaultDataset: { datasetId: 'measurr' } })
-			// The emulator panics dropping a table once it holds several, and its tables go with
-			// the container: so empty them instead, and leave them after.
-			for (const name of TABLE_NAMES) {
-				await run(
-					createTable(sql, name)
-						.replace(/"/g, '`')
-						.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS')
-				)
-				await run(`DELETE FROM ${name} WHERE TRUE`)
-				// The emulator fails on long statements, so a few rows at a time.
-				const rows = rowsOf(name)
-				for (let start = 0; start < rows.length; start += 40) {
+			const clients = urls.map(
+				(apiEndpoint) => new BigQuery({ projectId: 'test', apiEndpoint })
+			)
+			const seed = async (client: BigQuery) => {
+				const run = (query: string) =>
+					client.query({ query, defaultDataset: { datasetId: 'measurr' } })
+				// The emulator panics dropping a table once it holds several, and its tables go with
+				// the container: so empty them instead, and leave them after.
+				for (const name of TABLE_NAMES) {
 					await run(
-						insertRows(sql, name, undefined, rows.slice(start, start + 40))
+						createTable(sql, name)
+							.replace(/"/g, '`')
+							.replace('CREATE TABLE', 'CREATE TABLE IF NOT EXISTS')
 					)
+					await run(`DELETE FROM ${name} WHERE TRUE`)
+					// The emulator fails on long statements, so a few rows at a time.
+					const rows = rowsOf(name)
+					for (let start = 0; start < rows.length; start += 40) {
+						await run(
+							insertRows(sql, name, undefined, rows.slice(start, start + 40))
+						)
+					}
 				}
 			}
+			await Promise.all(clients.map(seed))
+			// Every job slows the emulator's later ones (each result is a table), so take turns:
+			// the statements only read, and every emulator holds the same rows.
+			let turn = 0
+			const nextClient = () => clients[turn++ % clients.length] as BigQuery
 			return {
 				source: bigquerySource(
 					{
 						// The emulator reads parameter values as strings; BigQuery also takes JSON
 						// numbers and booleans, which is what the client sends.
 						createQueryJob: (options) =>
-							client.createQueryJob({
+							nextClient().createQueryJob({
 								...options,
 								params: Object.fromEntries(
 									Object.entries(options.params).map(([key, value]) => [
@@ -646,7 +662,8 @@ const LEDGER_QUERIES = [
 }))
 
 for (const engine of ENGINES) {
-	describe.skipIf(!engine.enabled)(engine.name, () => {
+	const suite = engine.concurrent ? describe.concurrent : describe
+	suite.skipIf(!engine.enabled)(engine.name, () => {
 		let source: AnalyticsSource
 		let close = async () => {}
 		const sameTimezone: Record<string, [EngineAnalytics, EngineAnalytics]> = {}
