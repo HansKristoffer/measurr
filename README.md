@@ -1745,6 +1745,11 @@ For a comparison, pass the path to another checkout with its dependencies instal
 for equality, and prints the median and p90 of ten samples after warmup. Each sample averages
 five queries. Database execution and chart rendering are outside these timings.
 
+The BigQuery emulator slows down with every job it has run. To finish several times sooner, start
+more of them on other ports and list them all, the first included, in
+`ANALYTICS_TEST_BIGQUERY_URLS` (comma-separated); the engine suite takes turns between them. Its BigQuery tests then
+run several at a time: use `bun test --max-concurrency=4`, as CI does, since Bun's default is 20.
+
 On a machine with Google Cloud credentials, the BigQuery client sends them to the emulator and
 fails; point `CLOUDSDK_CONFIG` at an empty directory for the test run.
 
